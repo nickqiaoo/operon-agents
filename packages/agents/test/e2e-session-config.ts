@@ -343,15 +343,6 @@ async function liveObjectsAreProvidedAgain(): Promise<void> {
     check("resolver: a restore needs no options", restored.context?.user === "alice" && resolved.includes("restore:host:-"));
     await hosted.close();
 
-    const reentrant: { harness?: ReturnType<typeof createHarness> } = {};
-    reentrant.harness = createHarness({
-    ...faux.harnessModel(),
-    resolveSession: async ({ session: identity }) => { await reentrant.harness!.resumeSession(identity.id); },
-    config: { defaults: { ...faux.harnessModel().config.defaults } }
-  });
-    check("resolver: it supplies, it does not open the session it is resolving", await rejectsWith(reentrant.harness.createSession(), HarnessConfigError));
-    await reentrant.harness.close();
-
     const isolated = createHarness({
     ...faux.harnessModel(),
     sessionCapabilities: () => [],

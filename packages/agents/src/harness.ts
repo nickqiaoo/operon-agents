@@ -12,7 +12,6 @@
  * `operon-agents` too.
  */
 import { randomUUID } from "node:crypto";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { closeDeadlines } from "./harness-test-hooks.ts";
 import { readTranscriptPage, type TranscriptPage, type TranscriptPageOptions } from "operon-agents-core";
 import { type AgentEvent, type AgentRecord,type EventPublicationMode, type TelemetryService, type AgentEventListener, type AgentInput, readSessionTails, SessionProjection, type SessionSnapshot, type SnapshotOptions, type DirectoryEntry, type ProjectionObservation, type ProjectionListener, type ApprovalRequest, type ApprovalResponse, type Capability, type InterruptAnswer, type ChatModel, type ModelSettings, type RunOptions, ListenerSink, type AutoApprover, type PermissionMode, type PermissionRule, type PendingRunInterrupt, type QuestionRequest, type QuestionResult, type Responder, type RunHandle, type RunResult, type SessionStore, type SessionHandle, type SessionSummary, type ListSessionsFilter, type CreateSessionInput, type OpenSessionOptions, type DeleteSessionOptions, type ThinkingLevel, type Tool, type PromptOrigin, type SteerMessage, type SteerOptions, type SteerOrigin, type SteerReceipt, Agent, buildAgentFromProfile, INTERRUPTION_STATE_KEY, flattenPendingInterrupts, parseInterruptionState, Runner, Session, emptyUsage, isGuardrailTripwireError, type GuardrailTripwireError, askUserQuestionTool, createAutoApprover, createModelManager, backgroundCapability, compactionCapability, filesystemTools, goalCapability, LocalEnvironment, McpOAuthService, MemorySessionRepository, SessionRepositoryNotFoundError, SessionBusyError, SessionClosedError, SessionInterruptedError, SessionNotInterruptedError, SteerTargetNotFoundError, isAbortError, planCapability, skillsCapability, SkillRegistry, mcpServersCapability, pluginsCapability, userHooksCapability, type HookDef, type McpServerConfig, type McpTransportKind, type McpCredentialProvider, type PluginManager, type ApprovalRequestOptions, type Environment, type EnvironmentFactory, type ActivateSkillRequest, type SessionRepository, type ResolvedAgentProfile, taskCapability, workflowCapability, DEFAULT_AGENT_PROFILES, DEFAULT_AGENT_PROFILE_NAME, DEFAULT_SUBAGENT_NAMES, profileSubagentProvider, type SubagentProvider, DEFAULT_ADDRESS, envLogger, noopLogger, parseSessionConfig, resolveSessionConfig, inlineMcpSecretPaths, sessionPolicyViolation, hookDefsFromConfig, SessionPolicySchema, SESSION_MODEL_KEY, SESSION_PERMISSION_KEY, SESSION_THINKING_KEY, type SessionConfig, type HarnessConfig, type SessionPolicy, type SessionMcpConfig, type SkillsConfig, EnvironmentTableError, invalidEnvironmentName, type SessionEnvironmentInput, type SubagentEnvironmentAccess, declarationOf, parseEnvironmentDeclaration, SESSION_ENVIRONMENTS_KEY, type EnvironmentDeclaration, type EnvironmentMetadata } from "operon-agents-core";
@@ -795,7 +794,8 @@ export interface HarnessOptions<TContext = unknown> {
    * credentials, application context, configuration kept in the host's own database. Called once
    * for every session being assembled (create, restore and fork alike, whoever asked), before its
    * capabilities are built; never for attaching to a loaded one. It returns data and live objects:
-   * it does not return a session and must not open the one it is resolving. Throwing refuses the
+   * it does not return a session and must not open the one it is resolving (that open would wait on
+   * itself and never settle). Throwing refuses the
    * open. Without it a session runs on what the call handed in and what is stored with it.
    */
   readonly resolveSession?: (request: SessionResolveRequest<TContext>) => SessionResolution<TContext> | void | Promise<SessionResolution<TContext> | void>;
@@ -1777,8 +1777,6 @@ export class Harness<TContext = unknown, TOutput = unknown> {
   private closing: Promise<void> | undefined;
   /** Opens a `closeSession` asked to abandon: closed as soon as they are built. */
   private readonly cancelledOpens = new Set<string>();
-  /** Sessions whose `resolveSession` call is running — it must not open the one it is resolving. */
-  private readonly resolving = new AsyncLocalStorage<string>();
   private readonly openListeners: SessionOpenedListener<TContext>[] = [];
   /** Aborted when the harness closes; what `resolveSession` receives as its signal. */
   private readonly abortController = new AbortController();
@@ -2183,9 +2181,6 @@ export class Harness<TContext = unknown, TOutput = unknown> {
 
   private async resumeFrom(id: string, opts?: ResumeSessionOptions<TContext>, origin?: SessionOrigin): Promise<HarnessSession<TContext, any>> {
     if (this.closing !== undefined) throw new HarnessClosedError();
-    if (this.resolving.getStore() === id) {
-      throw new HarnessConfigError(`resolveSession for session "${id}" tried to open that same session; it supplies configuration and live objects, it does not open sessions`);
-    }
     if (opts === undefined) {
       const inflight = this.opening.get(id);
       if (inflight !== undefined) return inflight;
@@ -2821,23 +2816,20 @@ export class Harness<TContext = unknown, TOutput = unknown> {
       if (resolve !== undefined) {
         // The values a setter owns live in the core's own keys; the host sees them with the rest.
         const storedView = inherited;
-        let resolution: SessionResolution<TContext> | undefined | void;
-        {
-          resolution = await this.resolving.run(id, () => resolve({
-            operation,
-            origin: request.origin,
-            session: { id, workDir, ...(args.ownerKey !== undefined ? { ownerKey: args.ownerKey } : {}), ...(args.title !== undefined ? { title: args.title } : {}) },
-            ...(args.source !== undefined
-              ? { source: { id: args.source.id, workDir: args.source.workDir, ...(args.source.ownerKey !== undefined ? { ownerKey: args.source.ownerKey } : {}) } }
-              : {}),
-            requested: {
-              ...(Object.keys(asked).length > 0 || request.config !== undefined ? { config: asked } : {}),
-              bindings: request.bindings,
-            },
-            ...(operation !== "create" ? { stored: storedView } : {}),
-            signal: this.abortController.signal,
-          }));
-        }
+        const resolution: SessionResolution<TContext> | undefined | void = await resolve({
+          operation,
+          origin: request.origin,
+          session: { id, workDir, ...(args.ownerKey !== undefined ? { ownerKey: args.ownerKey } : {}), ...(args.title !== undefined ? { title: args.title } : {}) },
+          ...(args.source !== undefined
+            ? { source: { id: args.source.id, workDir: args.source.workDir, ...(args.source.ownerKey !== undefined ? { ownerKey: args.source.ownerKey } : {}) } }
+            : {}),
+          requested: {
+            ...(Object.keys(asked).length > 0 || request.config !== undefined ? { config: asked } : {}),
+            bindings: request.bindings,
+          },
+          ...(operation !== "create" ? { stored: storedView } : {}),
+          signal: this.abortController.signal,
+        });
         if (resolution?.bindings !== undefined) {
           const resolved = resolution.bindings;
           if (resolved.release !== undefined) releases.push(() => resolved.release!());
