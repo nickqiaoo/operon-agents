@@ -204,6 +204,9 @@ export type AgentEventBody =
   // environments (absent = the single environment, as it always was).
   | { readonly type: "tool.call.started"; readonly toolCallId: string; readonly toolName: string; readonly args: unknown; readonly parentToolCallId?: string; readonly environment?: string }
   | { readonly type: "tool.call.delta"; readonly turnId: string; readonly toolCallId: string; readonly toolName?: string; readonly argumentsPart: string }
+  // The `auto`-mode judge is deciding whether a call may run. The call has not started: a call
+  // it clears is announced by `tool.call.started`, once every call of its batch is cleared.
+  | { readonly type: "tool.review.started" | "tool.review.ended"; readonly toolCallId: string; readonly toolName: string }
   | { readonly type: "tool.progress"; readonly toolCallId: string; readonly toolName: string; readonly args: unknown; readonly update: ToolUpdate; readonly parentToolCallId?: string }
   // A running tool call has entered its detachable window: the UI may offer "move to background",
   // which fires `session.service("background").detach(toolCallId)`. Emitted once when the call becomes detachable;
@@ -334,6 +337,8 @@ export type LiveOnlyEvent = Extract<
       | "assistant.delta"
       | "thinking.delta"
       | "tool.call.delta"
+      | "tool.review.started"
+      | "tool.review.ended"
       | "tool.progress"
       | "turn.step.retrying"
       | "model.request";
@@ -385,6 +390,8 @@ export const VOLATILE_EVENT_TYPES = [
   "assistant.delta",
   "thinking.delta",
   "tool.call.delta",
+  "tool.review.started",
+  "tool.review.ended",
   "tool.progress",
   "turn.step.retrying",
   "model.request",

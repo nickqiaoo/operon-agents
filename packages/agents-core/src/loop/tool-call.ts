@@ -291,6 +291,9 @@ async function prepareCall(step: ToolCallStepContext, call: ToolCall): Promise<P
       args,
       plan,
       ...(callEnv !== undefined ? { environment: callEnv } : {}),
+      onReview: (phase) => {
+        void step.dispatchEvent?.({ type: `tool.review.${phase}`, toolCallId: call.id, toolName: call.name });
+      },
     });
     if (decision?.interrupt) return { kind: "interrupt", call, pending: decision.interrupt };
     if (decision?.syntheticResult) return { kind: "result", call, result: decision.syntheticResult };

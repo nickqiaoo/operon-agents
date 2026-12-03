@@ -41,6 +41,7 @@ async function runScenario(
   opts: { rules?: PermissionRule[]; mode?: "manual" | "workspace" | "yolo" | "auto"; responder?: Responder; gitInit?: boolean; autoApprover?: AutoApprover; logger?: Logger },
   call: ToolCall,
   tools = [bashTool, writeTool],
+  onEvent?: (type: string) => void,
 ): Promise<{ text: string; isError: boolean; details?: unknown }> {
   const dir = mkdtempSync(join(tmpdir(), "agent-fw-auto-"));
   const { gitInit, autoApprover, ...pmOpts } = opts;
@@ -66,6 +67,7 @@ async function runScenario(
     tools,
     hooks: { authorizeToolExecution: pm.authorize },
     maxSteps: 5,
+    dispatchEvent: (event) => onEvent?.(event.type),
   });
   faux.unregister();
   rmSync(dir, { recursive: true, force: true });
@@ -173,7 +175,24 @@ async function main(): Promise<void> {
   const allowEntry = logged.find((e) => e.message === "auto-approval judge: allow");
   const errorEntry = logged.find((e) => e.message.includes("judge threw"));
 
+  // A call under review is announced, and the announcement is closed before the call starts —
+  // also when the judge throws. A call the static chain clears is never under review.
+  const toolEvents = async (approver: AutoApprover, call: ToolCall): Promise<string> => {
+    const seen: string[] = [];
+    await runScenario({ mode: "auto", gitInit: true, autoApprover: approver, responder: reject("no") }, call, undefined, (type) => {
+      if (type.startsWith("tool.review.") || type === "tool.call.started") seen.push(type.slice("tool.".length));
+    });
+    return seen.join(" ");
+  };
+  const reviewed = await toolEvents(judge("allow").approver, bash(NEEDS_JUDGE));
+  const reviewThrew = await toolEvents({ classify: async () => { throw new Error("boom"); } }, bash(NEEDS_JUDGE));
+  const unreviewed = await toolEvents(judge("allow").approver, write("note.md"));
+
   const checks: Array<[string, boolean]> = [
+    [
+      "review events: around the judge only, closed before the call starts, and on a throw",
+      reviewed === "review.started review.ended call.started" && reviewThrew.startsWith("review.started review.ended") && unreviewed === "call.started",
+    ],
     ["deny rule wins, judge not consulted", denied.isError && denied.text.toLowerCase().includes("denied") && jDeny.calls() === 0],
     ["static approve (git-cwd write) bypasses judge", !fastPath.isError && fastPath.text.includes("bytes") && jFast.calls() === 0],
     ["judge allow → bash runs (no prompt)", !allowed.isError && allowed.text.includes("BASH_OK") && jAllowBash.calls() === 1],

@@ -192,6 +192,7 @@ export class PermissionManager {
     if (this.currentMode === "auto" && this.autoApprover && result.classifierApprovable !== false) {
       let verdict: AutoApprovalVerdict | undefined;
       const startedAt = Date.now();
+      ctx.onReview?.("started");
       try {
         verdict = await this.autoApprover.classify({
           ctx,
@@ -217,6 +218,8 @@ export class PermissionManager {
           durationMs: Date.now() - startedAt,
           error: error instanceof Error ? error.message : String(error),
         });
+      } finally {
+        ctx.onReview?.("ended");
       }
       if (verdict?.decision === "allow") return this.proceed(); // judge cleared it → no prompt
       if (verdict?.decision === "block") {

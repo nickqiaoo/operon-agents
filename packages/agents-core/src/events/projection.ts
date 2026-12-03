@@ -648,6 +648,10 @@ export class SessionProjection {
         // Pre-execution argument streaming; the complete args arrive on
         // tool.call.started. Not folded (mirrors VOLATILE_EVENT_TYPES intent).
         break;
+      case "tool.review.started":
+      case "tool.review.ended":
+        // Live status of a call that has not started.
+        break;
       case "tool.progress": {
         const call = state.turn?.toolCalls.get(event.toolCallId);
         if (call !== undefined) call.progress = event.update;

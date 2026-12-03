@@ -146,6 +146,8 @@ export interface ToolCallEnvironment {
 
 export interface ResolvedToolExecutionHookContext extends ToolExecutionHookContext {
   readonly plan: ToolPlan;
+  /** Reports that a model judge is deciding on this call, and that it has decided. */
+  readonly onReview?: (phase: "started" | "ended") => void;
 }
 
 export interface AuthorizeToolExecutionResult {
