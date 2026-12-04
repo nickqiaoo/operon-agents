@@ -23,6 +23,8 @@ async function defaultErrorText(server: MCPServer, toolName: string, error: unkn
 export function wrapMcpTool(server: MCPServer, def: MCPTool): Tool {
   const qualifiedName = qualifyMcpToolName(server.name, def.name);
   const rawName = def.name;
+  const ui = isRecord(def._meta) ? def._meta.ui : undefined;
+  const hasAppResource = isRecord(ui) && typeof ui.resourceUri === "string" && ui.resourceUri.length > 0;
   return {
     schema: {
       name: qualifiedName,
@@ -41,7 +43,11 @@ export function wrapMcpTool(server: MCPServer, def: MCPTool): Tool {
           try {
             const result = await server.callTool(rawName, args, { signal: ctx.signal });
             const { content, isError } = mcpResultToContent(result, qualifiedName);
-            return { content, isError, ...(result.structuredContent !== undefined ? { structured: result.structuredContent } : {}) };
+            return {
+              content, isError,
+              ...(result.structuredContent !== undefined ? { structured: result.structuredContent } : {}),
+              ...(hasAppResource ? { details: { mcpResult: result } } : {}),
+            };
           } catch (error) {
             const text = await defaultErrorText(server, rawName, error);
             return { content: [{ type: "text", text }], isError: true };

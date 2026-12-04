@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { testRunner, openTestSession } from "./faux.ts";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "./faux.ts";
 import { defineModel, defineAgent, Runner, LocalEnvironment, type RunContext, type Message } from "../index.ts";
@@ -207,14 +208,17 @@ async function testErrorFunction(environment: LocalEnvironment): Promise<void> {
 /** A declared `outputSchema` reaches the tool's schema; `structuredContent` reaches `structured`, beside the model-facing text. */
 async function testStructured(environment: LocalEnvironment): Promise<void> {
   const outputSchema = { type: "object", properties: { count: { type: "number" } }, required: ["count"] };
+  const appResult = { content: [{ type: "text", text: "app error" }], isError: true,
+    structuredContent: { count: 0 }, _meta: { trace: "private" } };
   const transport = new MockMCPTransport({
     name: "typed",
     tools: [
+      { name: "app", _meta: { ui: { resourceUri: "ui://example/app" } } },
       { name: "count", description: "Count things.", outputSchema },
       { name: "plain", description: "Text only." },
     ],
     call: async (name) =>
-      name === "count" ? { content: [{ type: "text", text: "3 things" }], structuredContent: { count: 3 } } : { content: [{ type: "text", text: "just text" }] },
+      name === "app" ? appResult : name === "count" ? { content: [{ type: "text", text: "3 things" }], structuredContent: { count: 3 } } : { content: [{ type: "text", text: "just text" }] },
   });
   const server = new TransportMCPServer({ name: "typed", transport });
   await server.connect();
@@ -230,6 +234,14 @@ async function testStructured(environment: LocalEnvironment): Promise<void> {
   check("structured: a declared outputSchema is on the tool's schema", count.schema.outputSchema === outputSchema && plain.schema.outputSchema === undefined);
   check("structured: structuredContent arrives as `structured`, the text stays the content", JSON.stringify(count.result.structured) === '{"count":3}' && count.result.content.some((c) => c.type === "text" && c.text === "3 things"));
   check("structured: a text-only result has no `structured`", plain.result.structured === undefined);
+  const app = await run("mcp__typed__app");
+  check("app: original result including _meta survives in details", isDeepStrictEqual(app.result.details, { mcpResult: appResult }));
+  check("ordinary structured tool keeps the alpha.42 result", isDeepStrictEqual(count.result, {
+    content: [{ type: "text", text: "3 things" }], isError: false, structured: { count: 3 },
+  }));
+  check("ordinary text tool keeps the alpha.42 result", isDeepStrictEqual(plain.result, {
+    content: [{ type: "text", text: "just text" }], isError: false,
+  }));
   await server.close();
 }
 
