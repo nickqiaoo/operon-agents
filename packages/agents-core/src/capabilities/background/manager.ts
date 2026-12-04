@@ -422,6 +422,7 @@ export class BackgroundManager implements BackgroundSpawner {
       foregroundSignal: options.foregroundSignal,
       detachSignal: options.detachSignal,
       foregroundTimeoutMs: options.foregroundTimeoutMs,
+      onForegroundTimeout: options.onForegroundTimeout,
       onLive: options.onLive,
       onDetachable: options.onDetachable,
       getExitCode: () => task.exitCode,
@@ -442,6 +443,7 @@ export class BackgroundManager implements BackgroundSpawner {
       readonly foregroundSignal: AbortSignal;
       readonly detachSignal?: AbortSignal;
       readonly foregroundTimeoutMs?: number;
+      readonly onForegroundTimeout?: "kill" | "detach";
       readonly onLive?: (chunk: string) => void;
       readonly onDetachable?: () => void;
       readonly getExitCode?: () => number | null;
@@ -462,8 +464,9 @@ export class BackgroundManager implements BackgroundSpawner {
     const settledP = new Promise<BackgroundTaskSettlement>((resolve) => {
       resolveSettled = resolve;
     });
-    let resolveDetached!: (taskId: string) => void;
-    const detachedP = new Promise<string>((resolve) => {
+    type Detached = Extract<AttachedOutcome, { kind: "detached" }>;
+    let resolveDetached!: (detached: Detached) => void;
+    const detachedP = new Promise<Detached>((resolve) => {
       resolveDetached = resolve;
     });
 
@@ -490,8 +493,13 @@ export class BackgroundManager implements BackgroundSpawner {
     const onForegroundAbort = (): void => kill("aborted");
     if (opts.foregroundSignal.aborted) kill("aborted");
     else opts.foregroundSignal.addEventListener("abort", onForegroundAbort);
+    const onTimeout = (): void => {
+      // Already being stopped: there is nothing left to keep running in the background.
+      if (opts.onForegroundTimeout === "detach" && cause === undefined) detachAs("timeout");
+      else kill("timeout");
+    };
     const timeoutTimer =
-      opts.foregroundTimeoutMs !== undefined ? setTimeout(() => kill("timeout"), opts.foregroundTimeoutMs) : undefined;
+      opts.foregroundTimeoutMs !== undefined ? setTimeout(onTimeout, opts.foregroundTimeoutMs) : undefined;
 
     // Start the task. Its output already goes to its durable location; the sink owns only stop
     // and settlement. On an error before settle, synthesize one so `settledP` always resolves.
@@ -517,7 +525,7 @@ export class BackgroundManager implements BackgroundSpawner {
         : undefined;
     if (detachableTimer !== undefined && typeof detachableTimer.unref === "function") detachableTimer.unref();
 
-    const onDetach = (): void => {
+    const detachAs = (reason: Detached["reason"]): void => {
       if (detached) return;
       detached = true;
       // The watcher is gone; the task keeps running and its file keeps growing, but nobody
@@ -527,8 +535,9 @@ export class BackgroundManager implements BackgroundSpawner {
       opts.foregroundSignal.removeEventListener("abort", onForegroundAbort);
       if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
       const taskId = this.adoptRunning(task, controller, sink, startPromise);
-      resolveDetached(taskId);
+      resolveDetached({ kind: "detached", taskId, reason });
     };
+    const onDetach = (): void => detachAs("requested");
     if (opts.detachSignal !== undefined) {
       if (opts.detachSignal.aborted) onDetach();
       else opts.detachSignal.addEventListener("abort", onDetach, { once: true });
@@ -537,11 +546,9 @@ export class BackgroundManager implements BackgroundSpawner {
     try {
       const outcome = await Promise.race([
         settledP.then((settlement) => ({ settlement }) as const),
-        detachedP.then((taskId) => ({ taskId }) as const),
+        detachedP,
       ]);
-      if ("taskId" in outcome) {
-        return { kind: "detached", taskId: outcome.taskId };
-      }
+      if ("taskId" in outcome) return outcome;
       let status: AttachedSettleStatus = outcome.settlement.status === "paused" ? "failed" : outcome.settlement.status;
       // A stop the backend could not confirm settles the TASK as failed; to the foreground caller
       // it is still the timeout or interrupt it asked for, flagged as possibly still running.

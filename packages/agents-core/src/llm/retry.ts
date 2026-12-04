@@ -132,24 +132,59 @@ export async function streamWithRetry(input: StreamWithRetryInput): Promise<Stre
 /**
  * `model.complete` with the request retries a step gets, for callers outside the turn loop.
  * `policy` overrides the model's, for a caller that cannot wait minutes.
+ * With `until`, the answer is taken as soon as its text satisfies it, without waiting for the
+ * rest — a stop sequence that works on every API and model.
  */
 export async function completeWithRetry(
   model: ChatModel,
   request: LlmRequest,
-  call?: CallOptions,
+  call?: CallOptions & { readonly until?: (text: string) => boolean },
   policy?: Partial<RequestRetryPolicy>,
   logger: Logger = noopLogger,
 ): Promise<AssistantMessage> {
   const resolved = { ...requestPolicyOf(model), ...policy };
+  const { until, ...callOptions } = call ?? {};
   for (let retries = 0; ; retries++) {
     let exchange: HttpExchange | undefined;
-    const message = await model.complete(request, { ...call, onHttpExchange: (seen) => { exchange = seen; } });
+    const attemptCall: CallOptions = { ...callOptions, onHttpExchange: (seen) => { exchange = seen; } };
+    const message = until === undefined
+      ? await model.complete(request, attemptCall)
+      : await completeUntil(model, request, attemptCall, until);
     if (message.stopReason !== "error" || isContextOverflowMessage(message.errorMessage ?? "")) return message;
     const delayMs = requestRetryDelayMs(message, exchange, retries, resolved);
     if (delayMs === undefined) return message;
     logger.log("warn", "llm retry", { model: model.id, attempt: retries + 1, maxAttempts: resolved.maxRetries, delayMs, reason: message.errorMessage });
     await abortableSleep(delayMs, call?.signal);
   }
+}
+
+/** How long a response whose answer was already taken may run on before it is cut off. */
+const UNREAD_TAIL_MS = 1_000;
+
+/**
+ * `model.complete`, returning at the first text that satisfies `until`. The rest is not aborted on
+ * the spot: a model that is done anyway ends within moments, and its connection stays reusable.
+ */
+async function completeUntil(
+  model: ChatModel,
+  request: LlmRequest,
+  call: CallOptions,
+  until: (text: string) => boolean,
+): Promise<AssistantMessage> {
+  const cut = new AbortController();
+  const signal = call.signal === undefined ? cut.signal : AbortSignal.any([call.signal, cut.signal]);
+  const stream = model.stream(request, { ...call, signal });
+  let text = "";
+  for await (const event of stream) {
+    if (event.type !== "text_delta") continue;
+    text += event.delta;
+    if (!until(text)) continue;
+    const timer = setTimeout(() => cut.abort(), UNREAD_TAIL_MS);
+    const settled = (): void => clearTimeout(timer);
+    void stream.result().then(settled, settled);
+    return { ...event.partial, content: [{ type: "text", text }], stopReason: "stop" };
+  }
+  return stream.result();
 }
 
 /** Test doubles cast to `ChatModel` carry no policy. */

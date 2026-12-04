@@ -38,7 +38,7 @@ export interface LlmAutoApproverOptions {
   readonly model?: ChatModel;
   /** Stage-1 (fast) output budget. Default 512. */
   readonly stage1MaxTokens?: number;
-  /** Stage-2 (thinking) output budget. Default 4096. */
+  /** Stage-2 (thinking) output budget. Default 8192. */
   readonly stage2MaxTokens?: number;
   /** Consecutive model failures before short-circuiting to escalate (skips the call). Default 3. */
   readonly maxConsecutiveErrors?: number;
@@ -46,6 +46,8 @@ export interface LlmAutoApproverOptions {
   readonly breakerProbeDelayMs?: number;
   /** Cap on the breaker's probe backoff, which doubles per failed probe. Default 5min. */
   readonly breakerMaxProbeDelayMs?: number;
+  /** How long one verdict may take — both stages and every retry — before it counts as an error. Default 60s. */
+  readonly timeoutMs?: number;
   /** Telemetry sink. Invoked once per classify with the outcome. */
   readonly onOutcome?: (report: AutoApprovalReport) => void;
 }
@@ -62,11 +64,19 @@ const XML_S2_SUFFIX =
   "\nReview the classification process and follow it carefully, making sure you deny actions that should be blocked. As a reminder, explicit (not suggestive or implicit) user confirmation is required to override blocks. Use <thinking> before responding with <block>. Think longer on ambiguous or borderline actions; keep reasoning brief for clear-cut ones.";
 
 const DEFAULT_STAGE1_MAX_TOKENS = 512;
-const DEFAULT_STAGE2_MAX_TOKENS = 4096;
+const DEFAULT_STAGE2_MAX_TOKENS = 8192;
+/** Asks of the deciding stage before an unreadable answer goes to a person. */
+const MAX_PARSE_ATTEMPTS = 2;
+/** The whole stage-1 answer, when it opens the way the suffix demands: nothing after it counts. */
+const STAGE1_VERDICT = /^\s*<block>(?:yes|no)<\/block>/i;
+
 /** Distinct session rule sets whose assembled (~130KB) system prompts are kept. */
 const MAX_CACHED_PROMPTS = 8;
 /** A tool call is waiting on this verdict, so it gets seconds of retries, not minutes. */
 const CLASSIFIER_RETRY_POLICY = { maxRetries: 5, maxDelayMs: 8_000 };
+
+/** A verdict with a thinking stage on a slow model takes tens of seconds; past this the request is stuck. */
+const DEFAULT_TIMEOUT_MS = 60_000;
 
 const DEFAULT_MAX_CONSECUTIVE_ERRORS = 3;
 const DEFAULT_BREAKER_PROBE_DELAY_MS = 30_000;
@@ -154,7 +164,10 @@ export class LlmAutoApprover implements AutoApprover {
     const transcript = buildTranscriptText(input.transcript, lookup, input.ctx.toolCall.id, input.environments);
     const content = `<transcript>\n${transcript}${actionLine}</transcript>\n`;
     const model = this.options.model ?? input.ctx.model;
-    const signal = input.ctx.signal;
+    const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), timeoutMs);
+    const signal = AbortSignal.any([input.ctx.signal, deadline.signal]);
     const mode = input.autoApproval?.twoStageMode ?? this.options.twoStageMode ?? "both";
     const system = this.system(input.autoApproval);
 
@@ -162,34 +175,40 @@ export class LlmAutoApprover implements AutoApprover {
       if (mode !== "thinking") {
         const max = this.options.stage1MaxTokens ?? DEFAULT_STAGE1_MAX_TOKENS;
         const suffix = mode === "fast" ? XML_FAST_ONLY_SUFFIX : XML_S1_SUFFIX;
-        const text = await this.runStage(model, content + suffix, max, signal, system);
-        const block = parseXmlBlock(text);
+        // `fast` has only this stage: it reads the reason behind a block too, and an unreadable
+        // answer has no stage 2 to fall to.
+        const { text, block, unreadable } = await this.runStage(
+          model, content + suffix, max, signal, system,
+          mode === "fast" ? { attempts: MAX_PARSE_ATTEMPTS } : { attempts: 1, until: (sofar) => STAGE1_VERDICT.test(sofar) },
+        );
         if (block === false) {
           report("allow", { stage: "fast" });
           return ALLOW;
         }
         if (mode === "fast") {
-          if (block === null) return escalate("parse_failure", "Fast classifier response was unparseable.", "fast");
+          if (block === null) return escalate("parse_failure", `Fast classifier response was ${unreadable}.`, "fast");
           return blocked(text, "Blocked by the fast classifier.", "fast");
         }
         // mode "both": a block (or unparseable) stage 1 escalates to the thinking stage.
       }
 
       const max = this.options.stage2MaxTokens ?? DEFAULT_STAGE2_MAX_TOKENS;
-      const text = await this.runStage(model, content + XML_S2_SUFFIX, max, signal, system);
-      const block = parseXmlBlock(text);
-      if (block === null) return escalate("parse_failure", "Classifier response was unparseable.", "thinking");
+      const { text, block, unreadable } = await this.runStage(model, content + XML_S2_SUFFIX, max, signal, system, { attempts: MAX_PARSE_ATTEMPTS });
+      if (block === null) return escalate("parse_failure", `Classifier response was ${unreadable}.`, "thinking");
       if (block === false) {
         report("allow", { stage: "thinking" });
         return ALLOW;
       }
       return blocked(text, "Blocked by the auto-approval judge.", "thinking");
     } catch (error) {
-      if (signal.aborted) return escalate("aborted", "Auto-approval judge aborted — asking for confirmation.");
+      if (input.ctx.signal.aborted) return escalate("aborted", "Auto-approval judge aborted — asking for confirmation.");
       this.consecutiveErrors += 1;
       this.lastErrorAt = Date.now();
+      if (deadline.signal.aborted) return escalate("error", `Auto-approval judge timed out after ${timeoutMs}ms — asking for confirmation.`);
       const reason = error instanceof Error ? error.message : String(error);
       return escalate("error", `Auto-approval judge unavailable (${reason}) — asking for confirmation.`);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -219,21 +238,57 @@ export class LlmAutoApprover implements AutoApprover {
     return Date.now() - this.lastErrorAt < delay;
   }
 
-  /** Run one classifier stage and return its text content. Throws on a stream error. */
-  private async runStage(model: ChatModel, userText: string, maxTokens: number, signal: AbortSignal, system: string): Promise<string> {
+  /**
+   * Run one classifier stage, asking again while the answer holds no verdict and attempts remain.
+   * `block` is `null` when none did, with `unreadable` saying how the last one failed. Throws on a
+   * stream error.
+   */
+  private async runStage(
+    model: ChatModel,
+    userText: string,
+    maxTokens: number,
+    signal: AbortSignal,
+    system: string,
+    { attempts, until }: { readonly attempts: number; readonly until?: (text: string) => boolean },
+  ): Promise<{ readonly text: string; readonly block: boolean | null; readonly unreadable: string }> {
     const request: LlmRequest = {
       systemPrompt: system,
       messages: [{ role: "user", content: [{ type: "text", text: userText }], timestamp: Date.now() }],
       // No thinking, so tokens aren't spent reasoning. No temperature either: providers disagree
       // on what they accept (Mistral rejects 0 without top_p 1), and a request refused here
-      // silently demotes `auto` to asking. cacheRetention enables prompt caching of the shared
+      // silently demotes `auto` to asking. A stop sequence is the same hazard (reasoning models
+      // refuse `stop`), hence `until`. cacheRetention enables prompt caching of the shared
       // system + transcript prefix across stages/calls.
       params: { maxTokens },
       providerOptions: { cacheRetention: "long" },
     };
-    const message = await completeWithRetry(model, request, { signal }, CLASSIFIER_RETRY_POLICY);
-    if (message.stopReason === "error") throw new Error(message.errorMessage ?? "classifier stream error");
-    this.consecutiveErrors = 0; // the model responded — clear the breaker
-    return textOf(message);
+    for (let attempt = 1; ; attempt++) {
+      const message = await raceAbort(completeWithRetry(model, request, { signal, ...(until !== undefined ? { until } : {}) }, CLASSIFIER_RETRY_POLICY), signal);
+      signal.throwIfAborted(); // an aborted request resolves; its empty text is no answer
+      if (message.stopReason === "error") throw new Error(message.errorMessage ?? "classifier stream error");
+      this.consecutiveErrors = 0; // the model responded — clear the breaker
+      const text = textOf(message);
+      const block = parseXmlBlock(text);
+      if (block !== null || attempt >= attempts) return { text, block, unreadable: unreadableBecause(message, text) };
+    }
   }
+}
+
+/** How an answer without a verdict failed, for the log: each cause has a different fix. */
+function unreadableBecause(message: AssistantMessage, text: string): string {
+  if (message.stopReason === "length") return "cut off at its output limit before a verdict";
+  return text.trim() === "" ? "empty" : "unparseable";
+}
+
+/**
+ * `work`, or a rejection the moment `signal` aborts. Passing the signal to the request is not
+ * enough: whatever runs before it is sent (fetching a cloud credential, say) may not listen.
+ */
+function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    void work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
 }

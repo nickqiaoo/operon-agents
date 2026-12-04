@@ -69,6 +69,9 @@ export interface AttachedRunOptions extends ProcessSpawnOptions {
   readonly detachSignal?: AbortSignal;
   /** Foreground-only timeout (ms). Applies while attached; dropped on detach. */
   readonly foregroundTimeoutMs?: number;
+  /** What the foreground timeout does: stop the command (default), or move it to the background
+   *  and let it finish there. A driver that cannot detach stops it either way. */
+  readonly onForegroundTimeout?: "kill" | "detach";
   /** Live output tap while attached — feed the tool's result builder + `ctx.onUpdate`.
    *  Stops being called the instant the run detaches (output then flows to the task tail). */
   readonly onLive?: (chunk: string) => void;
@@ -135,7 +138,7 @@ export type AttachedOutcome =
        *  ended — it may still be running. Absent when the stop was confirmed or never needed. */
       readonly stillRunning?: boolean;
     }
-  | { readonly kind: "detached"; readonly taskId: string };
+  | { readonly kind: "detached"; readonly taskId: string; readonly reason: "requested" | "timeout" };
 
 export interface BackgroundSpawner {
   spawnCommand(start: CommandStarter, command: string, description: string, options?: ProcessSpawnOptions): string;

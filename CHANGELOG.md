@@ -7,6 +7,22 @@ version and are released together, so this file covers all of them.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.42] — 2026-12-04
+
+### Added
+
+- `LlmAutoApprover` takes `timeoutMs` (default 60s) for a whole verdict, both stages and every retry. Past it the action goes to the approval prompt. `createAutoApprover`'s `timeoutMs` now applies to chat models too.
+
+### Changed
+
+- A foreground `Bash` command still running when its `timeout` passes, explicit or default, moves to the background instead of being killed. It is still killed where there is no background capability and for nested calls, whose program would take the notice for the command's output.
+- The result of a call moved to the background through `detach` says the user moved it.
+- `LlmAutoApprover` takes stage 1's verdict as soon as it is there instead of waiting for the rest of the answer, asks the deciding stage once more when its answer holds no verdict, and gives stage 2 8192 output tokens (was 4096). The escalation reason now tells an answer that was cut off or empty from one that could not be parsed.
+
+### Fixed
+
+- A judge request that never answered left the call waiting with no end, looking like a running command.
+
 ## [0.1.0-alpha.41] — 2026-12-03
 
 ### Added

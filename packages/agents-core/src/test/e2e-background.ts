@@ -387,6 +387,7 @@ async function testForegroundBashDetachesToSameFile(): Promise<void> {
     check("foreground detach: the same file contains output from both phases", false);
     return;
   }
+  check("foreground detach: says the user moved it", text.startsWith(`Moved to background task ${taskId} by the user.`));
   check("foreground detach: reports its canonical output file", logPath.endsWith(".log"));
   const settled = await mgr.wait(taskId, 3_000);
   const logged = (await ENVIRONMENT.files.read(logPath)).toString("utf-8");
@@ -394,6 +395,49 @@ async function testForegroundBashDetachesToSameFile(): Promise<void> {
     "foreground detach: the same file contains output from both phases",
     settled?.status === "completed" && logged.includes("before\n") && logged.includes("after\n"),
   );
+}
+
+/** A foreground Bash that outlives its `timeout` is moved to the background instead of being killed. */
+async function testForegroundTimeoutMovesToBackground(): Promise<void> {
+  const mgr = new BackgroundManager();
+  mgr.attach({});
+  const run = async (command: string, extra: Record<string, unknown> = {}) => {
+    const base = { turnId: "t", toolCallId: "bash-timeout", signal: new AbortController().signal, environment: ENVIRONMENT };
+    const plan = await bashTool.resolve({ command, timeout: 1 }, base);
+    const result = await plan.run({ ...base, background: mgr, ...extra } as Parameters<typeof plan.run>[0]);
+    return { result, text: result.content.map((part) => (part.type === "text" ? part.text : "")).join("") };
+  };
+
+  const { result, text } = await run("printf 'before\\n'; perl -e 'select undef,undef,undef,1.6'; printf 'after\\n'");
+  const taskId = (result.details as { backgroundTaskId?: string } | undefined)?.backgroundTaskId;
+  check("timeout: an explicit timeout moves the command to the background, as a success", result.isError !== true && taskId !== undefined);
+  check("timeout: the model is told it was not stopped", text.includes("still running after 1s") && text.includes("not stopped"));
+  const logPath = /output_log: (\S+)/.exec(text)?.[1];
+  const settled = taskId === undefined ? undefined : await mgr.wait(taskId, 5_000);
+  const logged = logPath === undefined ? "" : (await ENVIRONMENT.files.read(logPath)).toString("utf-8");
+  check("timeout: the command finishes there, output intact", settled?.status === "completed" && logged.includes("before\n") && logged.includes("after\n"));
+
+  const nested = await run("perl -e 'select undef,undef,undef,30'", { nested: true });
+  check("timeout: a call a program awaits is still killed", nested.result.isError === true && nested.text.includes("killed by timeout"));
+  const inline = await run("perl -e 'select undef,undef,undef,30'", { background: undefined });
+  check("timeout: without a task system it is still killed", inline.result.isError === true && inline.text.includes("killed by timeout"));
+
+  // Interrupted before the timeout, and slow to die: the timeout must not adopt a dying command.
+  const before = mgr.list(false).length;
+  const foreground = new AbortController();
+  const slowToDie: CommandStarter = ({ signal }) =>
+    new Promise((resolve) => {
+      signal.addEventListener("abort", () => setTimeout(() => resolve({ stdout: "", stderr: "", exitCode: undefined, timedOut: false, truncated: false, terminated: true }), 120), { once: true });
+    });
+  setTimeout(() => foreground.abort(), 10);
+  const stopping = await mgr.runCommandAttached(slowToDie, "npm test", "bash: npm test", {
+    foregroundSignal: foreground.signal,
+    foregroundTimeoutMs: 50,
+    onForegroundTimeout: "detach",
+    logPath: "/tmp/operon-background-test-stopping.log",
+    environment: ENVIRONMENT,
+  });
+  check("timeout: a command already being stopped is not moved", stopping.kind === "settled" && stopping.status === "killed" && mgr.list(false).length === before);
 }
 
 async function testCapAndKinds(): Promise<void> {
@@ -1058,6 +1102,7 @@ async function main(): Promise<void> {
   await testForegroundHasOneShape();
   await testDetachableIsOfferedLate();
   await testForegroundBashDetachesToSameFile();
+  await testForegroundTimeoutMovesToBackground();
   await testCapAndKinds();
   await testDurableOutputRefsAndOrderedPersistence();
   await testStorelessBackgroundAgentIsRejected();

@@ -33,7 +33,7 @@ const BashInput = z.object({
     .positive()
     .max(MAX_TIMEOUT_S)
     .optional()
-    .describe(`Optional timeout in seconds for the command to execute. Default ${String(DEFAULT_TIMEOUT_S)}s, max ${String(MAX_TIMEOUT_S)}s.`),
+    .describe(`Optional: how many seconds to wait for the command. One still running then is moved to the background, not stopped. Default ${String(DEFAULT_TIMEOUT_S)}s, max ${String(MAX_TIMEOUT_S)}s.`),
   run_in_background: z.boolean().optional().describe("Whether to run the command as a background task."),
 });
 
@@ -59,14 +59,15 @@ const BASH_DESCRIPTION = [
   "",
   "**Waiting:**",
   "- Do not sleep between commands that can run immediately — just run them.",
-  "- To be told when a long-running command finishes, use `run_in_background`. No sleep needed.",
+  `- A foreground command that is still running when its \`timeout\` passes (default ${String(DEFAULT_TIMEOUT_S)}s, max ${String(MAX_TIMEOUT_S)}s) is NOT stopped: it keeps running as a background task, and you get its task ID and output_log exactly as with \`run_in_background\`. Do not run the command again; use BackgroundStop if you no longer need it. Only where background tasks are unavailable, or for a call made from inside a program, is it killed instead.`,
+  "- To be told when a long-running command finishes, use `run_in_background` — also for one meant to run forever, such as a server. No sleep needed.",
   "- To be told each time something happens in a running process (an ERROR line in a log, a CI step finishing, a file changing), use the Monitor tool: each line its command prints is a notification. For a single \"tell me when it is ready\", use `run_in_background` with a command that exits when the condition holds, e.g. `until grep -q \"Ready\" dev.log; do sleep 0.5; done`.",
   "- A foreground command that starts with `sleep N` (N ≥ 2) is blocked when Monitor is available. If you need a short delay (rate limiting, deliberate pacing), keep it under 2 seconds.",
   "- Do not retry failing commands in a sleep loop — diagnose the root cause.",
   "",
   "**Guidelines for safety and security:**",
   "- Each shell tool call will be executed in a fresh shell environment. The shell variables, current working directory changes, and the shell history is not preserved between calls.",
-  `- The tool call will return after the command is finished. You shall not use this tool to execute an interactive command or a command that may run forever. For possibly long-running foreground commands, set the \`timeout\` argument in seconds. Foreground commands default to ${String(DEFAULT_TIMEOUT_S)}s and allow up to ${String(MAX_TIMEOUT_S)}s.`,
+  "- Do not use this tool for interactive commands.",
   "- Commands get no terminal and stdin is empty, so nothing can answer a prompt. Never use interactive flags such as `git rebase -i` or `git add -i`; pass input up front instead (`--yes`/`-y`, `printf 'y\\n' | command`).",
   "- Avoid using `..` to access files or directories outside of the working directory.",
   "- Avoid modifying files outside of the working directory unless explicitly instructed to do so.",
@@ -121,7 +122,7 @@ export const bashTool = defineTool({
       },
       approvalRule: `Bash(${escapeRuleSubjectLiteral(args.command)})`,
       matchesRule: (ruleArgs) => matchesBashRule(ruleArgs, args.command),
-      run: (runCtx) => execute(args, runCtx.environment, runCtx.signal, runCtx.background, runCtx.onUpdate, runCtx.detachSignal, runCtx.address, runCtx.toolCallId),
+      run: (runCtx) => execute(args, runCtx.environment, runCtx.signal, runCtx.background, runCtx.onUpdate, runCtx.detachSignal, runCtx.address, runCtx.toolCallId, runCtx.nested),
     };
   },
 });
@@ -208,6 +209,7 @@ async function execute(
   detachSignal?: AbortSignal,
   parentAddress?: string,
   toolCallId?: string,
+  nested?: boolean,
 ): Promise<ToolResult> {
   if (signal.aborted) return errorResult("Aborted before command started");
   if (args.command.length === 0) return errorResult("Command cannot be empty.");
@@ -304,6 +306,8 @@ async function execute(
       foregroundSignal: signal,
       ...(detachSignal !== undefined ? { detachSignal } : {}),
       foregroundTimeoutMs: timeoutMs,
+      // A program awaiting this call would take "moved to background" for the command's output.
+      onForegroundTimeout: nested === true ? "kill" : "detach",
       // Attached mode passes logPath+environment so the driver knows WHERE this command's output
       // lives; with the live tap below it tails that file while we stay attached, and stops
       // the moment we detach. The no-manager inline path omits them and receives the pipe.
@@ -322,6 +326,7 @@ async function execute(
     return errorResult(error instanceof Error ? error.message : String(error));
   }
 
+  const label = timeoutMs % 1000 === 0 ? `${String(timeoutMs / 1000)}s` : `${String(timeoutMs)}ms`;
   if (outcome.kind === "detached") {
     // Correlation link: the UI re-subscribes this card from tool.progress to the background task.
     onUpdate?.({ kind: "custom", customKind: "detached", customData: { taskId: outcome.taskId } });
@@ -330,7 +335,9 @@ async function execute(
         {
           type: "text",
           text:
-            `Moved to background task ${outcome.taskId}.\n` +
+            (outcome.reason === "timeout"
+              ? `Command still running after ${label}; moved to background task ${outcome.taskId}. It was not stopped.\n`
+              : `Moved to background task ${outcome.taskId} by the user.\n`) +
             (logPath !== undefined ? `output_log: ${logPath}\n` : "") +
             "You will be notified when it completes — do not poll it." +
             (logPath !== undefined ? " Read the output log with Read when you need it; it stays readable even after this session's process exits." : "") +
@@ -341,7 +348,6 @@ async function execute(
     };
   }
 
-  const label = timeoutMs % 1000 === 0 ? `${String(timeoutMs / 1000)}s` : `${String(timeoutMs)}ms`;
   // In file mode the whole output was ALSO written to a log file. When the result had to drop
   // some of it, say where the rest is — the bytes exist and are readable, and a bare "output is
   // truncated" would strand the model one step from the answer. Only on truncation: naming the

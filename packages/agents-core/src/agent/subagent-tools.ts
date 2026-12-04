@@ -462,7 +462,7 @@ export function buildAgentTool<TContext>(
                 {
                   type: "text",
                   text: [
-                    `Moved to background task ${taskId}.`,
+                    `Moved to background task ${taskId} by the user.`,
                     `agent_id: ${agentId}`,
                     `status: ${status}`,
                     `actual_subagent_type: ${sub.name}`,

@@ -63,6 +63,8 @@ export interface ToolCallStepContext {
    * be authorized through the ordinary audited path.
    */
   readonly answers?: Record<string, ApprovalResponse>;
+  /** The calls under this step were made by a running tool, not by the model. */
+  readonly nested?: boolean;
 }
 
 export interface ToolBatchResult {
@@ -397,6 +399,7 @@ async function runAndFinalize(
         responder: step.responder,
         ...(step.hostContext !== undefined ? { context: step.hostContext } : {}),
         ...(detachSignal !== undefined ? { detachSignal } : {}),
+        ...(step.nested === true ? { nested: true } : {}),
         suspend: (request: ToolInputRequest, state?: unknown): never => {
           throw new ToolSuspendSignal(request, snapshotSuspendState(call.name, state));
         },
@@ -472,7 +475,7 @@ async function runAndFinalize(
 function createNestedDispatcher(step: ToolCallStepContext, parent: ToolCall): NestedToolDispatcher {
   // A nested call is never a resume: `step.resume` belongs to the interrupted batch, not to
   // calls made from inside it.
-  const nestedStep: ToolCallStepContext = { ...step, resume: undefined };
+  const nestedStep: ToolCallStepContext = { ...step, resume: undefined, nested: true };
   const scheduler = new ToolScheduler<CallOutcome>();
   let sequence = 0;
   return {

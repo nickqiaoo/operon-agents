@@ -146,15 +146,13 @@ export interface CreateAutoApproverOptions extends Omit<LlmAutoApproverOptions, 
   readonly model?: ChatModel | DecisionModel;
   /** Decision models only. */
   readonly allowProbability?: number;
-  /** Decision models only. */
-  readonly timeoutMs?: number;
 }
 
 /** Builds the judge that fits the configured model, so callers configure one model and nothing else. */
 export function createAutoApprover(options: CreateAutoApproverOptions = {}): AutoApprover {
   const { model, allowProbability, timeoutMs, ...llmOptions } = options;
   if (!(model instanceof DecisionModel)) {
-    return new LlmAutoApprover({ ...llmOptions, ...(model ? { model } : {}) });
+    return new LlmAutoApprover({ ...llmOptions, ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(model ? { model } : {}) });
   }
   return new DecisionAutoApprover({
     model,
