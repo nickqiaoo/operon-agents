@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { Duplex, PassThrough, type Readable } from "node:stream";
 import {
   BaseEnvironment,
@@ -298,15 +298,17 @@ async function main(): Promise<void> {
   const detected = detectOsInfo();
   check("shell-env: detectOsInfo probes host", detected.shellPath.length > 0 && detected.osKind.length > 0 && detected.shellName.length > 0);
 
-  const repoEnvironment = new LocalEnvironment(process.cwd());
-  const ctx = await collectGitContext(repoEnvironment, process.cwd());
-  check("git-context: detects this repository", ctx.isRepo === true);
-  check("git-context: reports a branch", typeof ctx.branch === "string" && ctx.branch!.length > 0);
-  check("git-context: collects recent commits", ctx.recentCommits.length > 0);
-
-  const tmp = path.join(os.tmpdir(), `agents-environment-ext-${process.pid}`);
-  await mkdir(tmp, { recursive: true });
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "agents-environment-ext-"));
   try {
+    const repo = path.join(tmp, "repo");
+    execFileSync("git", ["init", "--quiet", "-b", "fixture", repo]);
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com",
+      "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "fixture"], { cwd: repo });
+    const ctx = await collectGitContext(new LocalEnvironment(repo), repo);
+    check("git-context: detects this repository", ctx.isRepo === true);
+    check("git-context: reports a branch", ctx.branch === "fixture");
+    check("git-context: collects recent commits", ctx.recentCommits.length > 0);
+
     const nonRepo = await collectGitContext(new LocalEnvironment(tmp), tmp);
     check("git-context: non-repo dir → isRepo false", nonRepo.isRepo === false && nonRepo.recentCommits.length === 0);
   } finally {
