@@ -236,7 +236,7 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
           {
             type: "text",
             text: [
-              `Moved to background task ${taskId}.`,
+              `Moved to background task ${taskId}${runInBackground ? "" : " by the user"}.`,
               `program: ${description}`,
               "automatic_notification: true",
               "",

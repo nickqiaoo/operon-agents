@@ -308,6 +308,7 @@ return { a: a.includes("hello"), c: c.includes("again"), issues: listed.issues.l
       (event): event is Extract<AgentEvent, { type: "tool.result" }> => event.type === "tool.result" && event.toolName === RUN_CODE_NAME && event.parentToolCallId === undefined,
     );
     const details = parentResult?.result.details as RunCodeDetails | undefined;
+    check("background: a program asked to run there is not put down to the user", parentResult !== undefined && textOf(parentResult).startsWith(`Moved to background task ${details?.taskId}.`));
     check("background: the call returns at once with a task id", result.output === "done" && details?.movedToBackground === true && typeof details.taskId === "string");
     const taskId = details?.taskId ?? "";
     let task = (session.core.requireService("background").list(false)).find((t) => t.taskId === taskId);
@@ -356,6 +357,7 @@ return { a: a.includes("hello"), c: c.includes("again"), issues: listed.issues.l
     );
     const details = parentResult?.result.details as RunCodeDetails | undefined;
     check("detach: the tool announced it could be detached, and was", detachedAt !== undefined && details?.movedToBackground === true && result.output === "done");
+    check("detach: the result says the user moved it", parentResult !== undefined && textOf(parentResult).startsWith(`Moved to background task ${details?.taskId} by the user.`));
     check("detach: console lines streamed as progress while attached", events.some((event) => event.type === "tool.progress" && event.toolName === RUN_CODE_NAME && event.update.kind === "stdout" && event.update.text === "tick"));
     const taskId = details?.taskId ?? "";
     let task = (session.core.requireService("background").list(false)).find((t) => t.taskId === taskId);

@@ -159,6 +159,8 @@ export interface ToolRunContext<TContext = unknown> extends ToolContextBase<TCon
    * detached (a live process/subagent/workflow) on a session with the background capability.
    */
   readonly detachSignal?: AbortSignal;
+  /** The call was made by another running tool (through its `dispatch`), not by the model. */
+  readonly nested?: boolean;
 }
 
 export interface ToolPlan {

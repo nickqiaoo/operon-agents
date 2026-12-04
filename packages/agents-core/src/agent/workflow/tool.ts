@@ -493,7 +493,7 @@ export function buildWorkflowTool<TContext>(
               {
                 type: "text",
                 text: [
-                  `Moved to background task ${taskId}.`,
+                  `Moved to background task ${taskId} by the user.`,
                   `runId: ${runId}`,
                   `workflow: ${meta.name}`,
                   "automatic_notification: true",
