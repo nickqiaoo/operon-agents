@@ -22,7 +22,7 @@ export { applyMcpToolFilter, createMCPToolStaticFilter } from "./filter.ts";
 export { qualifyMcpToolName, sanitizeMcpNamePart, isMcpToolName } from "./tool-naming.ts";
 export { convertMcpContentBlock, mcpResultToContent, MCP_MAX_OUTPUT_CHARS, MCP_MAX_IMAGE_PART_BYTES } from "./output.ts";
 
-export { mcpToolProvider, wrapMcpTool } from "./provider.ts";
+export { mcpToolProvider, wrapMcpTool, type McpToolCallOptions } from "./provider.ts";
 export { mcpCapability } from "./capability.ts";
 export type { MCPCapabilityOptions } from "./capability.ts";
 

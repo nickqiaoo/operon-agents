@@ -229,7 +229,7 @@ export function workspaceMcpCapability(options: WorkspaceMcpCapabilityOptions): 
       await bound.reconnect(name);
     },
     onStatusChange: (listener) => bound?.onStatusChange(listener) ?? (() => {}),
-    toolProviders: () => bound?.toolProviders() ?? [],
+    toolProviders: (callOptions) => bound?.toolProviders(callOptions) ?? [],
     // The pool connects and shuts down; a viewer does neither.
     connect: async () => {},
     shutdown: async () => {},

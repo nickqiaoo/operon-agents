@@ -20,11 +20,22 @@ async function defaultErrorText(server: MCPServer, toolName: string, error: unkn
   return `MCP tool "${toolName}" on server "${server.name}" failed: ${error instanceof Error ? error.message : String(error)}`;
 }
 
-export function wrapMcpTool(server: MCPServer, def: MCPTool): Tool {
+/** How the tools of one server are called, for the session that offers them. */
+export interface McpToolCallOptions {
+  /**
+   * Sent as `_meta` with every call. Core never reads it: it is how a host tells its own servers
+   * which of its sessions (or users, or tenants) is calling, per call, so sessions that differ only
+   * in that can still share one connection.
+   */
+  readonly callMeta?: Readonly<Record<string, unknown>>;
+}
+
+export function wrapMcpTool(server: MCPServer, def: MCPTool, options: McpToolCallOptions = {}): Tool {
   const qualifiedName = qualifyMcpToolName(server.name, def.name);
   const rawName = def.name;
   const ui = isRecord(def._meta) ? def._meta.ui : undefined;
   const hasAppResource = isRecord(ui) && typeof ui.resourceUri === "string" && ui.resourceUri.length > 0;
+  const meta = options.callMeta !== undefined ? { ...options.callMeta } : undefined;
   return {
     schema: {
       name: qualifiedName,
@@ -41,7 +52,7 @@ export function wrapMcpTool(server: MCPServer, def: MCPTool): Tool {
         display: { kind: "mcp_call", title: qualifiedName, detail: def.description },
         run: async (ctx): Promise<ToolResult> => {
           try {
-            const result = await server.callTool(rawName, args, { signal: ctx.signal });
+            const result = await server.callTool(rawName, args, { signal: ctx.signal, ...(meta !== undefined ? { meta } : {}) });
             const { content, isError } = mcpResultToContent(result, qualifiedName);
             return {
               content, isError,
@@ -58,13 +69,13 @@ export function wrapMcpTool(server: MCPServer, def: MCPTool): Tool {
   };
 }
 
-export function mcpToolProvider(server: MCPServer): ToolProvider {
+export function mcpToolProvider(server: MCPServer, options: McpToolCallOptions = {}): ToolProvider {
   return {
     id: `mcp:${server.name}`,
     listTools: async (ctx: RunContext): Promise<readonly Tool[]> => {
       const raw = await server.listTools();
       const filtered = await applyMcpToolFilter(server.toolFilter, raw, { serverName: server.name, ctx });
-      return filtered.map((def) => wrapMcpTool(server, def));
+      return filtered.map((def) => wrapMcpTool(server, def, options));
     },
   };
 }

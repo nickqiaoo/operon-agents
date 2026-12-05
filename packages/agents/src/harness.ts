@@ -511,6 +511,12 @@ export interface DefaultCapabilitiesOptions {
    *  Connections the session only views (the process's, a directory pool's) were made elsewhere. */
   readonly mcpTransportFactory?: McpServersCapabilityOptions["transportFactory"];
   /**
+   * Sent as `_meta` with every MCP tool call this session makes, on its own connections and the
+   * ones it only views alike. The kernel never reads it: it is how a host tells its own servers
+   * which of its sessions is calling, without a connection per session.
+   */
+  readonly mcpCallMeta?: McpServersCapabilityOptions["callMeta"];
+  /**
    * The session belongs to one tenant among many (a managed host's default): nothing the process
    * shares reaches it — no process-wide MCP set, skill scan, OAuth service or directory pool —
    * MCP runs over http only, and no server may read its token from the process environment.
@@ -584,6 +590,7 @@ export function defaultCapabilities(given: DefaultCapabilitiesOptions = {}): Cap
     ...(options.mcpCredentials !== undefined ? { credentials: options.mcpCredentials } : {}),
     ...(options.mcpTransportFactory !== undefined ? { transportFactory: options.mcpTransportFactory } : {}),
     ...(mcpRoots !== undefined ? { roots: mcpRoots } : {}),
+    ...(options.mcpCallMeta !== undefined ? { callMeta: options.mcpCallMeta } : {}),
   };
   // Everything this session would connect that is not private to it: the directory's servers
   // last, so they win over a same-named plugin server the way they did as a session overlay.
@@ -698,9 +705,9 @@ function onlyServers(shared: McpServersHandle, names: ReadonlySet<string>): McpS
       if (names.has(view.name)) listener(view);
     }),
     // One provider per server, in the order `list()` reports them.
-    toolProviders: () => {
+    toolProviders: (callOptions) => {
       const views = shared.list();
-      return shared.toolProviders().filter((_provider, index) => {
+      return shared.toolProviders(callOptions).filter((_provider, index) => {
         const view = views[index];
         return view !== undefined && names.has(view.name);
       });

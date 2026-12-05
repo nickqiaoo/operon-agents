@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { testRunner, openTestSession } from "./faux.ts";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "./faux.ts";
-import { defineModel, defineAgent, Runner, LocalEnvironment, type RunContext, type Message } from "../index.ts";
+import { defineModel, defineAgent, Runner, LocalEnvironment, type RunContext, type Message, type Tool } from "../index.ts";
 import { testRunContext } from "./faux.ts";
 import {
   TransportMCPServer,
@@ -11,8 +11,12 @@ import {
   qualifyMcpToolName,
   mcpResultToContent,
   wrapMcpTool,
+  createMcpServers,
+  mcpServersCapability,
   type MockMCPFixture,
   type MCPServer,
+  type MCPCallToolOptions,
+  type McpServersHandle,
 } from "../mcp/index.ts";
 
 const checks: Array<[string, boolean]> = [];
@@ -245,6 +249,47 @@ async function testStructured(environment: LocalEnvironment): Promise<void> {
   await server.close();
 }
 
+/** `callMeta` rides every call as `_meta`, on a session's own servers and on a set it only views. */
+async function testCallMeta(environment: LocalEnvironment): Promise<void> {
+  const seen: Array<MCPCallToolOptions["meta"]> = [];
+  const transport = (name: string) =>
+    new MockMCPTransport({
+      name,
+      tools: [{ name: "who" }],
+      call: async (_tool, _args, options) => {
+        seen.push(options?.meta);
+        return { content: [{ type: "text", text: "ok" }] };
+      },
+    });
+  const ctx = { turnId: "t", toolCallId: "c", signal: new AbortController().signal, environment };
+  const call = async (tools: readonly Tool[], name: string) => {
+    const plan = await tools.find((t) => t.schema.name === name)!.resolve({}, ctx);
+    await plan.run(ctx);
+  };
+
+  const server = new TransportMCPServer({ name: "s", transport: transport("s") });
+  await server.connect();
+  await call(await mcpToolProvider(server).listTools(minimalCtx(environment)), "mcp__s__who");
+  await call(await mcpToolProvider(server, { callMeta: { "host/caller": 7 } }).listTools(minimalCtx(environment)), "mcp__s__who");
+  check("callMeta: absent → no _meta", seen[0] === undefined);
+  check("callMeta: present → sent as _meta", isDeepStrictEqual(seen[1], { "host/caller": 7 }));
+  await server.close();
+
+  seen.length = 0;
+  const shared: McpServersHandle = createMcpServers({ pool: { transport: "http", url: "http://pool.example" } }, { transportFactory: (name) => transport(name) });
+  await shared.connect({ sessionId: "host" });
+  const viewTools = async (callMeta: Record<string, unknown>) => {
+    const cap = mcpServersCapability({}, { sharedServers: shared, callMeta });
+    const tools = [];
+    for (const provider of cap.toolProviders ?? []) tools.push(...(await provider.listTools(minimalCtx(environment))));
+    return tools;
+  };
+  await call(await viewTools({ "host/caller": 1 }), "mcp__pool__who");
+  await call(await viewTools({ "host/caller": 2 }), "mcp__pool__who");
+  check("callMeta: two sessions viewing one shared connection each send their own", isDeepStrictEqual(seen, [{ "host/caller": 1 }, { "host/caller": 2 }]));
+  await shared.shutdown();
+}
+
 async function main(): Promise<void> {
   const environment = new LocalEnvironment(process.cwd());
   testNaming();
@@ -256,6 +301,7 @@ async function main(): Promise<void> {
   await testResourcesInjection(environment);
   await testErrorFunction(environment);
   await testStructured(environment);
+  await testCallMeta(environment);
 
   const passed = checks.filter(([, ok]) => ok).length;
   const total = checks.length;
