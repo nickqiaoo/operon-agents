@@ -1,9 +1,9 @@
 import { BoundaryInjector, type Capability, type SessionContext, type InjectionContext, type InjectionResult } from "../index.ts";
 import type { MCPServer } from "./server.ts";
 import { hasResources } from "./server.ts";
-import { mcpToolProvider } from "./provider.ts";
+import { mcpToolProvider, type McpToolCallOptions } from "./provider.ts";
 
-export interface MCPCapabilityOptions {
+export interface MCPCapabilityOptions extends McpToolCallOptions {
   readonly injectResources?: boolean;
 }
 
@@ -54,7 +54,7 @@ export function mcpCapability(servers: readonly MCPServer[], options: MCPCapabil
   const capability: Capability = {
     name: "mcp",
     contract: "detachable",
-    toolProviders: servers.map((server) => mcpToolProvider(server)),
+    toolProviders: servers.map((server) => mcpToolProvider(server, options.callMeta !== undefined ? { callMeta: options.callMeta } : {})),
     ...(options.injectResources ? { injectors: [new McpResourcesInjector(() => resources)] } : {}),
     service: servers,
     openSession: (ctx) => connectAll(ctx),

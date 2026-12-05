@@ -1,6 +1,6 @@
 import { TransportMCPServer } from "./server.ts";
 import { mcpStdioTransport, mcpStreamableHttpTransport } from "./sdk-transport.ts";
-import { mcpToolProvider } from "./provider.ts";
+import { mcpToolProvider, type McpToolCallOptions } from "./provider.ts";
 import { qualifyMcpToolName } from "./tool-naming.ts";
 import { createMcpAuthTool } from "./auth-tool.ts";
 import type { MCPTool, MCPTransport } from "./types.ts";
@@ -430,13 +430,13 @@ class McpServerController {
     return await this.server.listTools().catch(() => []);
   }
 
-  toolProvider(): ToolProvider {
+  toolProvider(options: McpToolCallOptions = {}): ToolProvider {
     return {
       id: mcpProviderId(this.name),
       listTools: async (ctx: RunContext): Promise<readonly Tool[]> => {
         if (this._status === "needs-auth") return [this.authToolInstance()];
         if (this._status !== "connected" || this.server === undefined) return [];
-        return mcpToolProvider(this.server).listTools(ctx);
+        return mcpToolProvider(this.server, options).listTools(ctx);
       },
     };
   }
@@ -553,7 +553,7 @@ class McpServerController {
   }
 }
 
-export interface McpServersCapabilityOptions {
+export interface McpServersCapabilityOptions extends McpToolCallOptions {
   readonly oauthService?: McpOAuthService;
   /** Credentials the host hands out per connect. See {@link McpCredentialProvider}. */
   readonly credentials?: McpCredentialProvider;
@@ -601,8 +601,11 @@ export interface McpServersHandle {
   listTools(name: string): Promise<readonly MCPTool[]>;
   reconnect(name: string): Promise<void>;
   onStatusChange(listener: McpStatusListener): () => void;
-  /** One runnable-tool provider per server (what a session hands the model). */
-  toolProviders(): readonly ToolProvider[];
+  /**
+   * One runnable-tool provider per server (what a session hands the model). `options` are the
+   * viewing session's: a shared connection calls with whatever `callMeta` the caller passes.
+   */
+  toolProviders(options?: McpToolCallOptions): readonly ToolProvider[];
   /** Connect every server in parallel, fault-isolated (a failure is a status, never a throw). */
   connect(ctx: McpConnectContext): Promise<void>;
   shutdown(): Promise<void>;
@@ -704,7 +707,8 @@ export function createMcpServers(
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    toolProviders: () => providers,
+    toolProviders: (callOptions) =>
+      callOptions?.callMeta !== undefined ? controllers.map((c) => c.toolProvider(callOptions)) : providers,
     connect: async (ctx) => {
       await Promise.all(controllers.map((c) => c.connect(ctx)));
     },
@@ -740,11 +744,12 @@ export function mcpServersCapability(
   let shared: McpServersHandle | undefined = options.sharedServers;
   const ownNames = new Set(Object.keys(configs));
   const ownProviderIds = new Set([...ownNames].map(mcpProviderId));
+  const callOptions: McpToolCallOptions = options.callMeta !== undefined ? { callMeta: options.callMeta } : {};
   const own = ownNames.size > 0 ? createMcpServers(configs, options) : undefined;
   let unsubscribe: (() => void) | undefined;
 
   const providers: ToolProvider[] = [
-    ...(own?.toolProviders() ?? []),
+    ...(own?.toolProviders(callOptions) ?? []),
     {
       id: "mcp:shared",
       listTools: async (ctx: RunContext): Promise<readonly Tool[]> => {
@@ -752,7 +757,7 @@ export function mcpServersCapability(
         // was decided once, by its configuration, and must not drift mid-run.
         if (shared === undefined) return [];
         const tools: Tool[] = [];
-        for (const provider of shared.toolProviders()) {
+        for (const provider of shared.toolProviders(callOptions)) {
           // Skip a shared server this session overlays: same name, same qualified tool names.
           if (ownProviderIds.has(provider.id)) continue;
           tools.push(...(await provider.listTools(ctx)));
