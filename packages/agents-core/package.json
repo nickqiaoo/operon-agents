@@ -1,6 +1,6 @@
 {
   "name": "operon-agents-core",
-  "version": "0.1.0-alpha.44",
+  "version": "0.1.0-alpha.45",
   "description": "Internal engine for operon-agents. Prefer operon-agents for application code.",
   "type": "module",
   "engines": {
@@ -42,6 +42,10 @@
     "./mcp": {
       "types": "./dist/mcp/index.d.ts",
       "import": "./dist/mcp/index.js"
+    },
+    "./mcp-apps": {
+      "types": "./dist/mcp-apps/index.d.ts",
+      "import": "./dist/mcp-apps/index.js"
     },
     "./tool": {
       "types": "./dist/tool/index.d.ts",

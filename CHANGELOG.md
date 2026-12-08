@@ -7,6 +7,13 @@ version and are released together, so this file covers all of them.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.45] — 2026-12-08
+
+### Added
+
+- `operon-agents/mcp-apps`: `McpAppsHost`, the host side of MCP Apps — App catalog, UI resources, and tool calls from the model or an App on behalf of a session, with request-scoped and server-initiated forms. A server declaring `operon/sessionScoped` serves every session on one connection, each call naming its session in `_meta["operon/sessionId"]`; other App servers get a connection per session.
+- `connectMcpClient` (`operon-agents/mcp`): a raw MCP SDK client for hosts that declare their own client capabilities and handle server requests and notifications.
+
 ## [0.1.0-alpha.44] — 2026-12-05
 
 ### Added
