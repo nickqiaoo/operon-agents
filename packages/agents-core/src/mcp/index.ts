@@ -82,3 +82,5 @@ export type {
   CallbackServer,
   CallbackResult,
 } from "./oauth/index.ts";
+export { connectMcpClient } from "./host-client.ts";
+export type { ConnectMcpClientOptions } from "./host-client.ts";

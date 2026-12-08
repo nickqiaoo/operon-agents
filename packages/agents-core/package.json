@@ -43,6 +43,10 @@
       "types": "./dist/mcp/index.d.ts",
       "import": "./dist/mcp/index.js"
     },
+    "./mcp-apps": {
+      "types": "./dist/mcp-apps/index.d.ts",
+      "import": "./dist/mcp-apps/index.js"
+    },
     "./tool": {
       "types": "./dist/tool/index.d.ts",
       "import": "./dist/tool/index.js"
