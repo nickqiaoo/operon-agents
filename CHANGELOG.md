@@ -7,6 +7,12 @@ version and are released together, so this file covers all of them.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.46] — 2026-12-10
+
+### Changed
+
+- `FirecrawlProvider` calls Firecrawl's v2 API (`/v2/search`, `/v2/scrape`). Search results now arrive grouped by source, and only web results are read. The default result limit stays 5, which v2 raised to 10.
+
 ## [0.1.0-alpha.45] — 2026-12-08
 
 ### Added
