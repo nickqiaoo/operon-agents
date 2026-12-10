@@ -125,24 +125,32 @@ async function testToolFormatting(environment: LocalEnvironment): Promise<void> 
 }
 
 async function testFirecrawl(): Promise<void> {
-  const searchBody = JSON.stringify({ data: [{ title: "FC", url: "https://fc.example", description: "desc", markdown: "full md" }] });
-  const fc = new FirecrawlProvider({ apiKey: "k", fetchImpl: fakeFetch(searchBody) });
+  const searchBody = JSON.stringify({ success: true, data: { web: [{ title: "FC", url: "https://fc.example", description: "desc", markdown: "full md" }] } });
+  let fcUrl = "";
+  const fc = new FirecrawlProvider({ apiKey: "k", fetchImpl: async (u, init) => {
+    fcUrl = String(u);
+    return fakeFetch(searchBody)(u, init);
+  } });
   const results = await fc.search("q", { includeContent: true });
-  check("firecrawl: maps /v1/search result", results[0]?.title === "FC" && results[0]?.url === "https://fc.example" && results[0]?.snippet === "desc" && results[0]?.content === "full md");
+  check("firecrawl: maps /v2/search data.web result", fcUrl === "https://api.firecrawl.dev/v2/search" && results[0]?.title === "FC" && results[0]?.url === "https://fc.example" && results[0]?.snippet === "desc" && results[0]?.content === "full md");
 
   const scrapeBody = JSON.stringify({ data: { markdown: "scraped body", metadata: { title: "Scraped" } } });
-  const fc2 = new FirecrawlProvider({ apiKey: "k", fetchImpl: fakeFetch(scrapeBody) });
+  let fc2Url = "";
+  const fc2 = new FirecrawlProvider({ apiKey: "k", fetchImpl: async (u, init) => {
+    fc2Url = String(u);
+    return fakeFetch(scrapeBody)(u, init);
+  } });
   const fetched = await fc2.fetch("https://fc.example/page");
-  check("firecrawl: maps /v1/scrape markdown + title", fetched.content === "scraped body" && fetched.title === "Scraped" && fetched.kind === "markdown");
+  check("firecrawl: maps /v2/scrape markdown + title", fc2Url === "https://api.firecrawl.dev/v2/scrape" && fetched.content === "scraped body" && fetched.title === "Scraped" && fetched.kind === "markdown");
 
   let fcBody: Record<string, unknown> = {};
   const fcFiltered = new FirecrawlProvider({ apiKey: "k", location: "Germany", fetchImpl: async (_u, init) => {
     fcBody = JSON.parse(String(init?.body));
-    return Response.json({ data: [] });
+    return Response.json({ success: true, data: { web: [] } });
   } });
   await fcFiltered.search("rust async", { domains: ["a.example", "b.example"], recency: "day" });
   check("firecrawl: domains become site: operators, recency becomes tbs",
-    fcBody.query === "rust async (site:a.example OR site:b.example)" && fcBody.tbs === "qdr:d" && fcBody.location === "Germany");
+    fcBody.query === "rust async (site:a.example OR site:b.example)" && fcBody.tbs === "qdr:d" && fcBody.location === "Germany" && fcBody.limit === 5);
 
   const errProvider = new FirecrawlProvider({ apiKey: "k", fetchImpl: fakeFetch("{}", { status: 402 }) });
   let threw = false;
