@@ -147,12 +147,49 @@ async function testDecisionModels(): Promise<void> {
   check("decision: a provider at its own address has none", registered.resolveDecision("vercel-ai-gateway/typesafe-ai/jev") === undefined);
 }
 
+/** What one completion against a stub that bills 1M input and 1M output tokens costs. */
+async function costOfOneCall(model: ChatModel): Promise<number> {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    const chunks = [
+      { id: "c", object: "chat.completion.chunk", created: 0, model: "m", choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] },
+      { id: "c", object: "chat.completion.chunk", created: 0, model: "m", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1_000_000, completion_tokens: 1_000_000, total_tokens: 2_000_000 } },
+    ];
+    const body = chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  try {
+    const result = await model.complete({ messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 0 }] });
+    return result.usage.cost.total;
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+async function testPrices(): Promise<void> {
+  const price = { input: 0.5, output: 2, cacheRead: 0.05, cacheWrite: 0 };
+  const endpoint = { provider: "my-llm", model: "qwen", api: "openai-completions", baseUrl: "https://llm.example.com/v1" } as const;
+  check("price: a custom endpoint costs nothing until priced", (await costOfOneCall(resolved(config(endpoint)))) === 0);
+  check("price: a stated price is what usage costs", (await costOfOneCall(resolved(config({ ...endpoint, costs: { qwen: price } })))) === 2.5);
+  check("price: a price for another model id leaves this one unpriced", (await costOfOneCall(resolved(config({ ...endpoint, costs: { other: price } })))) === 0);
+
+  const unlisted = { provider: "deepseek", model: "deepseek-v4.1-flash-1017" } as const;
+  check("price: an id the catalog does not list costs nothing until priced", (await costOfOneCall(resolved(config(unlisted)))) === 0);
+  check("price: and is priced by its entry", (await costOfOneCall(resolved(config({ ...unlisted, costs: { "deepseek-v4.1-flash-1017": price } })))) === 2.5);
+
+  const listed = { provider: "deepseek", model: "deepseek-flash" } as const;
+  const catalogCost = await costOfOneCall(resolved(config(listed)));
+  check("price: a listed model keeps the catalog's price", catalogCost > 0 && catalogCost !== 2.5);
+  check("price: an entry wins over the catalog's price", (await costOfOneCall(resolved(config({ ...listed, costs: { "deepseek-flash": price } })))) === 2.5);
+}
+
 async function main(): Promise<void> {
   await testCatalogProviders();
   await testModelsNewerThanCatalog();
   await testMistral();
   await testCustomEndpoints();
   await testDecisionModels();
+  await testPrices();
 
   const passed = checks.filter(([, ok]) => ok).length;
   console.log(`\n${passed}/${checks.length} checks passed`);
