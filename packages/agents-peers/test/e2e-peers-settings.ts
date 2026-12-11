@@ -38,7 +38,7 @@ type Faux = ReturnType<typeof registerFauxProvider>;
 function conversion(): void {
   check("schema: PEERS_SETTINGS_SCHEMA is inside the supported subset", validateSettingsSchema(PEERS_SETTINGS_SCHEMA).length === 0);
   const options = peersOptionsFromSettings({
-    budget: { maxWakes: 7, maxTotalTokens: 1000 },
+    budget: { maxWakes: 7, maxTotalCost: 2.5 },
     types: {
       coder: { title: "Coder", description: "Writes code", model: "faux/third", permissionMode: "auto", instructions: "Write tests." },
       helper: { title: "Helper", permissionMode: "workspace" },
@@ -46,7 +46,7 @@ function conversion(): void {
   });
   const coder = options.teammates?.coder as Record<string, any> | undefined;
   const helper = options.teammates?.helper as Record<string, any> | undefined;
-  check("convert: the budget passes through", options.budget?.maxWakes === 7 && options.budget.maxTotalTokens === 1000);
+  check("convert: the budget passes through", options.budget?.maxWakes === 7 && options.budget.maxTotalCost === 2.5);
   check("convert: title → typeTitle, description, instructions", coder?.typeTitle === "Coder" && coder.description === "Writes code" && coder.instructions === "Write tests.");
   check("convert: model → config.model, permissionMode → config.permission.mode", coder?.config?.model === "faux/third" && coder.config.permission?.mode === "auto");
   check("convert: no model ⇒ no config.model (the lead's is inherited)", helper !== undefined && helper.config?.model === undefined && helper.config?.permission?.mode === "workspace");

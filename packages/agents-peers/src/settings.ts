@@ -58,17 +58,11 @@ export const PEERS_SETTINGS_SCHEMA = {
           title: "Max wakes",
           description: "Deliveries that start a turn on an idle or parked teammate — each one is a model call nobody explicitly asked for. Empty = unlimited.",
         },
-        maxTotalTokens: {
-          type: "integer",
-          minimum: 0,
-          title: "Max total tokens",
-          description: "Tokens spent by every agent on the roster together. Empty = unlimited.",
-        },
         maxTotalCost: {
           type: "number",
           minimum: 0,
           title: "Max total cost",
-          description: "Cost spent by every agent on the roster together. Empty = unlimited.",
+          description: "Cost spent by every teammate together (the lead and other conversations are not counted). Models without a known price (custom endpoints) count as zero, so this does not bound them. Empty = unlimited.",
         },
       },
     },

@@ -174,6 +174,16 @@ function ownedLabelsOf(creatorId: string, ref: AgentRef): readonly string[] {
  * the label is what keeps two teams' "dba"s apart — and the `/` cannot collide with a session
  * id or a label (a team name admits neither `/` nor `:`).
  */
+/** How `observe` treats a session's events. */
+export interface PeerObserveOptions {
+  /**
+   * Count this session's token usage toward the fleet stats and budget. Set for teammates (the
+   * Hub side); left off for creators, whose session is the user's own conversation — its spend
+   * is not something the team caused, and counting it would exhaust the budget with no team.
+   */
+  readonly meter?: boolean;
+}
+
 export function memberAgentId(team: string, name: string): string {
   // `team` is the full label — `team:<creator agentId>:<name>` — and a root creator's agentId is
   // its session id, so this is unique across the whole process without any further namespacing.
@@ -334,7 +344,7 @@ export class PeerNetwork {
    * A frame the roster does not know (every ordinary delegation) falls through `setStatus`'s
    * no-op, which is exactly the point.
    */
-  observe(event: AgentEvent, rosterId: string | undefined): void {
+  observe(event: AgentEvent, rosterId: string | undefined, options: PeerObserveOptions = {}): void {
     const address = event.address;
     if (address === undefined || rosterId === undefined) return;
     const isRoot = address === "main";
@@ -364,6 +374,10 @@ export class PeerNetwork {
       return;
     }
     if (event.type === "usage.updated") {
+      // Only a teammate's spend is the fleet's. Every ordinary session mounts the Team side, so
+      // metering it too would bill the user's own chats to the team budget and pause peer traffic
+      // for a network that never sent a message.
+      if (options.meter !== true) return;
       // Attributed to the SESSION's roster identity: a delegation's spend is its session's spend.
       // The delta MUST be taken synchronously — `UsageDiff` relies on seeing running totals in
       // event order; only the resulting increment is handed to the (possibly async) store.
@@ -788,7 +802,7 @@ export function mountHub(network: PeerNetworkHandle, api: ExtensionAPI, options:
     void network.parkAgent(selfId);
   });
   api.onEvent((event) => {
-    network.observe(event, selfId);
+    network.observe(event, selfId, { meter: true });
   });
   api.registerTool(buildMemberTool(network, selfId, options.name));
 }
