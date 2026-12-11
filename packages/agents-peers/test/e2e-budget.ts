@@ -68,6 +68,29 @@ async function main(): Promise<void> {
     await harness.close();
   }
 
+  // ── Only teammates are metered ──
+  // Every ordinary session mounts the Team side. Its own conversation is not team spend: metering
+  // it exhausted the fleet budget on a machine that had never sent a peer message.
+  {
+    const { harness, net } = open({});
+    const lead = await harness.createSession();
+    faux.setResponses([fauxAssistantMessage("just an ordinary chat", { stopReason: "stop" })]);
+    await lead.prompt("hello");
+    await settle();
+    const stats = await net.stats();
+    check("metering: an ordinary session's tokens are not fleet spend", stats.totals.totalTokens === 0);
+
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("Team", { op: "create", name: "t" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("team formed", { stopReason: "stop" }),
+    ]);
+    await lead.prompt("form a team");
+    await settle();
+    check("metering: nor a lead's, once it has formed a team", (await net.stats()).totals.totalTokens === 0);
+
+    await harness.close();
+  }
+
   // ── The ceiling ──
   {
     const { harness, net } = open({ budget: { maxWakes: 1 } });

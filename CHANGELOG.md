@@ -7,6 +7,17 @@ version and are released together, so this file covers all of them.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.47] — 2026-12-11
+
+### Added
+
+- `ModelProviderRegistration.costs` prices a provider's models (USD per million tokens, the catalog's shape); usage cost — and so every spend budget built on it — is computed from it, so a custom endpoint can be priced instead of counting as free. `ModelPrice` is exported alongside it and `EndpointModelFields` accepts a `cost`.
+
+### Changed
+
+- The fleet budget is cost-only: `PeerBudget.maxTotalTokens` is gone, leaving `maxTotalCost` and `maxWakes`, and `PEERS_SETTINGS_SCHEMA` no longer offers a token ceiling. A raw token total adds cache reads, fresh input and output — prices an order of magnitude apart — so no token number a person picks means an amount of money.
+- `PeerNetwork.observe` takes `PeerObserveOptions` (`{ meter }`), and only a teammate's usage is metered: every ordinary session mounts the Team side, so counting its own conversation as fleet spend paused peer traffic for a network that never sent a message.
+
 ## [0.1.0-alpha.46] — 2026-12-10
 
 ### Changed

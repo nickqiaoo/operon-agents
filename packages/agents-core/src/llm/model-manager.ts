@@ -65,6 +65,23 @@ export interface ModelProviderRegistration
   readonly models?: readonly string[];
   /** Accept model ids the provider does not list. Off by default, so a misspelled id is an error. */
   readonly allowUnlisted?: boolean;
+  /**
+   * Prices for this provider's models, keyed by model id: USD per million tokens, the same shape
+   * as the catalog's (`input`, `output`, `cacheRead`, `cacheWrite`, optional `tiers`). Usage cost,
+   * and every spend budget built on it, is computed from these. An entry wins over the catalog's
+   * price; a model with no entry keeps the catalog's, or none (zero) when the catalog does not
+   * list it — which is why a custom endpoint costs nothing until it is priced here.
+   */
+  readonly costs?: Readonly<Record<string, ModelPrice>>;
+}
+
+/** A model's price, as the catalog states it: USD per million tokens. */
+export type ModelPrice = Model<Api>["cost"];
+
+/** The registration's price for `modelId`, over whatever the descriptor carried. */
+function priced(descriptor: Model<Api>, registration: ModelProviderRegistration | undefined, modelId: string): Model<Api> {
+  const cost = registration?.costs?.[modelId];
+  return cost === undefined ? descriptor : { ...descriptor, cost: { ...cost } };
 }
 
 /** A `provider/model` id's two halves. A model id may itself contain slashes. */
@@ -86,11 +103,11 @@ export const NO_KEY_PLACEHOLDER = "unused";
 /** The facts about a model no catalog describes. Anything left out takes a conservative default. */
 export interface EndpointModelFields
   extends Pick<Model<Api>, "id" | "provider" | "api" | "baseUrl">,
-    Partial<Pick<Model<Api>, "name" | "reasoning" | "input" | "contextWindow" | "maxTokens" | "headers">> {}
+    Partial<Pick<Model<Api>, "name" | "reasoning" | "input" | "contextWindow" | "maxTokens" | "headers" | "cost">> {}
 
 /** A complete pi model descriptor from what is known about a model on a custom endpoint. */
 export function endpointModel(fields: Readonly<EndpointModelFields>): Model<Api> {
-  const { id, name, provider, api, baseUrl, reasoning, input, contextWindow, maxTokens, headers } = fields;
+  const { id, name, provider, api, baseUrl, reasoning, input, contextWindow, maxTokens, headers, cost } = fields;
   return {
     id,
     name: name ?? id,
@@ -99,7 +116,7 @@ export function endpointModel(fields: Readonly<EndpointModelFields>): Model<Api>
     baseUrl,
     reasoning: reasoning ?? false,
     input: [...(input ?? ["text"])],
-    cost: NO_COST,
+    cost: cost !== undefined ? { ...cost } : NO_COST,
     contextWindow: contextWindow ?? 128_000,
     maxTokens: maxTokens ?? 8_192,
     ...(headers !== undefined ? { headers } : {}),
@@ -113,6 +130,7 @@ function limitsOf({ reasoning, input, contextWindow, maxTokens }: ModelProviderR
 function customModel(registration: ModelProviderRegistration, api: ProviderApi, modelId: string): Model<Api> {
   return endpointModel({
     ...limitsOf(registration),
+    ...(registration.costs?.[modelId] !== undefined ? { cost: registration.costs[modelId] } : {}),
     id: modelId,
     provider: registration.id,
     api: api as Api,
@@ -135,6 +153,7 @@ function unlistedCatalogModel(provider: Provider, registration: ModelProviderReg
   if (template === undefined) throw new Error(`Provider "${provider.id}" lists no models to run "${modelId}" like.`);
   return endpointModel({
     ...limitsOf(registration),
+    ...(registration.costs?.[modelId] !== undefined ? { cost: registration.costs[modelId] } : {}),
     id: modelId,
     provider: provider.id,
     api: template.api,
@@ -199,7 +218,8 @@ export class ModelManager {
     if (registration?.api !== undefined) {
       const listed = this.models.getModel(providerId, modelId);
       if (listed === undefined && registration.allowUnlisted !== true) throw new Error(`unknown model: ${id}`);
-      return defineModel({ ...withRegisteredConnection(registration, options), manager: this, descriptor: listed ?? customModel(registration, registration.api, modelId) });
+      const descriptor = listed !== undefined ? priced(listed, registration, modelId) : customModel(registration, registration.api, modelId);
+      return defineModel({ ...withRegisteredConnection(registration, options), manager: this, descriptor });
     }
 
     // Stays under the catalog provider's own id: pi's dialects adjust requests by provider.
@@ -208,7 +228,7 @@ export class ModelManager {
     if (provider === undefined) throw new Error(`unknown model: ${id}`);
     const listed = this.models.getModel(catalogId, modelId);
     if (listed === undefined && registration?.allowUnlisted !== true) throw new Error(`unknown model: ${id}`);
-    const descriptor = listed ?? unlistedCatalogModel(provider, registration!, modelId);
+    const descriptor = listed !== undefined ? priced(listed, registration, modelId) : unlistedCatalogModel(provider, registration!, modelId);
     return defineModel({
       ...(registration?.apiKey !== undefined ? { apiKey: registration.apiKey } : {}),
       ...withRegisteredConnection(registration, options),

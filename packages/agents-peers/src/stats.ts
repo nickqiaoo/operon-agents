@@ -43,7 +43,11 @@ export interface PeerFleetStats {
 /** Spend ceiling for the whole network. Reaching it stops PEER traffic — it cannot and does not
  *  stop an agent already running from finishing its own work. */
 export interface PeerBudget {
-  readonly maxTotalTokens?: number;
+  /** Spend in the model catalog's currency. There is deliberately no token ceiling: a raw total
+   *  adds cache reads, fresh input and output — prices an order of magnitude apart — so no number
+   *  a person picks for it means an amount of money. A model with no known price (any custom
+   *  endpoint) reports zero cost and is not bounded by this; `maxWakes` is what stops a runaway
+   *  team there. */
   readonly maxTotalCost?: number;
   /** Deliveries that start a turn on an idle/parked recipient. The sharpest lever: each one is a
    *  fresh LLM call nobody explicitly asked for. */
@@ -130,9 +134,6 @@ export class UsageDiff {
 export function budgetExceeded(stats: PeerFleetStats, budget: PeerBudget | undefined): string | undefined {
   if (budget === undefined) return undefined;
   const { totals } = stats;
-  if (budget.maxTotalTokens !== undefined && totals.totalTokens >= budget.maxTotalTokens) {
-    return `fleet token budget reached (${totals.totalTokens}/${budget.maxTotalTokens})`;
-  }
   if (budget.maxTotalCost !== undefined && totals.cost >= budget.maxTotalCost) {
     return `fleet cost budget reached (${totals.cost.toFixed(4)}/${budget.maxTotalCost})`;
   }

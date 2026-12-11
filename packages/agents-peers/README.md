@@ -122,7 +122,7 @@ export default peers((host) => ({
 }));
 ```
 
-The settings are a `budget` (`maxWakes`, `maxTotalTokens`, `maxTotalCost`) and a table of teammate
+The settings are a `budget` (`maxWakes`, `maxTotalCost`) and a table of teammate
 `types` (`title`, `description`, `model`, `permissionMode`, `instructions`). A type with no `model`
 inherits its lead's. The framework stores and validates the value, and a host renders it with its
 generic settings form (`harness.extensions.getSettings("peers")` / `setSettings`). A change
@@ -273,7 +273,7 @@ The card store closes the other restart window: cards seed sleeping teammates ba
 ```ts
 peers({
   visibility: sharedLabelVisibility,
-  budget: { maxWakes: 200, maxTotalTokens: 5_000_000 },
+  budget: { maxWakes: 200, maxTotalCost: 20 },
 });
 
 await harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE).stats();
