@@ -63,6 +63,14 @@ export class AssembledCapabilities {
     return tools;
   }
 
+  async whyMissing(name: string): Promise<string | undefined> {
+    for (const provider of this.toolProviders) {
+      const reason = await provider.whyMissing?.(name);
+      if (reason !== undefined) return reason;
+    }
+    return undefined;
+  }
+
   applyToolFilters(tools: readonly Tool[], ctx: ToolFilterContext): readonly Tool[] {
     let current = tools;
     for (const filter of this.toolFilters) current = filter(current, ctx);

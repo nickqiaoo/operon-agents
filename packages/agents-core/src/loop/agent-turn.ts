@@ -9,17 +9,20 @@ import { isPaused, runCalls, type ToolBatchResult, type ToolCallInput } from "..
 import type { TurnProgress } from "../conversation/turn.ts";
 import type { BatchResume, LoopHooks, TurnResult } from "../conversation/types.ts";
 import type { AutoApprovalUsage } from "../permission/types.ts";
-import type { AssistantMessage, Message, ToolCall, Usage } from "../protocol/index.ts";
-import { describeUnknownTool, prepareToolCatalog, type PreparedToolCatalog, type ToolCatalogSnapshot } from "../tool/search/catalog.ts";
+import type { AssistantMessage, Message, ToolCall, ToolSchema, Usage } from "../protocol/index.ts";
+import { describeUnknownTool, prepareToolCatalog, type PreparedToolCatalog } from "../tool/search/catalog.ts";
 import type { Tool } from "../tool/types.ts";
 import type { Agent } from "../agent/agent.ts";
 import type { AgentRun } from "./agent-run.ts";
 import { AgentStep, type StepResult } from "./agent-step.ts";
 import { buildRunHooks } from "../agent/compose-hooks.ts";
 import { ContextReporter } from "../agent/context-report.ts";
-import { emitRunEvent, frameEnvironmentsFor, injectAtTurnBoundary, resolveModelParams, runCtxFor, withEnvironmentSection } from "../agent/run-support.ts";
+import { emitRunEvent, frameEnvironmentsFor, injectAtTurnBoundary, resolveModelParams } from "../agent/run-support.ts";
+import type { PromptSnapshot } from "../agent/prompt-snapshot.ts";
+import { compactedAt, INSTRUCTIONS_INJECTOR, resolveSystemPrompt } from "../agent/system-prompt.ts";
 import type { RunState } from "../agent/runner.ts";
-import { buildRunTools } from "./toolset.ts";
+import { changedParameters, pinDefinitions } from "./pinned-tools.ts";
+import { buildRunTools, type RunToolset } from "./toolset.ts";
 
 /**
  * Cap on `recoverStepError` claims per turn. A claimant that keeps "recovering" without
@@ -56,6 +59,8 @@ export class AgentTurn<TContext> {
   system: string | undefined;
   /** The tools the model was last shown. */
   tools: readonly Tool[] = [];
+  /** What `system` came from, and the tool definitions this conversation's requests already carry. */
+  private snapshot: PromptSnapshot | undefined;
   private readonly run: AgentRun<TContext>;
 
   constructor(run: AgentRun<TContext>, model: ChatModel, progress: TurnProgress) {
@@ -111,8 +116,9 @@ export class AgentTurn<TContext> {
   }
 
   private async perform(paused?: PausedCalls): Promise<TurnResult> {
-    const { progress, state } = this;
-    this.system = withEnvironmentSection(await this.agent.resolveInstructions(runCtxFor(state)), this.toolCallInput.environments);
+    const { progress } = this;
+    // A paused turn has unanswered tool calls, so a note about changed instructions waits.
+    await this.resolveSystem(paused === undefined);
     progress.begin(paused !== undefined);
     let result: TurnResult;
     try {
@@ -124,6 +130,13 @@ export class AgentTurn<TContext> {
     }
     this.report.turnEnded();
     return result;
+  }
+
+  private async resolveSystem(announce: boolean): Promise<void> {
+    const resolved = await resolveSystemPrompt(this.agent, this.state, this.context, this.toolCallInput.environments, announce);
+    this.system = resolved.system;
+    this.snapshot = resolved.snapshot;
+    if (resolved.noteTokens > 0) this.report.injectionTokens = new Map(this.report.injectionTokens).set(INSTRUCTIONS_INJECTOR, resolved.noteTokens);
   }
 
   private async advance(paused: PausedCalls | undefined): Promise<TurnResult> {
@@ -242,9 +255,25 @@ export class AgentTurn<TContext> {
 
   // ── what a step asks of its turn ──
 
+  /** A compaction since the prompt was resolved begins a new prefix, which takes up changed instructions. */
+  async refreshSystem(): Promise<void> {
+    if (compactedAt(this.context) !== this.snapshot?.compactedAt) await this.resolveSystem(true);
+  }
+
   /** The agent's tools as they stand now: a connection completed mid-turn is seen at the next step. */
-  readTools(): Promise<ToolCatalogSnapshot> {
-    return buildRunTools(this.agent, this.state, this.run.runSubagent, this.model);
+  readTools(): Promise<RunToolset> {
+    return buildRunTools(this.agent, this.state, this.run.runSubagent, this.model, this.snapshot?.tools);
+  }
+
+  /** The definitions to send for `live`: the ones already sent stay as they were. */
+  async pinTools(live: readonly ToolSchema[]): Promise<readonly ToolSchema[]> {
+    const { address, run } = this.state;
+    const snapshot = this.snapshot!;
+    const tools = pinDefinitions(snapshot.tools, live);
+    if (tools === snapshot.tools) return tools;
+    this.snapshot = { ...snapshot, tools };
+    await run.session.promptSnapshots.save(address, this.snapshot);
+    return tools;
   }
 
   /** Run tool calls against the tools the model was shown, and put the results in the history. */
@@ -261,7 +290,10 @@ export class AgentTurn<TContext> {
     }, calls);
     // The journal broadcasts `message.appended` for each (see ConversationContext.onHistoryChange),
     // parallel to — not replacing — the `tool.result` runtime event from the tool-call layer.
-    for (const result of batch.results) this.context.appendMessage(result);
+    for (const result of batch.results) {
+      const hint = result.isError ? changedParameters(this.snapshot?.tools, catalog.tools, result.toolName) : undefined;
+      this.context.appendMessage(hint === undefined ? result : { ...result, content: [...result.content, { type: "text", text: hint }] });
+    }
     this.signal.throwIfAborted();
     return batch;
   }

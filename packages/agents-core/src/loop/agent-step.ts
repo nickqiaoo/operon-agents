@@ -8,6 +8,7 @@ import type { HandoffSignal, OutputGuardrailMonitor, PendingInterrupt, StepHookC
 import type { AssistantMessage, AssistantMessageEvent, Usage } from "../protocol/index.ts";
 import { prepareToolCatalog, withToolLoads, type PreparedToolCatalog } from "../tool/search/catalog.ts";
 import type { AgentTurn } from "./agent-turn.ts";
+import { announceAgentTypes } from "../agent/type-catalog.ts";
 import { createOutputGuardrailMonitor } from "../agent/guardrail.ts";
 import { runCtxFor } from "../agent/run-support.ts";
 
@@ -94,11 +95,17 @@ export class AgentStep<TContext> {
     const { context, hooks, signal, state } = turn;
     // For this request only: the next step starts from the agent's own instructions again
     // rather than accumulating rewrites.
+    await turn.refreshSystem();
     let system = turn.system;
     if (hooks.beforeStep) {
       const before = await hooks.beforeStep({ ...this.hookContext, messages: context.messages, context, system });
       if (before?.block === true) throw new Error(before.reason ?? `step ${this.number} was blocked`);
       if (before?.system !== undefined) system = before.system;
+      // The hook may have compacted. A prompt it rewrote stands for this step.
+      else {
+        await turn.refreshSystem();
+        system = turn.system;
+      }
     }
     signal.throwIfAborted();
 
@@ -107,10 +114,13 @@ export class AgentStep<TContext> {
     // preceding step activates its schemas for this request.
     const snapshot = await turn.readTools();
     signal.throwIfAborted();
+    if (snapshot.agentTypes) announceAgentTypes(context, snapshot.agentTypes);
     const catalog = prepareToolCatalog(context, snapshot);
     for (const warning of catalog.warnings) state.run.session.logger?.log("warn", warning);
     turn.tools = catalog.tools;
-    const schemas = catalog.requestTools;
+    // Same bytes as the last request wherever possible, or the provider's cache is lost.
+    const schemas = await turn.pinTools(catalog.requestTools);
+    signal.throwIfAborted();
     let request: LlmRequest = {
       systemPrompt: system,
       messages: catalog.deferEnabled

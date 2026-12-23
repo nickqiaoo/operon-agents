@@ -1,7 +1,7 @@
 import { TransportMCPServer } from "./server.ts";
 import { mcpStdioTransport, mcpStreamableHttpTransport } from "./sdk-transport.ts";
-import { mcpToolProvider, type McpToolCallOptions } from "./provider.ts";
-import { qualifyMcpToolName } from "../tool/mcp-naming.ts";
+import { hiddenByFilter, mcpToolProvider, type McpToolCallOptions } from "./provider.ts";
+import { isMcpToolOf, qualifyMcpToolName } from "../tool/mcp-naming.ts";
 import { createMcpAuthTool } from "./auth-tool.ts";
 import { McpSessionRuntime, subscriptionTools, type McpRuntimeOptions } from "./session-service.ts";
 import { createHash } from "node:crypto";
@@ -460,6 +460,24 @@ class McpServerController {
         }
         return provider.listTools(ctx);
       },
+      whyMissing: (name) => {
+        // Switched off, or shut down with its owner: nothing to wait for.
+        if (this.disposed || this.config.enabled === false) return undefined;
+        if (!isMcpToolOf(this.name, name) || hiddenByFilter(this.name, staticFilterFromConfig(this.config), name)) return undefined;
+        const server = `MCP server "${this.name}"`;
+        switch (this._status) {
+          case "connected":
+            return this.server && mcpToolProvider(this.server, options).whyMissing?.(name);
+          case "pending":
+            return `${server} is still connecting, so "${name}" cannot be called yet. Try again shortly.`;
+          case "needs-auth":
+            return `${server} needs the user to authorize it again before "${name}" can be called. Use "${qualifyMcpToolName(this.name, "authenticate")}".`;
+          case "failed":
+            return `${server} is not connected, so "${name}" cannot be called now.${this._error !== undefined ? ` ${this._error}` : ""}`;
+          default:
+            return undefined;
+        }
+      },
     };
   }
 
@@ -837,6 +855,14 @@ export function mcpServersCapability(
           tools.push(...(await provider.listTools(ctx)));
         }
         return tools;
+      },
+      whyMissing: async (name) => {
+        for (const provider of shared?.toolProviders(callOptions) ?? []) {
+          if (ownProviderIds.has(provider.id)) continue;
+          const reason = await provider.whyMissing?.(name);
+          if (reason !== undefined) return reason;
+        }
+        return undefined;
       },
     },
     ...(options.sessionOptions?.approveSubscription ? [{ id: "mcp-events", listTools: async () => runtime ? subscriptionTools(runtime) : [] }] : []),

@@ -31,6 +31,7 @@ function mergeOne(base: AgentFrameworkConfig, layer: PartialConfig): AgentFramew
       tools: layer.tools ?? base.tools,
       disabledTools: layer.disabledTools ?? base.disabledTools,
       appendSystemPrompt: layer.appendSystemPrompt ?? base.appendSystemPrompt,
+      instructionUpdates: layer.instructionUpdates ?? base.instructionUpdates,
       extensions: layer.extensions !== undefined || base.extensions !== undefined ? { ...base.extensions, ...layer.extensions } : undefined,
       skills: layer.skills ?? base.skills,
       subagents: layer.subagents ?? base.subagents,

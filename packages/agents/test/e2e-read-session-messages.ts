@@ -76,7 +76,8 @@ async function main(): Promise<void> {
 
     const newest = await harness.sessions.messages(session.id, { limit: 2 });
     check("closed: a page is the newest messages", texts(newest) === "user:again|assistant:second reply" && newest.next !== undefined);
-    const older = await harness.sessions.messages(session.id, { limit: 3, before: newest.next! });
+    // The first turn also holds two reminders: the skills and the agent types.
+    const older = await harness.sessions.messages(session.id, { limit: 4, before: newest.next! });
     check("closed: next pages to the older messages", texts(older) === "user:hello|assistant:first reply" && older.next === undefined);
 
     // ── an extension's harness half reads the same way ──

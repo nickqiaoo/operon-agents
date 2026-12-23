@@ -95,6 +95,57 @@ Harness shutdown. Other Harness instances log a warning and open without cron. R
 one after the owner exits to take over. A custom `cronExtension()`
 on a bare harness keeps jobs in memory unless supplied with a `CronPersistence` adapter.
 
+### Instructions that change
+
+The system prompt is the front of every request, so changing it makes the provider process the
+whole conversation again instead of reading it from its cache. `instructionUpdates` decides what a
+restored conversation does when `appendSystemPrompt`, an AGENTS.md file or the date is no longer
+what it started with:
+
+| Value | System prompt | The model learns of the change |
+|---|---|---|
+| `append` (default) | Stays as it was until the next compaction | At once, from a message after the user's |
+| `replace` | Changes at once, at the price of one uncached request | At once |
+| `keep` | Stays as it was until the next compaction | After the next compaction |
+
+Text that belongs to the host rather than to one session goes into the harness defaults. They are
+not stored with a session, so every open runs on the current text:
+
+```ts
+createHarness({ config: { defaults: { model, appendSystemPrompt: currentHouseRules() } } })
+```
+
+A session's own `appendSystemPrompt` is stored with it and replaces the default. An empty string
+leaves the default out.
+
+The parts are compared by content, and only the ones that differ from what the model last read are
+repeated. A file that could not be read keeps its earlier copy. The agent's own instructions are not
+held back: another agent, or a new version of its text, applies at once. Only the framework's builtin
+template waits for the next compaction. An edit made while a session
+is loaded is picked up by its next compaction or open.
+
+### Tools and the prompt cache
+
+The tools also come before the conversation. A session stores the definitions its requests carry,
+and later requests repeat them:
+
+- While an MCP server is connecting, down or waiting for authorization, its tools stay in the
+  request. A call returns the reason. The same holds for a tool a connected server no longer offers.
+- A definition that changed is sent as it was. If a call fails, the result includes the parameters
+  the tool takes now.
+- New tools are added at the end, which costs one uncached request.
+- A tool that you removed, disabled or filtered out is dropped at once.
+- A compaction, or another system prompt, starts over with the tools as they are.
+
+Models that can take tools in the middle of a conversation do not need this for MCP tools, which
+`SearchTool` loads there.
+
+A `ToolProvider` of your own gets the same treatment by implementing `whyMissing(name)`.
+
+`Agent` and `Workflow` do not name the agent types they can start. A message lists them, later ones say which were added, changed or removed, and the
+full list comes again after a compaction. The tools change only when the first type appears or the
+last one goes.
+
 ## Tool output and background execution
 
 Use `ctx.output` in a tool's `execute` or `plan.run`. The tool API has removed

@@ -248,6 +248,16 @@ export const SESSION_USAGE_KEY: StateKey = "session:usage";
 /** The session's environment declaration (multi-environment sessions only): see `EnvironmentDeclaration`. */
 export const SESSION_ENVIRONMENTS_KEY: StateKey = "session:environments";
 
+/** What the requests of the conversation at `address` start with: see `PromptSnapshot`. */
+export function promptSnapshotKey(address: string): StateKey {
+  return `session:prompt:${address}`;
+}
+
+/** A system prompt or tool list that one or more prompt snapshots refer to. */
+export function promptContentKey(digest: string): StateKey {
+  return `session:prompt-content:${digest}`;
+}
+
 /** KV key under which a store indexes a shard's newest checkpoint. An index, not state:
  *  stale or missing, the reader falls back to the shard's head. */
 export function checkpointIndexKey(address: string): StateKey {

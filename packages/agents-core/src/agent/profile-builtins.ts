@@ -1,4 +1,4 @@
-import { loadAgentProfilesFromSources, type ResolvedAgentProfile } from "./profiles.ts";
+import { loadAgentProfilesFromSources, markBuiltinProfiles, type ResolvedAgentProfile } from "./profiles.ts";
 
 // Builtin agent profiles shipped with the framework: a default `agent` plus `coder` / `explore` /
 // `plan` subagents. YAML + an original system-prompt template are inlined as strings (no bundler /
@@ -132,10 +132,10 @@ const PROFILE_SOURCES: Record<string, string> = {
 };
 
 /** The builtin profiles, `extends` resolved. Key by name: `agent` (default) + coder/explore/plan. */
-export const DEFAULT_AGENT_PROFILES: Record<string, ResolvedAgentProfile> = loadAgentProfilesFromSources(
+export const DEFAULT_AGENT_PROFILES: Record<string, ResolvedAgentProfile> = markBuiltinProfiles(loadAgentProfilesFromSources(
   ["default/agent.yaml", "default/coder.yaml", "default/explore.yaml", "default/plan.yaml"],
   PROFILE_SOURCES,
-);
+));
 
 /** Name of the builtin default (main) agent profile — the one a harness runs when no agent is given. */
 export const DEFAULT_AGENT_PROFILE_NAME = "agent";

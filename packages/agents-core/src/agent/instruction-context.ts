@@ -22,6 +22,21 @@ export interface SystemPromptContext {
   readonly roleAdditional?: string;
 }
 
+/** One AGENTS.md. No `text` means it could not be read, which says nothing about whether it exists. */
+export interface InstructionFile {
+  readonly path: string;
+  readonly text?: string;
+}
+
+/** The prompt data of a live session, with the files `agentsMd` was made from. */
+export interface SessionPromptContext extends SystemPromptContext {
+  readonly instructionFiles: readonly InstructionFile[];
+}
+
+export function renderInstructionFiles(files: readonly InstructionFile[]): string {
+  return files.flatMap(({ path, text }) => text === undefined ? [] : [`# ${path}\n${text}`]).join("\n\n");
+}
+
 /** Format a date without adding a timezone conversion that could move it to another day. */
 export function formatSystemPromptDate(date: Date): string {
   const year = String(date.getFullYear()).padStart(4, "0");
@@ -36,7 +51,9 @@ export async function prepareSystemPromptContext(
   now = formatSystemPromptDate(new Date()),
   cwd = environment.normpath(environment.getcwd()),
   readProjectInstructions: ProjectInstructions = true,
-): Promise<SystemPromptContext> {
+): Promise<SessionPromptContext> {
+  const instructionFiles = readProjectInstructions && !(environment instanceof NullEnvironment)
+    ? await loadInstructionFiles(environment, cwd, readProjectInstructions) : [];
   return {
     environmentName: environment.name,
     osKind: environment.osInfo.osKind,
@@ -45,13 +62,14 @@ export async function prepareSystemPromptContext(
     shell: `${environment.osInfo.shellName} (${environment.osInfo.shellPath})`,
     now,
     cwd,
-    agentsMd: readProjectInstructions && !(environment instanceof NullEnvironment) ? await loadAgentsMd(environment, cwd, readProjectInstructions) : "",
+    agentsMd: renderInstructionFiles(instructionFiles),
+    instructionFiles,
   };
 }
 
 interface CacheEntry {
   readonly revision: number;
-  readonly value: Promise<SystemPromptContext>;
+  readonly value: Promise<SessionPromptContext>;
 }
 
 /**
@@ -59,7 +77,8 @@ interface CacheEntry {
  *
  * Environment object identity separates independent local/remote/worktree runtimes; normalized cwd
  * separates differently rooted frames backed by the same environment. Promise values also coalesce
- * concurrent root/subagent reads. Nothing here is persisted, timed, or checked every turn.
+ * concurrent root/subagent reads. Nothing here is timed or checked every turn. What a conversation's
+ * prompt was made from is kept with the session: see `system-prompt.ts`.
  */
 export class SystemPromptContextCache {
   private readonly sessionDate: string;
@@ -72,7 +91,7 @@ export class SystemPromptContextCache {
     this.sessionDate = formatSystemPromptDate(createdAt);
   }
 
-  resolve(environment: Environment, revision = 0): Promise<SystemPromptContext> {
+  resolve(environment: Environment, revision = 0): Promise<SessionPromptContext> {
     const cwd = environment.normpath(environment.getcwd());
     let byCwd = this.entries.get(environment);
     if (byCwd === undefined) {
@@ -98,24 +117,24 @@ export class SystemPromptContextCache {
 
 }
 
+/** The filesystem's own answer that there is nothing to read here. Anything else is a failed read. */
+const NO_FILE = new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
+
 /** Collect AGENTS.md from the user dir then filesystem root→cwd (nearest appended last). */
-async function loadAgentsMd(environment: Environment, cwd: string, reader: ProjectInstructions): Promise<string> {
+async function loadInstructionFiles(environment: Environment, cwd: string, reader: ProjectInstructions): Promise<InstructionFile[]> {
   const paths = agentsMdPaths(environment, cwd);
   // Reads are independent. Keep result order deterministic while avoiding a serial RPC walk on
   // remote environments.
-  const files = await Promise.all(paths.map(async (path): Promise<{ path: string; text: string } | undefined> => {
+  const files = await Promise.all(paths.map(async (path): Promise<InstructionFile | undefined> => {
     try {
       const read = async () => (await readTextFile(environment, path)).slice(0, AGENTS_MD_MAX_CHARS).trim();
       const text = await (typeof reader === "function" ? reader(environment, path, read) : read());
       return text.length > 0 ? { path, text } : undefined;
-    } catch {
-      return undefined;
+    } catch (error) {
+      return NO_FILE.has((error as NodeJS.ErrnoException | undefined)?.code ?? "") ? undefined : { path };
     }
   }));
-  return files
-    .filter((file): file is { path: string; text: string } => file !== undefined)
-    .map((file) => `# ${file.path}\n${file.text}`)
-    .join("\n\n");
+  return files.filter((file) => file !== undefined);
 }
 
 function agentsMdPaths(environment: Environment, cwd: string): string[] {

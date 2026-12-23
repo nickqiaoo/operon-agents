@@ -6,6 +6,8 @@
  */
 import type { Tool } from "../tool/types.ts";
 import type { ChatModel } from "../llm/define-model.ts";
+import type { ToolSchema } from "../protocol/index.ts";
+import { heldTools } from "./pinned-tools.ts";
 import type { Agent } from "../agent/agent.ts";
 import type { SubagentInfo } from "../agent/profiles.ts";
 import { buildWorkflowTool } from "../agent/workflow/tool.ts";
@@ -30,6 +32,8 @@ export interface RunToolset {
   readonly tools: readonly Tool[];
   readonly deferredToolNames: ReadonlySet<string>;
   readonly deferEnabled: boolean;
+  /** What `Agent` and `Workflow` can start, when one of them is offered (`announceAgentTypes`). */
+  readonly agentTypes?: readonly SubagentInfo[];
 }
 
 export async function buildRunTools<TContext>(
@@ -37,6 +41,8 @@ export async function buildRunTools<TContext>(
   state: RunState<TContext>,
   runAgent: RunAgentFn<TContext>,
   model: ChatModel,
+  /** The definitions this conversation's requests already carry. */
+  sent: readonly ToolSchema[] = [],
 ): Promise<RunToolset> {
   // Capability (MCP) tools are the deferred-loading candidates. When the agent
   // opts in, they stay executable but are omitted from the model-facing schema
@@ -68,6 +74,8 @@ export async function buildRunTools<TContext>(
   const deferEnabled = active.deferTools !== false && model.supportsDeferredTools;
   const deferredToolNames = new Set(deferEnabled ? capTools.map((tool) => tool.schema.name) : []);
   const tools: Tool[] = [...active.tools, ...capTools];
+  // A model that defers these tools never had them in its tool list.
+  if (!deferEnabled) tools.push(...await heldTools(sent, tools, (name) => state.run.capabilities.whyMissing(name)));
   // Expose SearchTool to filters. Its final catalog is built after filtering and compaction.
   if (deferEnabled) tools.push(buildSearchTool([]));
   for (const h of active.handoffs) tools.push(h.asTool());
@@ -82,15 +90,20 @@ export async function buildRunTools<TContext>(
   // `agent_<name>` tools, the unified `Agent` tool, and `Workflow`.
   const spawner = makeSpawner(active, state, providerAgents, runAgent);
   for (const sub of active.subagents) tools.push(buildSubagentTool(sub, spawner, state));
+  const spawnTools = new Set<string>();
   if (!tools.some((tool) => tool.schema.name === "Agent")) {
+    spawnTools.add("Agent");
     tools.push(buildAgentTool(spawner, state));
   }
   // `workflowTool: false` withholds only this one — subagents and the `Agent`
   // tool above stay, for a host that brings its own workflow orchestration.
   if ((state.run.subagentExecutor ? state.run.workflowTool === true : state.run.workflowTool !== false) && !tools.some((tool) => tool.schema.name === "Workflow")) {
+    spawnTools.add("Workflow");
     tools.push(buildWorkflowTool(spawner, state));
   }
-  return finish(state, tools, deferredToolNames, deferEnabled);
+  const toolset = finish(state, tools, deferredToolNames, deferEnabled);
+  const offered = toolset.tools.some((tool) => spawnTools.has(tool.schema.name));
+  return offered ? { ...toolset, agentTypes: spawner.available } : toolset;
 }
 
 /**

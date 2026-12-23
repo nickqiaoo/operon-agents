@@ -30,6 +30,11 @@ function isCallable(filter: MCPToolFilter): filter is MCPToolFilterCallable {
   return typeof filter === "function";
 }
 
+export function allowsMcpTool(filter: MCPToolFilterStatic, name: string): boolean {
+  if (filter.allowedToolNames && !filter.allowedToolNames.includes(name)) return false;
+  return !filter.blockedToolNames?.includes(name);
+}
+
 export async function applyMcpToolFilter(
   filter: MCPToolFilter | undefined,
   tools: readonly MCPTool[],
@@ -45,11 +50,5 @@ export async function applyMcpToolFilter(
     return out;
   }
 
-  const allowed = filter.allowedToolNames;
-  const blocked = filter.blockedToolNames;
-  return tools.filter((tool) => {
-    if (allowed && !allowed.includes(tool.name)) return false;
-    if (blocked && blocked.includes(tool.name)) return false;
-    return true;
-  });
+  return tools.filter((tool) => allowsMcpTool(filter, tool.name));
 }

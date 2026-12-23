@@ -3,9 +3,9 @@ import { executeMcpTool } from "./execution.ts";
 import { isToolSuspendSignal } from "../conversation/interruption.ts";
 import type { McpSessionRuntime } from "./session-service.ts";
 import type { MCPServer } from "./server.ts";
-import { applyMcpToolFilter } from "./filter.ts";
+import { allowsMcpTool, applyMcpToolFilter, type MCPToolFilter } from "./filter.ts";
 import type { ToolProvider } from "../index.ts";
-import { qualifyMcpToolName } from "../tool/mcp-naming.ts";
+import { isMcpToolOf, qualifyMcpToolName } from "../tool/mcp-naming.ts";
 import { mcpResultToContent } from "./output.ts";
 import type { MCPTool } from "./types.ts";
 
@@ -86,11 +86,22 @@ export function wrapMcpTool(server: MCPServer, def: MCPTool, options: McpToolCal
   };
 }
 
+/** Whether a host's allow or block list is what keeps a tool out. It can only be known by its wire name here. */
+export function hiddenByFilter(serverName: string, filter: MCPToolFilter | undefined, name: string): boolean {
+  if (filter === undefined || typeof filter === "function") return false;
+  const { allowedToolNames, blockedToolNames } = filter;
+  const listed = (names: readonly string[]) => names.find((tool) => qualifyMcpToolName(serverName, tool) === name);
+  if (allowedToolNames && listed(allowedToolNames) === undefined) return true;
+  const blocked = blockedToolNames && listed(blockedToolNames);
+  return blocked !== undefined && !allowsMcpTool(filter, blocked);
+}
+
 export function mcpToolProvider(server: MCPServer, options: McpToolCallOptions = {}): ToolProvider {
   const wrappers = new WeakMap<MCPTool, Tool>();
   return {
     id: `mcp:${server.name}`,
     listTools: async (ctx: RunContext): Promise<readonly Tool[]> => {
+      if (!server.connected) return [];
       const raw = await server.listTools();
       const filtered = await applyMcpToolFilter(server.toolFilter, raw, { serverName: server.name, ctx });
       return filtered.map(def => {
@@ -101,6 +112,12 @@ export function mcpToolProvider(server: MCPServer, options: McpToolCallOptions =
         }
         return tool;
       });
+    },
+    whyMissing: async (name) => {
+      if (!isMcpToolOf(server.name, name) || hiddenByFilter(server.name, server.toolFilter, name)) return undefined;
+      if (!server.connected) return `MCP server "${server.name}" is not connected, so "${name}" cannot be called now.`;
+      const offered = (await server.listTools()).some((tool) => qualifyMcpToolName(server.name, tool.name) === name);
+      return offered ? undefined : `MCP server "${server.name}" is connected but does not offer "${name}" any more. Do not call it again.`;
     },
   };
 }

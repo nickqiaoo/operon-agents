@@ -4,6 +4,13 @@ import type { RunContext } from "./capability.ts";
 export interface ToolProvider {
   readonly id: string;
   listTools(ctx: RunContext): Promise<readonly Tool[]> | readonly Tool[];
+  /**
+   * Why a tool listed earlier is not in the list now, for a tool that may come back. A conversation
+   * that already declares it then goes on declaring it, which keeps its prompt cache, and a call
+   * gets this text. Undefined for a tool that is there, is not this provider's, or was taken away
+   * on purpose.
+   */
+  whyMissing?(name: string): Promise<string | undefined> | string | undefined;
   start?(ctx: RunContext): Promise<void> | void;
   stop?(): Promise<void> | void;
 }
