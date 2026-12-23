@@ -2,31 +2,27 @@ import type { Environment, EventSink, SteerBus } from "operon-agents-core";
 import { ServiceUnavailableError, isProbeProperty } from "./services.ts";
 import type { AgentRecord, HeadlessCommand } from "operon-agents-core";
 import type {
-  AssistantMessage,
   CapabilityProviderHooks,
   ProviderHookContext,
   RunContext,
   CompactionGate,
-  ChatModel,
-  ConversationContext,
   Injector,
-  LlmRequest,
-  Message,
+  LoopHooks,
   SessionContext,
   SessionControls,
   SessionStore,
   SteerChannel,
   SteerContent,
   SteerReceipt,
-  StepStopReason,
-  TerminalStepStopReason,
+  StepHookContext,
   Tool,
-  ToolPlan,
+  ToolExecutionHookContext,
   ToolResult,
   ToolResultContent,
-  Usage,
 } from "operon-agents-core";
-import { appendAudit, getValidator, tagToolSource, validateValue } from "operon-agents-core";
+import {
+  appendAudit, composeCompactionGates, composeLoopHooks, composeProviderHooks, getValidator, tagToolSource, validateValue,
+} from "operon-agents-core";
 import type {
   ExtensionAPI,
   ExtensionActions,
@@ -36,18 +32,11 @@ import type {
   ExtensionEventName,
   ExtensionHost,
   ExtensionHandler,
-  ExtensionModelRequestResult,
   ExtensionResultMap,
   ExtensionSessionEventContext,
-  ExtensionState,
-  ExtensionStepEndResult,
-  ExtensionStepStartResult,
-  ExtensionToolAuthorizeResult,
-  ExtensionToolCallResult,
   ExtensionToolSpec,
   SessionEndReason,
   SessionStartReason,
-  ExtensionCommand,
 } from "./types.ts";
 
 /** Decision points block the loop, so they get room to do real work (network, subprocess). */
@@ -70,14 +59,15 @@ interface RegisteredHandler<K extends ExtensionEventName = ExtensionEventName> {
   readonly handler: ExtensionHandler<K>;
 }
 
-/** Shared shape of the loop-hook contexts the dispatch methods are fed from. */
-interface StepOrigin {
-  readonly turnId: string;
-  readonly stepNumber: number;
-  readonly address?: string;
-  readonly signal: AbortSignal;
-  readonly model: ChatModel;
-}
+/**
+ * Events that decide whether a tool may run. A handler of one that throws or times out has not
+ * said yes, so the call is refused; everywhere else a failed handler is skipped and the run goes on.
+ */
+const GUARD_EVENTS: ReadonlySet<ExtensionEventName> = new Set<ExtensionEventName>(["tool.call", "tool.authorize"]);
+const PROVIDER_EVENTS = ["provider.headers", "provider.payload", "provider.response"] as const;
+
+type HookInput<S extends keyof LoopHooks> = Parameters<NonNullable<LoopHooks[S]>>[0];
+type HookOutput<S extends keyof LoopHooks> = Awaited<ReturnType<NonNullable<LoopHooks[S]>>>;
 
 /**
  * The session services the extensions capability declares (see `extensionsCapability`). Named
@@ -93,19 +83,11 @@ export interface ExtensionServices {
   readonly store: SessionStore | undefined;
 }
 
-/**
- * One extension, running in one session. `extensionCapability` wraps it as that session's
- * capability, so everything around the extension — assembly, hook isolation, attach and detach
- * at a run boundary, its state and records — is the engine's, the same as for any capability.
- * What is left here is the translation the extension API exists for: `api` registrations into
- * capability parts, and the engine's decision points into the extension's event vocabulary.
- */
+/** One extension's isolated registrations, handler deadlines and teardown. */
 export class ExtensionRuntime {
   readonly definition: ExtensionDefinition;
   private readonly handlers = new Map<ExtensionEventName, RegisteredHandler[]>();
   private readonly tools = new Map<string, Tool>();
-  /** Stable reference: `extensionCapability` hands this array to the assembler, and `session`
-   *  (which runs at openSession, before any run assembles) fills it in place. */
   private readonly injectors: Injector[] = [];
   /** Slash commands, filled in place by `api.registerCommand` — the capability's `commands`. */
   readonly commands: HeadlessCommand[] = [];
@@ -120,9 +102,6 @@ export class ExtensionRuntime {
   /** The session binding: the services the capability DECLARED, plus the session's id/signal. */
   private session: (SessionContext & ExtensionServices) | undefined;
   private run: RunContext | undefined;
-  /** The conversation shard the in-flight decision point belongs to — the address a
-   *  `compaction.before` handler is told about. */
-  private activeContext: ConversationContext | undefined;
   /** Snapshot of the last assembled registry, refreshed once per turn by `filterTools`. */
   private allToolNames: readonly string[] = [];
   /** `null` = unrestricted. Set by `actions.setActiveTools`; applied at the next assembly. */
@@ -160,8 +139,7 @@ export class ExtensionRuntime {
   // Lifecycle
   // ==========================================================================
 
-  /** Run `session` and fire `session.start`. Throws when `session` does — the capability is then
-   *  absent from the session, with nothing it registered left behind. */
+  /** Failed setup unwinds only this extension’s registrations. */
   async open(services: ExtensionServices, ctx: SessionContext): Promise<void> {
     this.session = { ...ctx, ...services };
     if (!(await this.setupExtension(this.definition))) throw new Error(`extension "${this.id}" session() failed`);
@@ -177,7 +155,6 @@ export class ExtensionRuntime {
 
   detachRun(): void {
     this.run = undefined;
-    this.activeContext = undefined;
   }
 
   /** Fire `session.end` while the handlers are still registered, then unwind everything. */
@@ -235,10 +212,18 @@ export class ExtensionRuntime {
         if (this.host?.services?.has(name) !== true) throw new Error(`uses "${name}": no such service is registered`);
         services[name] = this.serviceHandle(definition.id, name);
       }
-      const teardown = await definition.session(this.apiFor(definition, registrations), { shared, params, services });
+      const setup = Promise.resolve(definition.session(this.apiFor(definition, registrations), { shared, params, services }));
+      const teardown = await withTimeout(setup, definition.timeoutMs ?? DECISION_TIMEOUT_MS).catch((error) => {
+        // Cooperative teardown for a setup that finishes after its deadline.
+        void setup.then((late) => late?.()).catch(() => {});
+        throw error;
+      });
       this.teardown = async () => {
-        if (teardown) await teardown();
-        for (const dispose of [...registrations].reverse()) dispose();
+        try {
+          if (teardown) await withTimeout(Promise.resolve(teardown()), definition.timeoutMs ?? DECISION_TIMEOUT_MS);
+        } finally {
+          for (const dispose of [...registrations].reverse()) dispose();
+        }
       };
       return true;
     } catch (error) {
@@ -289,315 +274,112 @@ export class ExtensionRuntime {
   // ==========================================================================
 
   /**
-   * Run-tier: the caller's input, before guardrails and before anything is journaled.
-   * There is no active conversation yet, so this borrows the session context's shape.
+   * The runtime's loop hooks. Each slot turns the engine's context into the event a handler sees;
+   * what several handlers of one event add up to (which rewrite chains, who wins) is
+   * `composeLoopHooks`' rule, the same one that applies between capabilities. Composed at call
+   * time, so a handler registered or disposed mid-run counts from the next event on.
    */
-  async beforeRun(
-    origin: { readonly address: string; readonly agent: string; readonly signal: AbortSignal },
-    input: readonly Message[],
-  ): Promise<{ input?: readonly Message[]; handled?: { output?: string } } | undefined> {
-    let current = input;
-    let changed = false;
-    for (const registered of this.handlersFor("run.start")) {
-      const result = await this.invoke("run.start", registered, {
-        ...this.sessionContext(registered.extensionId),
-        address: origin.address,
-        signal: origin.signal,
-        agent: origin.agent,
-        input: current,
-      });
-      // First claim wins; the runner stops consulting hooks once a run is answered.
-      if (result?.handled !== undefined) return { handled: result.handled };
-      if (result?.input !== undefined) {
-        current = result.input;
-        changed = true;
-      }
-    }
-    return changed ? { input: current } : undefined;
-  }
-
-  /**
-   * The capability's compaction gate. Not engine-driven: the compaction capability calls this
-   * through core's `CapabilityGates`, which is why there is no matching `LoopHooks` slot.
-   *
-   * There is no run-scoped address here (compaction is a session-level operation on one shard),
-   * so handlers get the session context shape plus the shard being compacted.
-   */
-  compactionGate: CompactionGate = async (ctx) => {
-    const handlers = this.handlersFor("compaction.before");
-    if (handlers.length === 0) return undefined;
-    let replacement: { summary: string; count?: number } | undefined;
-    for (const registered of handlers) {
-      const result = await this.invoke("compaction.before", registered, {
-        ...this.sessionContext(registered.extensionId),
-        address: this.activeContext?.address ?? "main",
-        signal: ctx.signal,
-        reason: ctx.reason,
-        messages: ctx.messages,
-        compactCount: ctx.compactCount,
-      });
-      if (result?.cancel === true) return { cancel: true };
-      if (result?.replacement !== undefined && replacement === undefined) replacement = result.replacement;
-    }
-    return replacement ? { replacement } : undefined;
+  readonly hooks: LoopHooks = {
+    // The caller's input, before guardrails and before anything is journaled. There is no active
+    // conversation yet, so this borrows the session context's shape.
+    beforeRun: (origin) => this.dispatch("beforeRun", "run.start", origin, (ctx) => ({
+      ...this.sessionContext(this.id), address: ctx.address, signal: ctx.signal, agent: ctx.agent, input: ctx.input,
+    })),
+    beforeStep: (origin) => this.dispatch("beforeStep", "step.start", origin, (ctx) => ({
+      ...this.stepContext(ctx), model: ctx.model, context: ctx.context, system: ctx.system,
+    })),
+    afterStep: (origin) => this.dispatch("afterStep", "step.end", origin, (ctx) => ({
+      ...this.stepContext(ctx), model: ctx.model, usage: ctx.usage, stopReason: ctx.stopReason, context: ctx.context,
+    })),
+    shouldContinueAfterStop: (origin) => this.dispatch("shouldContinueAfterStop", "run.settled", origin, (ctx) => ({
+      ...this.stepContext(ctx), model: ctx.model, usage: ctx.usage, stopReason: ctx.stopReason,
+    })),
+    beforeModelRequest: (origin) => this.dispatch("beforeModelRequest", "model.request", origin, (ctx) => ({
+      ...this.stepContext(ctx), model: ctx.model, request: ctx.request, context: ctx.context,
+    })),
+    afterModelResponse: (origin) => this.dispatch("afterModelResponse", "model.response", origin, (ctx) => ({
+      ...this.stepContext(ctx), model: ctx.model, request: ctx.request, response: ctx.response, context: ctx.context,
+    })),
+    prepareToolExecution: (origin) => this.dispatch("prepareToolExecution", "tool.call", origin, (ctx) => this.toolContext(ctx)),
+    authorizeToolExecution: (origin) => this.dispatch("authorizeToolExecution", "tool.authorize", origin, (ctx) => ({
+      ...this.toolContext(ctx), plan: ctx.plan,
+    })),
+    finalizeToolResult: (origin) => this.dispatch("finalizeToolResult", "tool.result", origin, (ctx) => ({
+      ...this.toolContext(ctx), result: ctx.result,
+    })),
   };
 
-  async beforeStep(
-    origin: StepOrigin,
-    context: ConversationContext,
-    system: string | undefined,
-  ): Promise<ExtensionStepStartResult | undefined> {
-    this.activeContext = context;
-    let currentSystem = system;
-    let changed = false;
-    for (const registered of this.handlersFor("step.start")) {
-      const result = await this.invoke("step.start", registered, {
-        ...this.eventContext(registered.extensionId, origin),
-        turnId: origin.turnId,
-        stepNumber: origin.stepNumber,
-        model: origin.model,
-        context,
-        system: currentSystem,
-      });
-      if (result?.block === true) return result;
-      if (result?.system !== undefined) {
-        currentSystem = result.system;
-        changed = true;
-      }
-    }
-    return changed ? { system: currentSystem } : undefined;
+  private async dispatch<S extends keyof LoopHooks, K extends ExtensionEventName>(
+    slot: S,
+    event: K,
+    origin: HookInput<S>,
+    view: (ctx: HookInput<S>) => ExtensionEventMap[K],
+  ): Promise<HookOutput<S> | undefined> {
+    const parts = this.handlersFor(event).map((registered) => ({
+      [slot]: (ctx: HookInput<S>) => this.invoke(event, registered, view(ctx)),
+    }) as Partial<LoopHooks>);
+    const hook = composeLoopHooks(parts)[slot] as ((ctx: HookInput<S>) => Promise<HookOutput<S> | undefined>) | undefined;
+    return hook?.(origin);
   }
 
-  async afterStep(
-    origin: StepOrigin,
-    context: ConversationContext,
-    usage: Usage,
-    stopReason: StepStopReason,
-  ): Promise<ExtensionStepEndResult | undefined> {
-    this.activeContext = context;
-    let stopTurn = false;
-    for (const registered of this.handlersFor("step.end")) {
-      const result = await this.invoke("step.end", registered, {
-        ...this.eventContext(registered.extensionId, origin),
-        turnId: origin.turnId,
-        stepNumber: origin.stepNumber,
-        model: origin.model,
-        usage,
-        stopReason,
-        context,
-      });
-      if (result?.stopTurn === true) stopTurn = true;
-    }
-    return stopTurn ? { stopTurn: true } : undefined;
+  private stepContext(ctx: StepHookContext): ExtensionEventContext & { readonly turnId: string; readonly stepNumber: number } {
+    return { ...this.eventContext(this.id, ctx), turnId: ctx.turnId, stepNumber: ctx.stepNumber };
   }
 
-  async runSettled(
-    origin: StepOrigin,
-    usage: Usage,
-    stopReason: TerminalStepStopReason,
-  ): Promise<{ continue: boolean } | undefined> {
-    for (const registered of this.handlersFor("run.settled")) {
-      const result = await this.invoke("run.settled", registered, {
-        ...this.eventContext(registered.extensionId, origin),
-        turnId: origin.turnId,
-        stepNumber: origin.stepNumber,
-        model: origin.model,
-        usage,
-        stopReason,
-      });
-      if (result?.continue === true) return { continue: true };
-    }
-    return undefined;
+  private toolContext(ctx: ToolExecutionHookContext) {
+    return { ...this.stepContext(ctx), toolName: ctx.toolCall.name, toolCallId: ctx.toolCall.id, tool: ctx.tool, args: ctx.args };
   }
 
-  async beforeModelRequest(
-    origin: StepOrigin,
-    request: LlmRequest,
-    context: ConversationContext,
-  ): Promise<ExtensionModelRequestResult | undefined> {
-    this.activeContext = context;
-    let current = request;
-    let changed = false;
-    for (const registered of this.handlersFor("model.request")) {
-      const result = await this.invoke("model.request", registered, {
-        ...this.eventContext(registered.extensionId, origin),
-        turnId: origin.turnId,
-        stepNumber: origin.stepNumber,
-        model: origin.model,
-        request: current,
-        context,
-      });
-      if (!result) continue;
-      if (result.block === true) return result;
-      if (result.request !== undefined) {
-        current = result.request;
-        changed = true;
-      }
-    }
-    return changed ? { request: current } : undefined;
-  }
+  /** Not engine-driven: the compaction capability asks this through core's `CapabilityGates`. */
+  compactionGate: CompactionGate = (origin) => composeCompactionGates(
+    this.handlersFor("compaction.before").map((registered): CompactionGate => async (ctx) => (await this.invoke("compaction.before", registered, {
+      ...this.sessionContext(this.id),
+      address: ctx.address,
+      signal: ctx.signal,
+      reason: ctx.reason,
+      messages: ctx.messages,
+      compactCount: ctx.compactCount,
+    })) || undefined),
+  )(origin);
 
   /**
-   * The capability's provider hooks — `provider.headers` / `payload` / `response`. The engine
-   * composes them into the request with every other capability's, so two extensions rewriting
-   * headers both take effect instead of the second replacing the first. They fire once per HTTP
-   * ATTEMPT, so a retry re-runs them — the contract tells handlers to be idempotent, and the
-   * runtime does not try to dedupe on their behalf.
+   * `provider.headers` / `payload` / `response`. They fire once per HTTP ATTEMPT, so a retry
+   * re-runs them — the contract tells handlers to be idempotent, and the runtime does not try to
+   * dedupe on their behalf. Undefined while no such handler is registered, so a request with no
+   * provider-tier extension is left byte-identical.
    */
-  readonly providerHooks: CapabilityProviderHooks = {
-    headers: async (headers, ctx) => {
-      let current = headers;
-      for (const registered of this.handlersFor("provider.headers")) {
-        const result = await this.invoke("provider.headers", registered, { ...this.providerContext(ctx), headers: current });
-        if (result?.headers !== undefined) current = result.headers;
-      }
-      return current;
-    },
-    payload: async (payload, ctx) => {
-      let current = payload;
-      let changed = false;
-      for (const registered of this.handlersFor("provider.payload")) {
-        const result = await this.invoke("provider.payload", registered, { ...this.providerContext(ctx), payload: current });
-        if (result !== undefined && "payload" in result) {
-          current = result.payload;
-          changed = true;
-        }
-      }
-      return changed ? { payload: current } : undefined;
-    },
-    response: async (response, ctx) => {
-      for (const registered of this.handlersFor("provider.response")) {
-        await this.invoke("provider.response", registered, { ...this.providerContext(ctx), status: response.status, headers: response.headers });
-      }
-    },
-  };
-
-  /** Whether any provider-tier handler is registered — the capability omits `provider` otherwise,
-   *  so a request with no provider-tier extension is left byte-identical. */
-  hasProviderHandlers(): boolean {
-    return this.handlersFor("provider.headers").length + this.handlersFor("provider.payload").length + this.handlersFor("provider.response").length > 0;
-  }
-
-  private providerContext(ctx: ProviderHookContext): ExtensionEventContext & { readonly turnId: string; readonly stepNumber: number } {
-    const session = this.requireSession();
+  get providerHooks(): CapabilityProviderHooks | undefined {
+    const registered = PROVIDER_EVENTS.reduce((count, event) => count + this.handlersFor(event).length, 0);
+    if (registered === 0) return undefined;
+    const live = (): CapabilityProviderHooks => composeProviderHooks([
+      ...this.handlersFor("provider.headers").map((handler): CapabilityProviderHooks => ({
+        headers: async (headers, ctx) => (await this.invoke("provider.headers", handler, { ...this.providerContext(ctx), headers }))?.headers,
+      })),
+      ...this.handlersFor("provider.payload").map((handler): CapabilityProviderHooks => ({
+        payload: async (payload, ctx) => {
+          const result = await this.invoke("provider.payload", handler, { ...this.providerContext(ctx), payload });
+          return result !== undefined && "payload" in result ? { payload: result.payload } : undefined;
+        },
+      })),
+      ...this.handlersFor("provider.response").map((handler): CapabilityProviderHooks => ({
+        response: async (response, ctx) => {
+          await this.invoke("provider.response", handler, { ...this.providerContext(ctx), status: response.status, headers: response.headers });
+        },
+      })),
+    ]);
     return {
-      ...this.eventContext(this.id, { ...(ctx.address !== undefined ? { address: ctx.address } : {}), signal: session.signal }),
-      turnId: ctx.turnId,
-      stepNumber: ctx.stepNumber,
+      headers: async (headers, ctx) => live().headers?.(headers, ctx),
+      payload: async (payload, ctx) => live().payload?.(payload, ctx),
+      response: async (response, ctx) => live().response?.(response, ctx),
     };
   }
 
-  async afterModelResponse(
-    origin: StepOrigin,
-    request: LlmRequest,
-    response: AssistantMessage,
-    context: ConversationContext,
-  ): Promise<AssistantMessage | undefined> {
-    this.activeContext = context;
-    let current = response;
-    let changed = false;
-    for (const registered of this.handlersFor("model.response")) {
-      const result = await this.invoke("model.response", registered, {
-        ...this.eventContext(registered.extensionId, origin),
-        turnId: origin.turnId,
-        stepNumber: origin.stepNumber,
-        model: origin.model,
-        request,
-        response: current,
-        context,
-      });
-      if (result !== undefined) {
-        current = result;
-        changed = true;
-      }
-    }
-    return changed ? current : undefined;
-  }
-
-  async beforeToolCall(
-    origin: StepOrigin,
-    toolName: string,
-    toolCallId: string,
-    tool: Tool | undefined,
-    args: unknown,
-  ): Promise<ExtensionToolCallResult | undefined> {
-    let currentArgs = args;
-    let changed = false;
-    for (const registered of this.handlersFor("tool.call")) {
-      const result = await this.invoke("tool.call", registered, {
-        ...this.eventContext(registered.extensionId, origin),
-        turnId: origin.turnId,
-        stepNumber: origin.stepNumber,
-        toolName,
-        toolCallId,
-        tool,
-        args: currentArgs,
-      });
-      if (!result) continue;
-      if (result.block === true || result.syntheticResult !== undefined) return result;
-      // `terminate` without `block` is meaningless — the call runs, and a running tool
-      // signals turn termination through its own result.
-      if (result.updatedArgs !== undefined) {
-        currentArgs = result.updatedArgs;
-        changed = true;
-      }
-    }
-    return changed ? { updatedArgs: currentArgs } : undefined;
-  }
-
-  async authorizeToolCall(
-    origin: StepOrigin,
-    toolName: string,
-    toolCallId: string,
-    tool: Tool | undefined,
-    args: unknown,
-    plan: ToolPlan,
-  ): Promise<ExtensionToolAuthorizeResult | undefined> {
-    for (const registered of this.handlersFor("tool.authorize")) {
-      const result = await this.invoke("tool.authorize", registered, {
-        ...this.eventContext(registered.extensionId, origin),
-        turnId: origin.turnId,
-        stepNumber: origin.stepNumber,
-        toolName,
-        toolCallId,
-        tool,
-        args,
-        plan,
-      });
-      if (result?.block === true || result?.interrupt !== undefined || result?.syntheticResult !== undefined) {
-        return result;
-      }
-    }
-    return undefined;
-  }
-
-  async afterToolResult(
-    origin: StepOrigin,
-    toolName: string,
-    toolCallId: string,
-    tool: Tool | undefined,
-    args: unknown,
-    result: ToolResult,
-  ): Promise<ToolResult | undefined> {
-    let current = result;
-    let changed = false;
-    for (const registered of this.handlersFor("tool.result")) {
-      const next = await this.invoke("tool.result", registered, {
-        ...this.eventContext(registered.extensionId, origin),
-        turnId: origin.turnId,
-        stepNumber: origin.stepNumber,
-        toolName,
-        toolCallId,
-        tool,
-        args,
-        result: current,
-      });
-      if (next !== undefined) {
-        current = next;
-        changed = true;
-      }
-    }
-    return changed ? current : undefined;
+  private providerContext(ctx: ProviderHookContext): ExtensionEventContext & { readonly turnId: string; readonly stepNumber: number } {
+    return {
+      ...this.eventContext(this.id, { ...(ctx.address !== undefined ? { address: ctx.address } : {}), signal: this.requireSession().signal }),
+      turnId: ctx.turnId,
+      stepNumber: ctx.stepNumber,
+    };
   }
 
   // ==========================================================================
@@ -605,7 +387,11 @@ export class ExtensionRuntime {
   // ==========================================================================
 
   private apiFor(definition: ExtensionDefinition, registrations: Array<() => void>): ExtensionAPI {
+    const session = this.requireSession();
     return {
+      sessionId: session.sessionId,
+      ownerKey: this.host?.ownerKey,
+      canRunLocalTasks: session.canRunLocalTasks === true,
       on: (event, handler) => {
         if (!this.live) {
           void this.warn(definition.id, `on("${event}") ignored: extension is detached.`);
@@ -732,7 +518,7 @@ export class ExtensionRuntime {
         registrations.push(dispose);
         return dispose;
       },
-      // The engine keeps both, partitioned by this capability's name — the extension's id.
+      // The engine keeps both, partitioned by the extension id.
       records: () => this.requireSession().records(),
       state: {
         get: (key) => this.requireSession().state.get(key),
@@ -964,6 +750,7 @@ export class ExtensionRuntime {
     const store = session.store;
     return {
       extensionId,
+      ownerKey: this.host?.ownerKey,
       sessionId: session.sessionId,
       signal: session.signal,
       environment: session.environment,
@@ -973,11 +760,12 @@ export class ExtensionRuntime {
     };
   }
 
-  private eventContext(extensionId: string, origin: Pick<StepOrigin, "address" | "signal">): ExtensionEventContext {
+  private eventContext(extensionId: string, origin: Pick<StepHookContext, "address" | "signal">): ExtensionEventContext {
     const session = this.requireSession();
     const store = session.store;
     return {
       extensionId,
+      ownerKey: this.host?.ownerKey,
       sessionId: session.sessionId,
       address: origin.address ?? "main",
       signal: origin.signal,
@@ -997,13 +785,21 @@ export class ExtensionRuntime {
     registered: RegisteredHandler<K>,
     event: ExtensionEventMap[K],
   ): Promise<ExtensionResultMap[K] | undefined> {
-    const timeoutMs = registered.timeoutMs
-      ?? (OBSERVE_EVENTS.has(name) ? OBSERVE_TIMEOUT_MS : DECISION_TIMEOUT_MS);
+    const budget = registered.timeoutMs ?? (OBSERVE_EVENTS.has(name) ? OBSERVE_TIMEOUT_MS : DECISION_TIMEOUT_MS);
+    const timeoutMs = name === "provider.response" ? Math.min(budget, 1_000) : budget;
+    // Reaching the deadline also tells the handler to stop, through the `signal` it was given:
+    // nobody is waiting for its answer any more.
+    const deadline = new AbortController();
     try {
-      return (await withTimeout(Promise.resolve(registered.handler(event)), timeoutMs)) as ExtensionResultMap[K];
+      const handling = Promise.resolve(registered.handler({ ...event, signal: AbortSignal.any([event.signal, deadline.signal]) }));
+      return (await withTimeout(handling, timeoutMs, deadline)) as ExtensionResultMap[K];
     } catch (error) {
       await this.warn(registered.extensionId, `${name} handler failed: ${messageOf(error)}`);
-      return undefined;
+      if (!GUARD_EVENTS.has(name)) return undefined;
+      return {
+        block: true,
+        reason: `Blocked: extension "${registered.extensionId}" could not check this call (${messageOf(error)}).`,
+      } as ExtensionResultMap[K];
     }
   }
 
@@ -1060,9 +856,13 @@ function normalizeSpecReturn(value: string | ToolResultContent | ToolResult): To
   return value;
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, cancel?: AbortController): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
+    const timer = setTimeout(() => {
+      const error = new Error(`timed out after ${timeoutMs}ms`);
+      cancel?.abort(error);
+      reject(error);
+    }, timeoutMs);
     promise.then(
       (value) => {
         clearTimeout(timer);

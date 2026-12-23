@@ -1,7 +1,8 @@
+import { systemReminder } from "../capabilities/injection.ts";
 import type { LlmRequest } from "../llm/model.ts";
 import type { AssistantMessage, Message, ToolCall } from "../protocol/index.ts";
 import type { AgentRecord, SessionStore } from "../store/index.ts";
-import type { BackgroundTaskInfo } from "../capabilities/background/task.ts";
+import type { BackgroundTaskInfo } from "../tool/background-task.ts";
 import type { RunState } from "./runner.ts";
 
 const SUBAGENT_META = "subagent_meta";
@@ -34,18 +35,18 @@ export async function withToolCallRecoveryContext<TContext>(
 
   const background = new Map<string, BackgroundTaskInfo>();
   for (const call of unresolved) {
-    const task = findBackgroundByOrigin(state.background, state.address, call.id);
+    const task = findBackgroundByOrigin(state.run.background, state.address, call.id);
     if (task !== undefined) background.set(call.id, task);
   }
 
   const unresolvedWithoutTask = unresolved.filter((call) => !background.has(call.id));
-  const durable = state.store === undefined
+  const durable = state.run.store === undefined
     ? { agents: new Map<string, RecoveredAgent>(), workflows: new Map<string, RecoveredWorkflow>() }
-    : await findDurableExecutions(state.store, state.address, new Set(unresolvedWithoutTask.map((call) => call.id)));
+    : await findDurableExecutions(state.run.store, state.address, new Set(unresolvedWithoutTask.map((call) => call.id)));
 
   const lines = [
-    "Recovery context: the previous process ended with an unresolved assistant tool-call batch.",
-    "Pi will supply a synthetic error tool result for each missing result so the conversation can continue. Those synthetic results do not prove that execution never started; treat every call below independently.",
+    "Recovery context: some of your last tool calls have no saved result, because the run was stopped or its process ended before one was recorded.",
+    "The error shown as their result is a placeholder. It does not mean the call never started; treat every call below independently.",
   ];
   for (const call of unresolved) {
     lines.push("", `- tool_call_id: ${call.id}`, `  tool: ${call.name}`);
@@ -56,7 +57,9 @@ export async function withToolCallRecoveryContext<TContext>(
         `  task_kind: ${task.kind}`,
         `  persisted_status: ${task.status}`,
         ...(task.outputRef?.kind === "file" ? [`  output_log: ${task.outputRef.path}`] : []),
-        task.outputRef?.kind === "file"
+        task.outputRef?.kind === "code-run"
+          ? "  action: Check BackgroundOutput with the recovered task id before retrying the program."
+          : task.outputRef?.kind === "file"
           ? "  action: Read its output log before retrying or resuming anything; a task still running reports its completion on its own."
           : "  action: Go by its persisted status before retrying or resuming anything; a task still running reports its completion on its own.",
       );
@@ -83,13 +86,14 @@ export async function withToolCallRecoveryContext<TContext>(
     lines.push("  recovered_execution: none", "  action: Execution status is unknown. Inspect likely side effects before deciding whether retrying is safe.");
   }
 
-  const reminder = lines.join("\n");
-  return {
-    ...request,
-    systemPrompt: request.systemPrompt === undefined || request.systemPrompt.length === 0
-      ? reminder
-      : `${request.systemPrompt}\n\n${reminder}`,
+  // At the end rather than in the system prompt: only this one request needs it, and changing the
+  // prompt would make the provider bill the whole conversation again.
+  const reminder: Message = {
+    role: "user",
+    content: [{ type: "text", text: systemReminder(lines.join("\n")) }],
+    timestamp: Date.now(),
   };
+  return { ...request, messages: [...request.messages, reminder] };
 }
 
 function findBackgroundByOrigin(value: unknown, parentAddress: string, toolCallId: string): BackgroundTaskInfo | undefined {

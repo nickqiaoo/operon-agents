@@ -37,8 +37,8 @@ async function main(): Promise<void> {
   // ── Accounting ──
   {
     const { harness, net } = open({});
-    const alice = await harness.createSession(asMember({ name: "alice", team: "t" }));
-    await harness.createSession(asMember({ name: "bob", team: "t" }));
+    const alice = await harness.sessions.create(asMember({ name: "alice", team: "t" }));
+    await harness.sessions.create(asMember({ name: "bob", team: "t" }));
 
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("Hub", { op: "send", to: "bob", message: "one" }), { stopReason: "toolUse" }),
@@ -73,7 +73,7 @@ async function main(): Promise<void> {
   // it exhausted the fleet budget on a machine that had never sent a peer message.
   {
     const { harness, net } = open({});
-    const lead = await harness.createSession();
+    const lead = await harness.sessions.create();
     faux.setResponses([fauxAssistantMessage("just an ordinary chat", { stopReason: "stop" })]);
     await lead.prompt("hello");
     await settle();
@@ -94,8 +94,8 @@ async function main(): Promise<void> {
   // ── The ceiling ──
   {
     const { harness, net } = open({ budget: { maxWakes: 1 } });
-    const alice = await harness.createSession(asMember({ name: "alice", team: "t" }));
-    await harness.createSession(asMember({ name: "bob", team: "t" }));
+    const alice = await harness.sessions.create(asMember({ name: "alice", team: "t" }));
+    await harness.sessions.create(asMember({ name: "bob", team: "t" }));
 
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("Hub", { op: "send", to: "bob", message: "first" }), { stopReason: "toolUse" }),

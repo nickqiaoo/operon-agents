@@ -5,24 +5,40 @@
  *
  * Not a substitute across processes: two processes each get their own table.
  */
-import type { ManagedEventResource } from "../protocol/types.ts";
-import type { InboxEntry } from "./inbox.ts";
-import { isStatusEvent, WorkLeaseLostError, type EventPage, type EventPageOptions, type SessionWork, type WorkLease } from "./work.ts";
+import { duePage, MemoryTasks } from "./tasks.ts";
+import type { ManagedEventResource, ManagedInputResource } from "../protocol/types.ts";
+import { checkDelivery, type InboxEntry, type InboxQuery } from "./inbox.ts";
+import { isControl, isDisposable, isControlEvent, isExternalDelivery } from "./internal-events.ts";
+import type { InputOutcome, SessionRefreshes } from "./work.ts";
+import { ManagedConflictError } from "./errors.ts";
+import { workStatus, isStatusEvent, outputState, type ExecutionState, WorkLeaseLostError, type EventPage, type EventPageOptions, type SessionAdmission, type SessionWork, type WorkLease } from "./work.ts";
 
 const DEFAULT_TTL_MS = 30_000;
 
-interface EventRow {
+interface EventRow<E extends ManagedEventResource = ManagedEventResource> {
+  readonly delivery?: InboxEntry["delivery"];
   readonly sequence: number;
-  event: ManagedEventResource;
+  event: E;
+  processedAfter?: number;
   /** Present on inputs only. */
   readonly acceptedAt?: number;
 }
 
 interface Row {
+  /** Exclusive upper bound in this session's dense event array. */
+  settledCount?: number;
+  state: ExecutionState;
+  cursor?: string;
+  refreshAt?: number | null;
+  refreshOrigin?: number;
+  retryAt?: number;
+  failures?: number;
   woken: boolean;
   fence: number;
   holder?: { readonly controller: AbortController; readonly fence: number; until: number };
-  events: EventRow[];
+  readonly events: EventRow[];
+  readonly ids: Map<string, EventRow>;
+  readonly pending: Map<string, EventRow<InboxEntry["event"]>>;
 }
 
 export interface MemorySessionWorkOptions {
@@ -30,6 +46,7 @@ export interface MemorySessionWorkOptions {
 }
 
 export class MemorySessionWork implements SessionWork {
+  readonly tasks = new MemoryTasks((id, fence) => this.held(id, fence));
   private readonly ttlMs: number;
   private readonly rows = new Map<string, Row>();
   private sequence = 0;
@@ -38,57 +55,125 @@ export class MemorySessionWork implements SessionWork {
     this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
   }
 
-  async append(sessionId: string, entries: readonly InboxEntry[]): Promise<void> {
-    const row = this.row(sessionId);
-    for (const entry of entries) {
-      row.events.push({ sequence: ++this.sequence, event: structuredClone(entry.event), acceptedAt: entry.acceptedAt });
+  private readonly restoring = new Map<string, Promise<Row | undefined>>();
+
+  /** A disk catalog can outlive an in-memory queue. Recheck only on the first
+   * input, sharing that check across concurrent sends. Purge revokes it. */
+  private async restore(id: string, exists: () => Promise<boolean>) {
+    const active = this.restoring.get(id);
+    if (active) return active;
+    const check: Promise<Row | undefined> = exists().then(ok =>
+      ok && this.restoring.get(id) === check ? this.row(id) : undefined);
+    this.restoring.set(id, check);
+    try { return await check; }
+    finally { if (this.restoring.get(id) === check) this.restoring.delete(id); }
+  }
+
+  async append(sessionId: string, entries: readonly InboxEntry[], admission?: SessionAdmission): Promise<void> {
+    let row = admission ? this.rows.get(sessionId) : this.row(sessionId);
+    if (!row && typeof admission === "function") row = await this.restore(sessionId, admission);
+    if (!row || row !== this.rows.get(sessionId) || row.state === "terminated") {
+      if (isDisposable(entries)) return;
+      throw new ManagedConflictError("Session is archived");
+    }
+    const first = entries[0];
+    if (first?.delivery && row.ids.has(first.event.id)) {
+      checkDelivery(first.delivery, row.ids.get(first.event.id)?.delivery);
+      return;
+    }
+    const ids = new Set<string>();
+    for (const { event } of entries) {
+      if (row.ids.has(event.id) || ids.has(event.id)) {
+        if (isExternalDelivery(entries)) return;
+        throw new ManagedConflictError("Duplicate input event");
+      }
+      ids.add(event.id);
+    }
+    for (const entry of structuredClone(entries)) {
+      const event = { ...entry, event: { ...entry.event, disposition: "pending" as const }, sequence: ++this.sequence };
+      row.ids.set(entry.event.id, event);
+      row.events.push(event);
+      row.pending.set(entry.event.id, event);
     }
     row.woken = true;
+    if (row.state === "idle" || row.state === "failed" || row.state === "waiting_input" && isControl(entries)) row.state = "queued";
   }
 
   async wake(sessionId: string): Promise<void> {
     this.row(sessionId).woken = true;
   }
 
-  async pending(sessionId: string): Promise<readonly InboxEntry[]> {
-    return (this.rows.get(sessionId)?.events ?? [])
-      .filter((row) => row.acceptedAt !== undefined && row.event.processed_at === null)
-      .map((row) => structuredClone({ event: row.event, acceptedAt: row.acceptedAt! }) as InboxEntry);
+  async pending(sessionId: string, query?: InboxQuery): Promise<readonly InboxEntry[]> {
+    const pending = this.rows.get(sessionId)?.pending;
+    if (!pending?.size) return [];
+    const rows: EventRow<ManagedInputResource>[] = [];
+    const latest = query?.kind === "interrupt";
+    const after = Number(query?.after ?? 0);
+    for (const row of pending.values()) {
+      if (row.acceptedAt === undefined || row.sequence <= after) continue;
+      if (latest && row.event.type !== "user.interrupt") continue;
+      if (query?.kind === "control" && !isControlEvent(row.event)) continue;
+      rows.push(row);
+      if (!latest && rows.length === query?.limit) break;
+      if (latest && rows.length > query.limit) rows.shift();
+    }
+    if (latest) rows.reverse();
+    return rows.map(row => ({ event: structuredClone(row.event), acceptedAt: row.acceptedAt!,
+      ...(query && { sequence: String(row.sequence) }) }));
   }
 
-  async acknowledge(sessionId: string, ids: readonly string[], fence: number): Promise<void> {
+  async settleInputs(sessionId: string, ids: readonly string[], outcome: InputOutcome, fence: number): Promise<void> {
     const row = this.held(sessionId, fence);
-    const done = new Set(ids);
     const now = new Date().toISOString();
-    for (const event of row.events) {
-      if (event.acceptedAt !== undefined && done.has(event.event.id) && event.event.processed_at === null) {
-        event.event = { ...event.event, processed_at: now };
-      }
+    for (const id of ids) {
+      const pending = row.pending.get(id);
+      if (!pending) continue;
+      pending.event = { ...pending.event, processed_at: now, disposition: outcome };
+      pending.processedAfter = row.events.at(-1)!.sequence;
+      row.pending.delete(id);
     }
   }
 
-  async recordOutput(sessionId: string, events: readonly ManagedEventResource[], fence: number): Promise<void> {
+  async processedInput(id: string, eventId: string) {
+    const input = this.rows.get(id)?.ids.get(eventId);
+    if (input?.processedAfter === undefined) return;
+    return { event: structuredClone(input.event), after: String(input.processedAfter) };
+  }
+
+  async recordOutput(sessionId: string, events: readonly ManagedEventResource[], fence: number, cursor?: string): Promise<void> {
     const row = this.held(sessionId, fence);
-    const known = new Set(row.events.map((event) => event.event.id));
-    for (const event of events) {
-      if (known.has(event.id)) continue;
-      known.add(event.id);
-      row.events.push({ sequence: ++this.sequence, event: { ...structuredClone(event), processed_at: new Date().toISOString() } });
+    for (const event of structuredClone(events)) {
+      if (row.ids.has(event.id)) continue;
+      row.state = outputState(event) ?? row.state;
+      const saved = { sequence: ++this.sequence, event: { ...event, processed_at: new Date().toISOString() } };
+      row.ids.set(event.id, saved);
+      row.events.push(saved);
     }
+    if (cursor !== undefined) row.cursor = cursor;
   }
 
   async listEvents(sessionId: string, options: EventPageOptions): Promise<EventPage> {
     const descending = options.order === "desc";
     const after = options.page === undefined ? undefined : Number(options.page);
-    const all = [...(this.rows.get(sessionId)?.events ?? [])];
-    if (descending) all.reverse();
-    const from = after === undefined
-      ? all
-      : all.filter((row) => (descending ? row.sequence < after : row.sequence > after));
-    const page = from.slice(0, options.limit);
+    const row = this.rows.get(sessionId);
+    const events = row?.events ?? [];
+    const end = options.settledOnly ? row?.settledCount ?? 0 : events.length;
+    // Sequences are ordered but sparse across sessions. Seek the cursor and copy one page.
+    let lo = 0, hi = end;
+    if (after !== undefined) {
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const seq = events[mid]!.sequence;
+        if (seq < after || (!descending && seq === after)) lo = mid + 1;
+        else hi = mid;
+      }
+    }
+    const page = descending ? events.slice(Math.max(0, hi - options.limit), hi).reverse()
+      : events.slice(lo, Math.min(end, lo + options.limit));
+    const more = descending ? hi > page.length : lo + page.length < end;
     return {
       data: structuredClone(page.map((row) => row.event)),
-      ...(from.length > options.limit ? { next: String(page.at(-1)!.sequence) } : {}),
+      ...(more && page.length ? { next: String(page.at(-1)!.sequence) } : {}),
     };
   }
 
@@ -101,17 +186,46 @@ export class MemorySessionWork implements SessionWork {
     return undefined;
   }
 
+  async statuses(ids: readonly string[]) {
+    const statuses = new Map<string, ReturnType<typeof workStatus>>();
+    for (const id of ids) {
+      const row = this.rows.get(id);
+      if (!row) continue;
+      statuses.set(id, workStatus(row.state, (row.holder?.until ?? 0) > Date.now()));
+    }
+    return statuses;
+  }
+
   async purge(sessionId: string): Promise<void> {
+    this.restoring.delete(sessionId);
     this.rows.get(sessionId)?.holder?.controller.abort();
     this.rows.delete(sessionId);
   }
 
+  readonly refreshes: SessionRefreshes = {
+    schedule: async (id, at, fence) => {
+      const row = this.held(id, fence);
+      row.refreshAt = at;
+      row.refreshOrigin = undefined;
+    },
+    defer: async (id, at, until) => {
+      const row = this.rows.get(id);
+      if (!row || row.holder || row.refreshAt == null || (row.refreshOrigin ?? row.refreshAt) !== at) return;
+      row.refreshOrigin = at;
+      row.refreshAt = Math.max(row.refreshAt, until);
+    },
+    due: async () => {
+      return duePage(this.rows, Date.now(), ([, row]) => row.holder ? undefined : row.refreshAt ?? undefined)
+        .map(([sessionId, row]) => ({ sessionId, at: row.refreshOrigin ?? row.refreshAt! }));
+    },
+  };
+
   async claim(): Promise<WorkLease | undefined> {
     const now = Date.now();
     for (const [sessionId, row] of this.rows) {
-      const abandoned = row.holder !== undefined && row.holder.until < now;
+      const abandoned = row.holder !== undefined && row.holder.until <= now;
       const free = row.holder === undefined || abandoned;
-      if (free && (row.woken || abandoned)) return this.take(sessionId, row);
+      if (free && (row.woken || abandoned) && (row.retryAt ?? 0) <= now) return this.take(sessionId, row);
     }
     return undefined;
   }
@@ -130,7 +244,7 @@ export class MemorySessionWork implements SessionWork {
   private row(sessionId: string): Row {
     let row = this.rows.get(sessionId);
     if (row === undefined) {
-      row = { woken: false, fence: 0, events: [] };
+      row = { state: "idle", woken: false, fence: 0, events: [], ids: new Map(), pending: new Map() };
       this.rows.set(sessionId, row);
     }
     return row;
@@ -146,6 +260,9 @@ export class MemorySessionWork implements SessionWork {
 
   private take(sessionId: string, row: Row): WorkLease {
     // A holder that let its TTL lapse is gone — same rule the durable table applies.
+    const abandoned = row.holder !== undefined;
+    // Its TTL was the backoff. Counting it here is what bounds work that kills every holder.
+    if (abandoned) row.failures = (row.failures ?? 0) + 1;
     row.holder?.controller.abort();
     row.fence += 1;
     row.woken = false;
@@ -155,9 +272,27 @@ export class MemorySessionWork implements SessionWork {
     return {
       sessionId,
       fence: holder.fence,
+      state: row.state, cursor: row.cursor, abandoned, failures: row.failures ?? 0,
+      retry: row.state === "retry_wait",
+      assertCurrent: () => {
+        if (!mine() || holder.until <= Date.now()) {
+          holder.controller.abort();
+          throw new WorkLeaseLostError(sessionId);
+        }
+      },
+      terminate: async () => {
+        this.held(sessionId, holder.fence);
+        if (row.state === "terminated") return;
+        if (!["idle", "failed", "waiting_input"].includes(row.state) || row.pending.size) {
+          throw new ManagedConflictError("Session still executing");
+        }
+        row.state = "terminated";
+        row.refreshAt = null;
+        row.refreshOrigin = undefined;
+      },
       signal: holder.controller.signal,
       renew: async () => {
-        if (!mine() || holder.until < Date.now()) {
+        if (!mine() || holder.until <= Date.now()) {
           holder.controller.abort();
           return false;
         }
@@ -165,11 +300,34 @@ export class MemorySessionWork implements SessionWork {
         return true;
       },
       clearWake: async () => {
-        if (mine()) row.woken = false;
+        this.held(sessionId, holder.fence).woken = false;
       },
-      release: async () => {
+      reschedule: async reason => {
+        if (mine() && holder.until > Date.now()) {
+          if (row.state !== "terminated") row.state = "retry_wait";
+          const failures = row.failures ?? 0;
+          row.retryAt = reason === "failure" ? Date.now() + Math.min(60_000, 500 * 2 ** failures) : undefined;
+          if (reason === "failure") row.failures = failures + 1;
+          row.woken = true;
+          row.holder = undefined;
+        }
         holder.controller.abort();
-        if (mine()) row.holder = undefined;
+      },
+      settleOutput: async () => {
+        this.held(sessionId, holder.fence).settledCount = row.events.length;
+        row.failures = 0;
+      },
+      release: async state => {
+        if (holder.controller.signal.aborted) return;
+        holder.controller.abort();
+        if (!mine() || holder.until <= Date.now()) throw new WorkLeaseLostError(sessionId);
+        row.settledCount = row.events.length;
+        if (state && row.state !== "terminated") {
+          row.state = row.woken && (row.state === "queued" || state === "idle" || state === "failed") ? "queued" : state;
+        }
+        row.failures = 0;
+        row.retryAt = undefined;
+        row.holder = undefined;
       },
     };
   }

@@ -3,12 +3,12 @@
  * `tools.X()` inside it goes through the engine's own tool pipeline — events, permissions and
  * all. The runtime's own behaviour is `e2e-runtime.ts`; this is the seam between the two.
  */
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHarness, createLocalHarness } from "operon-agents";
-import type { AgentEvent, ExtensionDefinition } from "operon-agents";
-import type { PermissionManagerOptions, ToolSchema } from "operon-agents/advanced";
+import { createHarness, createLocalHarness, LocalEnvironment } from "operon-agents";
+import type { AgentEvent, ExtensionDefinition, HarnessSession, SessionConfig } from "operon-agents";
+import type { ToolSchema } from "operon-agents/advanced";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "../../agents/test/faux.ts";
 import { codeMode, DEFAULT_DIRECT_TOOLS, RUN_CODE_NAME } from "../src/index.ts";
 import type { CodeModeOptions, RunCodeApprovalRequest, RunCodeDetails } from "../src/index.ts";
@@ -99,7 +99,14 @@ const textOf = (event: Extract<AgentEvent, { type: "tool.result" }>): string =>
 
 async function main(): Promise<void> {
   const faux = registerFauxProvider();
-  const work = mkdtempSync(join(tmpdir(), "code-mode-"));
+  const root = mkdtempSync(join(tmpdir(), "code-mode-"));
+  const work = join(root, "work");
+  mkdirSync(work);
+  // RunCode writes task logs through the session environment. Keep them in this fixture.
+  class TestEnvironment extends LocalEnvironment {
+    override gethome(): string { return root; }
+  }
+  const resolveBindings = () => ({ model: faux.getChatModel(), environment: new TestEnvironment(work) });
   writeFileSync(join(work, "a.txt"), "hello world\n");
   writeFileSync(join(work, "b.txt"), "nothing here\n");
   writeFileSync(join(work, "c.txt"), "hello again\n");
@@ -107,21 +114,21 @@ async function main(): Promise<void> {
   /** One harness per scenario: a program, the events it produced, the request the model saw. */
   const scenario = async (
     options: CodeModeOptions,
-    permission: PermissionManagerOptions,
+    permission: NonNullable<SessionConfig["permission"]>,
     program: string,
-    setup?: (session: Awaited<ReturnType<ReturnType<typeof createHarness>["createSession"]>>) => void,
+    setup?: (session: HarnessSession) => void,
     extensions: readonly ExtensionDefinition[] = [],
   ) => {
     const seen: { tools?: readonly ToolSchema[] } = {};
     const harness = createHarness({
-    resolveSession: () => ({ bindings: { model: faux.getChatModel() } }),
-    extensions: [...extensions, codeMode(options), requestSpy(seen)],
-    config: { workDir: work, defaults: { permission: permission } }
-  });
-    const session = await harness.createSession();
+      resolveBindings,
+      extensions: [...extensions, codeMode(options), requestSpy(seen)],
+      config: { workDir: work, defaults: { permission } },
+    });
+    const session = await harness.sessions.create();
     setup?.(session);
     const events: AgentEvent[] = [];
-    session.onEvent((event) => events.push(event));
+    session.onEvent((event) => { events.push(event); });
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall(RUN_CODE_NAME, { code: program, description: "Run the program" }), { stopReason: "toolUse" }),
       fauxAssistantMessage("done", { stopReason: "stop" }),
@@ -164,6 +171,53 @@ return { hits };`);
     check("request: under `hide: \"none\"`, the direct tools are still offered", (s.seen.tools?.some((tool) => tool.name === "Read") ?? false) && (s.seen.tools?.some((tool) => tool.name === "Bash") ?? false));
   }
 
+  // ── `maxParallel` holds while calls finish at different times and new ones start meanwhile ──
+  {
+    let inside = 0, peak = 0, total = 0;
+    const slow: ExtensionDefinition = {
+      id: "slow",
+      session(api) {
+        api.registerTool({
+          schema: { name: "Slow", description: "Wait.", parameters: { type: "object", properties: { ms: { type: "number" } }, required: ["ms"] } },
+          resolve: (args) => ({
+            accesses: [],
+            run: async () => {
+              peak = Math.max(peak, ++inside);
+              total += 1;
+              await new Promise((resolve) => setTimeout(resolve, (args as { ms: number }).ms));
+              inside -= 1;
+              return { content: [{ type: "text", text: "ok" }] };
+            },
+          }),
+        });
+      },
+    };
+    const s = await scenario({ hide: "none", limits: { maxParallel: 2 } }, { mode: "yolo" }, `const chain = async (ms) => { for (let i = 0; i < 4; i++) await tools.Slow({ ms: ms + i }); };
+await Promise.all([1, 3, 5, 7, 2].map(chain));
+return "finished";`, undefined, [slow]);
+    check("parallel: every queued call runs", total === 20 && s.parentResult !== undefined && textOf(s.parentResult).includes("finished"));
+    check(`parallel: never more than the limit at once, and it is used (peak ${String(peak)})`, peak === 2);
+  }
+
+  // ── A program wrapped in a function nobody calls is told so, not "completed" ──
+  {
+    const reply = async (program: string): Promise<string> => {
+      const { parentResult } = await scenario({ hide: "none" }, { mode: "yolo" }, program);
+      return parentResult === undefined ? "" : textOf(parentResult);
+    };
+    const read = `return await tools.Read({ path: "a.txt" });`;
+    for (const program of [
+      `async () => {\n  ${read}\n}`,
+      `// check the file\nasync (): Promise<string> => {\n  ${read}\n};`,
+      `(async () => {\n  ${read}\n})`,
+      `async function main() {\n  ${read}\n}`,
+    ]) {
+      check(`uncalled function: the result says nothing ran (${JSON.stringify(program.slice(0, 24))})`, (await reply(program)).startsWith("Nothing ran:"));
+    }
+    check("uncalled function: a program that called a tool and returned nothing is unaffected", (await reply(`const go = async () => { await tools.Read({ path: "a.txt" }); };\nawait go();`)) === "(RunCode completed with no output)");
+    check("uncalled function: a plain program without output is unaffected", (await reply(`const n = [1, 2].map((x) => { return x; });`)) === "(RunCode completed with no output)");
+  }
+
   // ── A denied tool is a catchable ToolCallError inside the program ──
   {
     const s = await scenario(
@@ -186,16 +240,16 @@ return { hits };`);
     const tracker = { count: 0 };
     const open = () =>
       createLocalHarness({
-    resolveSession: () => ({ bindings: { model: faux.getChatModel() } }),
+    resolveBindings,
     homeDir: home,
     extensions: [issueTracker(tracker), codeMode({ hide: "none" })],
     config: { workDir: work, defaults: { permission: { mode: "manual", rules: [{ decision: "allow", scope: "project", pattern: "mcp__tracker__list_issues" }] } } }
   });
     let harness = await open();
-    const session = await harness.createSession();
+    const session = await harness.sessions.create();
     const sessionId = session.id;
     const before: AgentEvent[] = [];
-    session.onEvent((event) => before.push(event));
+    session.onEvent((event) => { before.push(event); });
     faux.setResponses([
       fauxAssistantMessage(
         fauxToolCall(RUN_CODE_NAME, {
@@ -211,7 +265,7 @@ return { a: a.includes("hello"), c: c.includes("again"), issues: listed.issues.l
       fauxAssistantMessage("done", { stopReason: "stop" }),
     ]);
     let result = await session.prompt("go");
-    const pending = result.interruptions?.[0];
+    const pending = result.status === "interrupted" ? result.interruptions[0] : undefined;
     const request = pending?.kind === "input" ? (pending.request as { kind?: string; display?: RunCodeApprovalRequest }) : undefined;
     check("pause: the run interrupts instead of failing the call", result.status === "interrupted" && result.interruptions?.length === 1);
     check(
@@ -225,9 +279,9 @@ return { a: a.includes("hello"), c: c.includes("again"), issues: listed.issues.l
     await session.close();
     await harness.close();
     harness = await open();
-    const reopened = await harness.resumeSession(sessionId);
+    const reopened = await harness.sessions.resume(sessionId);
     const after: AgentEvent[] = [];
-    reopened.onEvent((event) => after.push(event));
+    reopened.onEvent((event) => { after.push(event); });
     faux.setResponses([fauxAssistantMessage("done", { stopReason: "stop" })]);
     result = await reopened.respond({ [pending!.approvalId]: { kind: "input", data: { decision: "approved" } } });
     const finished = after.find(
@@ -249,12 +303,12 @@ return { a: a.includes("hello"), c: c.includes("again"), issues: listed.issues.l
   {
     const home = mkdtempSync(join(tmpdir(), "code-mode-home-"));
     const harness = await createLocalHarness({
-    resolveSession: () => ({ bindings: { model: faux.getChatModel() } }),
+    resolveBindings,
     homeDir: home,
     extensions: [codeMode({ hide: "none" })],
     config: { workDir: work, defaults: { permission: { mode: "manual" } } }
   });
-    const session = await harness.createSession();
+    const session = await harness.sessions.create();
     faux.setResponses([
       fauxAssistantMessage(
         fauxToolCall(RUN_CODE_NAME, {
@@ -266,10 +320,10 @@ return { a: a.includes("hello"), c: c.includes("again"), issues: listed.issues.l
       fauxAssistantMessage("done", { stopReason: "stop" }),
     ]);
     let result = await session.prompt("go");
-    const pending = result.interruptions?.[0];
+    const pending = result.status === "interrupted" ? result.interruptions[0] : undefined;
     check("reject: the run paused for the approval", result.status === "interrupted" && pending !== undefined);
     const after: AgentEvent[] = [];
-    session.onEvent((event) => after.push(event));
+    session.onEvent((event) => { after.push(event); });
     result = await session.respond({ [pending!.approvalId]: { kind: "input", data: { decision: "rejected", feedback: "not on this box" } } });
     const finished = after.find(
       (event): event is Extract<AgentEvent, { type: "tool.result" }> => event.type === "tool.result" && event.toolName === RUN_CODE_NAME && event.parentToolCallId === undefined,
@@ -282,16 +336,16 @@ return { a: a.includes("hello"), c: c.includes("again"), issues: listed.issues.l
     rmSync(home, { recursive: true, force: true });
   }
 
-  // ── A long program runs in the background: its console lines and result land in a task log ──
+  // A real program and a later model turn share the same session output source.
   {
     const harness = createHarness({
-    resolveSession: () => ({ bindings: { model: faux.getChatModel() } }),
+    resolveBindings,
     extensions: [codeMode({ hide: "none" })],
     config: { workDir: work, defaults: { permission: { mode: "yolo" } } }
   });
-    const session = await harness.createSession();
+    const session = await harness.sessions.create();
     const events: AgentEvent[] = [];
-    session.onEvent((event) => events.push(event));
+    session.onEvent((event) => { events.push(event); });
     faux.setResponses([
       fauxAssistantMessage(
         fauxToolCall(RUN_CODE_NAME, {
@@ -311,34 +365,41 @@ return { a: a.includes("hello"), c: c.includes("again"), issues: listed.issues.l
     check("background: a program asked to run there is not put down to the user", parentResult !== undefined && textOf(parentResult).startsWith(`Moved to background task ${details?.taskId}.`));
     check("background: the call returns at once with a task id", result.output === "done" && details?.movedToBackground === true && typeof details.taskId === "string");
     const taskId = details?.taskId ?? "";
-    let task = (session.core.requireService("background").list(false)).find((t) => t.taskId === taskId);
-    for (let i = 0; i < 100 && (task === undefined || task.status === "running"); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      task = (session.core.requireService("background").list(false)).find((t) => t.taskId === taskId);
-    }
+    const task = await session.background!.wait(taskId, 5000);
     check("background: the task is a code task that completes on its own", task?.kind === "code" && task.status === "completed");
-    const output = await session.core.requireService("background").readOutput(taskId, 16 * 1024);
-    check("background: the task log carries console lines, nested call outcomes and the result", output.content.includes("starting") && output.content.includes("tools.Bash -> ok") && output.content.includes("finished") && output.content.includes("--- result ---") && output.content.includes("slow-result"));
+    const output = await session.background!.readOutput(taskId, 16 * 1024);
+    check("background: a program has a dedicated record shard and no file receipt",
+      task?.outputRef?.kind === "code-run" && !!parentResult && textOf(parentResult).includes("BackgroundOutput") && !textOf(parentResult).includes("output_log:"));
+    check("background: the records carry console lines, nested call outcomes and the result", output.content.includes("starting") && output.content.includes("tools.Bash -> ok") && output.content.includes("finished") && output.content.includes("--- result ---") && output.content.includes("slow-result"));
     check("background: nested calls still went through the engine", events.some((event) => event.type === "tool.call.started" && event.toolName === "Bash" && event.parentToolCallId !== undefined));
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("BackgroundOutput", { task_id: taskId }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("read", { stopReason: "stop" }),
+    ]);
+    await session.prompt("read the program output");
+    const readback = events.find((event): event is Extract<AgentEvent, { type: "tool.result" }> =>
+      event.type === "tool.result" && event.toolName === "BackgroundOutput");
+    check("background: the model can retrieve its exact output using only the task id",
+      !!readback && !readback.result.isError && textOf(readback).includes("next_cursor: r:") && textOf(readback).includes(output.content.trimEnd()));
     await harness.close();
   }
 
   // ── A running program can be moved to the background; console lines stream as progress meanwhile ──
   {
     const harness = createHarness({
-    resolveSession: () => ({ bindings: { model: faux.getChatModel() } }),
+    resolveBindings,
     extensions: [codeMode({ hide: "none" })],
     config: { workDir: work, defaults: { permission: { mode: "yolo" } } }
   });
-    const session = await harness.createSession();
+    const session = await harness.sessions.create();
     const events: AgentEvent[] = [];
-    let detachedAt: string | undefined;
+    let executionId: string | undefined;
+    let requested: Promise<{ moved: boolean }> | undefined;
     session.onEvent((event) => {
       events.push(event);
-      if (event.type === "tool.detachable" && event.toolName === RUN_CODE_NAME && detachedAt === undefined) {
-        detachedAt = event.toolCallId;
-        // Let the program get going, then move it: the same thing a UI's "move to background" does.
-        setTimeout(() => session.core.requireService("background").detach(event.toolCallId), 120);
+      if (event.type === "tool.detachable" && event.toolName === RUN_CODE_NAME) executionId = event.executionId;
+      if (event.type === "tool.progress" && event.toolName === RUN_CODE_NAME && event.update.text === "tick\n" && executionId && !requested) {
+        requested = session.background!.requestDetach(event.toolCallId, executionId);
       }
     });
     faux.setResponses([
@@ -356,16 +417,14 @@ return { a: a.includes("hello"), c: c.includes("again"), issues: listed.issues.l
       (event): event is Extract<AgentEvent, { type: "tool.result" }> => event.type === "tool.result" && event.toolName === RUN_CODE_NAME && event.parentToolCallId === undefined,
     );
     const details = parentResult?.result.details as RunCodeDetails | undefined;
-    check("detach: the tool announced it could be detached, and was", detachedAt !== undefined && details?.movedToBackground === true && result.output === "done");
+    check("detach: the tool announced it could be detached, and was", !!executionId && (await requested)?.moved === true && details?.movedToBackground === true && result.output === "done");
     check("detach: the result says the user moved it", parentResult !== undefined && textOf(parentResult).startsWith(`Moved to background task ${details?.taskId} by the user.`));
-    check("detach: console lines streamed as progress while attached", events.some((event) => event.type === "tool.progress" && event.toolName === RUN_CODE_NAME && event.update.kind === "stdout" && event.update.text === "tick"));
+    const stdout = events.flatMap(event => event.type === "tool.progress" && event.toolName === RUN_CODE_NAME && event.update.kind === "stdout" ? [event.update.text] : []);
+    check("detach: console lines include their delimiters and stop streaming after transfer", stdout.includes("tick\n") && !stdout.includes("tock\n"));
     const taskId = details?.taskId ?? "";
-    let task = (session.core.requireService("background").list(false)).find((t) => t.taskId === taskId);
-    for (let i = 0; i < 100 && (task === undefined || task.status === "running"); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      task = (session.core.requireService("background").list(false)).find((t) => t.taskId === taskId);
-    }
-    const output = await session.core.requireService("background").readOutput(taskId, 16 * 1024);
+    const task = await session.background!.wait(taskId, 5000);
+    const output = await session.background!.readOutput(taskId, 16 * 1024);
+    check("detach: each phase and the final answer appear only once", ["tick", "tock", "late", "--- result ---"].every(token => output.content.split(token).length === 2));
     check("detach: the program kept running after the turn ended and its result reached the log", task?.status === "completed" && output.content.includes("tock") && output.content.includes("late"));
     await harness.close();
   }
@@ -489,11 +548,11 @@ return { a, b, split, near, found: found[0].name, listed: ALL_TOOLS.filter((t) =
   // ── The context report counts what was sent: the catalog RunCode took out is not in it ──
   {
     const harness = createHarness({
-    resolveSession: () => ({ bindings: { model: faux.getChatModel() } }),
+    resolveBindings,
     extensions: [fakeMcp({ github: ["list_issues", "create_issue"] }), codeMode()],
     config: { workDir: work, defaults: { permission: { mode: "yolo" } } }
   });
-    const session = await harness.createSession();
+    const session = await harness.sessions.create();
     faux.setResponses([fauxAssistantMessage("hi", { stopReason: "stop" })]);
     await session.prompt("hello");
     const breakdown = session.getContextBreakdown();
@@ -528,17 +587,21 @@ return { a, b, split, near, found: found[0].name, listed: ALL_TOOLS.filter((t) =
   // ── A live approver answers a nested call in place: no pause, the program just waits ──
   for (const decision of ["approved", "rejected"] as const) {
     const harness = createHarness({
-    resolveSession: () => ({ bindings: { model: faux.getChatModel() } }),
+    resolveBindings,
     extensions: [codeMode({ hide: "none" })],
     config: { workDir: work, defaults: { permission: { mode: "manual" } } }
   });
-    const session = await harness.createSession();
+    const session = await harness.sessions.create();
     const events: AgentEvent[] = [];
-    session.onEvent((event) => events.push(event));
+    session.onEvent((event) => { events.push(event); });
     const asked: Array<{ readonly toolCallId: string; readonly toolName: string; readonly announced: boolean }> = [];
     session.setApprovalHandler(async (request) => {
       const announced = events.some((event) => event.type === "tool.call.started" && event.toolCallId === request.toolCallId && event.parentToolCallId !== undefined);
       asked.push({ toolCallId: request.toolCallId, toolName: request.toolName, announced });
+      const offer = events.find((event): event is Extract<AgentEvent, { type: "tool.detachable" }> =>
+        event.type === "tool.detachable" && event.toolName === RUN_CODE_NAME);
+      const result = offer && await session.background!.requestDetach(offer.toolCallId, offer.executionId);
+      check("live " + decision + ": the program stays attached while approval is open", !!result && !result.moved && result.reason === "input");
       return decision === "approved" ? { decision } : { decision, feedback: "not now" };
     });
     const file = `live-${decision}.txt`;
@@ -571,7 +634,7 @@ return { wrote: true, a: a.includes("hello") };`,
     }
   }
 
-  rmSync(work, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true });
   const failed = checks.filter(([, passed]) => !passed);
   console.log(`\n${String(checks.length - failed.length)}/${String(checks.length)} checks passed`);
   if (failed.length > 0) {

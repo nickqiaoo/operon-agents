@@ -45,6 +45,7 @@ import type {
   SteerOptions,
   SteerOrigin,
   SteerReceipt,
+  SteerMessage,
   StepStopReason,
   TerminalStepStopReason,
   ThinkingLevel,
@@ -111,17 +112,18 @@ export type ModelProvider = Parameters<ModelManager["models"]["setProvider"]>[0]
  * matching actions then warn and no-op rather than throwing.
  */
 export interface ExtensionHost {
+  readonly ownerKey?: string;
   /** The session this extension instance is bound to. */
   readonly sessionId: string;
   /**
    * Open a brand-new session on the same harness. It takes this session's working directory and
-   * owner, and goes through the same assembly as any other: the host's `resolveSession` supplies
+   * owner, and goes through the same assembly as any other: the host's `resolveBindings` supplies
    * its live objects, its open listeners wire it. `config` is the new session's setup, as data.
    */
   createSession(options?: ExtensionSessionOptions, extensionId?: string): Promise<HarnessSessionHandle>;
   /** Fork THIS session (log + stored setup copied, live objects provided anew) and open it. */
   forkSession(options?: ExtensionSessionOptions, extensionId?: string): Promise<HarnessSessionHandle>;
-  /** Get another session, loading it if it is not loaded — `harness.resumeSession(id)`. */
+  /** Get another session, loading it if it is not loaded — `harness.sessions.resume(id)`. */
   resumeSession(id: string, extensionId?: string): Promise<HarnessSessionHandle>;
   listSessions(): Promise<readonly SessionSummary[]>;
   /**
@@ -154,7 +156,17 @@ export interface ExtensionSessionOptions {
  * as the operations an extension realistically needs so the extension contract does not
  * re-export the harness's entire session surface.
  */
+export interface ExtensionSessionState {
+  readonly loaded: boolean;
+  readonly state: "idle" | "running" | "interrupted" | "closed";
+}
+
 export interface HarnessSessionHandle {
+  readonly status?: {
+    readonly state: "idle" | "running" | "interrupted" | "closed";
+    readonly hasQueuedMessages?: boolean;
+    readonly gated?: boolean;
+  };
   readonly id: string;
   prompt(input: AgentInput): Promise<RunResult>;
   steer(input: string): SteerReceipt;
@@ -169,6 +181,10 @@ export interface HarnessSessionHandle {
    * an individual subagent, which is what coordination between agents requires.
    */
   steerTo(address: string, content: string, origin: SteerOrigin, options?: SteerOptions): SteerReceipt;
+  /** @internal Recovery of an already journaled extension delivery. `since` (epoch ms) is a time it
+   *  cannot predate: the search goes back from the end of the log, and stops there. */
+  readSteer?(id: string, since?: number): Promise<SteerMessage | "settled" | undefined>;
+  requeue?(message: SteerMessage): SteerReceipt;
   cancel(): void;
   close(): Promise<void>;
 }
@@ -253,6 +269,7 @@ export interface ExtensionActions {
 // ============================================================================
 
 interface ExtensionContextBase {
+  readonly ownerKey?: string;
   readonly extensionId: string;
   readonly sessionId: string;
   readonly signal: AbortSignal;
@@ -567,6 +584,10 @@ export interface ExtensionToolSpec {
 }
 
 export interface ExtensionAPI {
+  readonly ownerKey?: string;
+  readonly sessionId: string;
+  /** Whether tools in this session can register in-process background tasks. */
+  readonly canRunLocalTasks: boolean;
   /**
    * Subscribe to an event. Ordering within one event is registration order.
    *
@@ -645,19 +666,24 @@ export interface ExtensionHostContext<
   TServices extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>,
   TSettings = unknown,
 > {
-  /** Get a session by id, loading it if it is not loaded — `harness.resumeSession(id)`. */
+  /** Observe durable deletions independently of runtime closure. */
+  onSessionDeleted?(listener: (id: string) => void | Promise<void>): () => void;
+  /** Get a session by id, loading it if it is not loaded — `harness.sessions.resume(id)`. */
   resumeSession(id: string): Promise<HarnessSessionHandle>;
-  /** One page of a session's transcript WITHOUT loading it — `harness.readSessionMessages(id)`.
+  /** What a session is doing, WITHOUT loading it or counting as activity on it: the live state when
+   *  it is loaded here, the stored one otherwise. `undefined` when there is no such session. */
+  sessionState(id: string): Promise<ExtensionSessionState | undefined>;
+  /** One page of a session's transcript WITHOUT loading it — `harness.sessions.messages(id)`.
    *  A parked session stays parked: reading never resumes it. */
   readSessionMessages(id: string, options?: TranscriptPageOptions): Promise<TranscriptPage>;
   /**
    * Open a brand-new session on this harness — what a spawn factory calls. The options are
-   * `harness.createSession`'s own (`title`, `workDir`, `ownerKey`, `config`, …); a key the harness
+   * `harness.sessions.create`'s own (`title`, `workDir`, `ownerKey`, `config`, …); a key the harness
    * does not know is an error. Per-extension parameters go in `config.extensions`.
    *
    * `from` is the id of the session this one is created on behalf of (the lead that asked for a
    * teammate). The new session then takes that session's directory and owner unless told
-   * otherwise, the host's `resolveSession` is told its source, and — because it runs for the same
+   * otherwise, the host's `resolveBindings` is told its source, and — because it runs for the same
    * party — where that session runs in an environment of its own (a sandbox), the new one must be
    * given one too: it is refused rather than opened on the harness's own machine.
    *
@@ -762,7 +788,11 @@ export interface ExtensionDefinition<
   TSettings = unknown,
 > {
   readonly id: string;
-  /** Per-handler invocation budget. Defaults to 30s for decision points, 1s for observers. */
+  /**
+   * Per-handler invocation budget. Defaults to 30s for decision points, 1s for observers. At the
+   * deadline the event's `signal` is aborted and the handler is skipped, except on `tool.call` and
+   * `tool.authorize`: a guard that did not answer blocks the call.
+   */
   readonly timeoutMs?: number;
   /**
    * What happens to this extension's per-session parameters when a session is forked. `"inherit"`

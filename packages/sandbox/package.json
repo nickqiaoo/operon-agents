@@ -1,6 +1,6 @@
 {
   "name": "operon-sandbox",
-  "version": "0.1.0-alpha.47",
+  "version": "0.1.0-alpha.48",
   "description": "Host-side sandbox lifecycle for operon-agents: create, snapshot, pause and destroy a vendor sandbox, and hand the framework an Environment driven by the vendor SDK directly (native per-command timeout, incremental output, real kill).",
   "type": "module",
   "engines": {
@@ -28,7 +28,7 @@
     "clean": "rm -rf dist *.tsbuildinfo",
     "build": "pnpm --filter operon-agents-core build && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "for f in src/test/e2e*.ts; do echo \"\\n▶ $f\"; node --experimental-strip-types --no-warnings \"$f\" || exit 1; done",
+    "test": "node ../../scripts/run-tests.mjs src/test",
     "prepack": "pnpm build"
   },
   "dependencies": {

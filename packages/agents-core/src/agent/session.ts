@@ -1,8 +1,12 @@
+import {
+  findAnchoredAssistant, flattenPendingInterrupts, INTERRUPTION_STATE_KEY, parseInterruptionState,
+  type InterruptionState, type PendingRunInterrupt,
+} from "../conversation/interruption.ts";
 import { SandboxKeepalive } from './sandbox-keepalive.ts';
 import { EnvironmentNoticeInjector } from "./environment-notice-injector.ts";
 import type { InjectionManager } from "../capabilities/injection.ts";
 import { recoverOrphanedTurns } from "./lifecycle-recovery.ts";
-import { readSessionTails } from "../events/projection.ts";
+import { readSessionTails, type SessionProjection } from "../events/projection.ts";
 import type { Environment } from "../tool/environment.ts";
 import type { ChatModel } from "../llm/define-model.ts";
 import type { ThinkingLevel } from "../llm/model.ts";
@@ -25,22 +29,10 @@ import {
   type EnvironmentTableEntryInput,
   type SubagentEnvironmentAccess,
 } from "../tool/environment-table.ts";
-import type {
-  BackgroundTaskInfo,
-  BackgroundTaskOutputDelta,
-  BackgroundTaskOutputSnapshot,
-  BackgroundTaskStatus,
-} from "../capabilities/background/index.ts";
-import type { GoalSnapshot } from "../capabilities/goal/index.ts";
 import { WorkflowManager } from "./workflow/manager.ts";
 import type { WorkflowJournal } from "./workflow/journal.ts";
-import type { WorkflowSnapshot, WorkflowSnapshotStatus } from "./workflow/snapshot.ts";
 import type { ContextBreakdown } from "./context-report.ts";
-import type { PlanData } from "../capabilities/plan/index.ts";
-import type { CompactRequestOptions, PendingCompaction } from "../capabilities/compaction/index.ts";
-import type { ActivateSkillRequest, SkillActivationResult, SkillSummary } from "../capabilities/skills/index.ts";
-import type { PluginInfo, PluginSummary, ReloadSummary } from "../plugins/index.ts";
-import { type EventSink, joinAddress, ListenerSink, SessionEventPublisher } from "../events/index.ts";
+import { joinAddress, type EventSink, ListenerSink, SessionEventPublisher } from "../events/index.ts";
 import { type Logger, envLogger, noopLogger } from "../logging/index.ts";
 import {
   type AgentRecord,
@@ -59,26 +51,25 @@ import {
   type SessionStore,
 } from "../store/index.ts";
 import type { Usage } from "../protocol/index.ts";
-import { addUsage } from "../loop/usage.ts";
+import { addUsage } from "../llm/usage.ts";
 import { eventSinkTracingBridge, type TracingProcessor } from "../tracing/index.ts";
 import { subscribeTelemetryProjection } from "../telemetry/projection.ts";
-import { ConversationContext, readShardTail } from "../loop/context.ts";
+import { ConversationContext, readShardTail } from "../conversation/context.ts";
 import { readLog } from "../capabilities/capability-state.ts";
 import { CapabilityData } from "../capabilities/capability-data.ts";
 import { DurableStateWriter } from "./durable-state.ts";
-import type { McpServerView, MCPTool } from "../mcp/index.ts";
-import { SteerBus, type SteerContent, type SteerOptions, type SteerOrigin, type SteerReceipt } from "../loop/steer.ts";
-import type { Capability, CapabilityDiagnostic, SessionContext, SessionControls } from "../capabilities/capability.ts";
-import { type SubagentRecord, type SubagentStatus } from "./subagent.ts";
-import { SystemPromptContextCache, type SystemPromptContext } from "./instruction-context.ts";
+import { SteerBus, type SteerContent, type SteerOptions, type SteerOrigin, type SteerReceipt } from "../conversation/steer.ts";
+import type { Capability, CapabilityDiagnostic, SessionControls } from "../capabilities/capability.ts";
+import { type ProjectInstructions, SystemPromptContextCache, type SystemPromptContext } from "./instruction-context.ts";
 import type { GoalStore } from "../capabilities/goal/goal-store.ts";
 import type { PlanMode } from "../capabilities/plan/plan-mode.ts";
 import type { TodoStore } from "../capabilities/todo/todo-store.ts";
 import type { TaskStore } from "../capabilities/task/task-store.ts";
 import type { SkillsService } from "../capabilities/skills/service.ts";
 import type { PluginManager } from "../plugins/manager.ts";
-import type { McpServersHandle } from "../mcp/manager.ts";
+import type { McpSessionService } from "../mcp/session-service.ts";
 import type { BackgroundManager } from "../capabilities/background/manager.ts";
+import { asTaskRegistrar } from "../capabilities/background/registrar.ts";
 import type { CompactionService } from "../capabilities/compaction/service.ts";
 import type { EnvironmentFactory } from "../tool/environment.ts";
 import type { EventPublicationMode } from "../events/index.ts";
@@ -89,10 +80,27 @@ import type { PermissionManagerOptions } from "../permission/manager.ts";
 export type SessionLogReader = () => Promise<readonly AgentRecord[]>;
 
 /** The session's runtime permission state, as stored under `session:permission`. */
-interface PermissionState {
+export interface PermissionState {
   /** Present only when the mode was set at runtime; see `Session.explicitPermissionMode`. */
   readonly mode?: PermissionMode;
   readonly grants: readonly string[];
+}
+
+export async function readSessionInterruption(store: SessionStore): Promise<InterruptionState | null> {
+  const raw = await store.getState(INTERRUPTION_STATE_KEY);
+  return raw === null ? null : parseInterruptionState(raw);
+}
+
+export async function readSessionSettings(store?: SessionStore): Promise<NonNullable<SessionOpenOptions["preloadedSettings"]>> {
+  if (!store) return {};
+  const [permission, model, thinking] = await Promise.all([
+    store.getState(SESSION_PERMISSION_KEY), store.getState(SESSION_MODEL_KEY), store.getState(SESSION_THINKING_KEY),
+  ]);
+  return {
+    permission: (permission ?? undefined) as PermissionState | undefined,
+    model: typeof model === "string" ? model : undefined,
+    thinking: typeof thinking === "string" ? thinking as ThinkingLevel : undefined,
+  };
 }
 
 let CLOSE_TIMEOUT_MS = 5_000;
@@ -100,6 +108,8 @@ let CLOSE_TIMEOUT_MS = 5_000;
  *  is already settled by settleRun's context.flush() before close — this is only a
  *  best-effort tail sync of whatever the store implementation buffers itself. */
 let STORE_FLUSH_TIMEOUT_MS = 15_000;
+/** How far the stored usage may lag inside a turn. */
+const USAGE_SAVE_MS = 5_000;
 
 /** Test-only (exported via `operon-agents-core/internal`): shrink the close deadlines
  *  so hang-isolation tests don't wait wall-clock seconds. */
@@ -123,6 +133,8 @@ export function newSessionId(): string {
  * defaults (`provide`), never overrides what the creator registered.
  */
 export interface SessionOpenOptions {
+  /** Allow profile prompts to discover AGENTS.md in the frame environment. Disabled for fileless hosts. */
+  readonly readProjectInstructions?: ProjectInstructions;
   readonly capabilities?: readonly Capability[];
   /**
    * This session's id. Defaults to a fresh one.
@@ -151,6 +163,14 @@ export interface SessionOpenOptions {
    * key/value side either way.
    */
   readonly preloadedLog?: readonly AgentRecord[];
+  /** Already resolved by the host under exclusive ownership. While pending is set,
+   * settings changes are staged for the host's commit after open listeners succeed. */
+  readonly preloadedSettings?: {
+    readonly model?: string | ChatModel;
+    readonly thinking?: ThinkingLevel;
+    readonly permission?: PermissionState;
+    pending?: Record<string, unknown>;
+  };
   /** Reopened from a store (vs created fresh). Only telemetry cares; the stream cannot tell. */
   readonly resumed?: boolean;
 
@@ -255,7 +275,7 @@ export interface ReadBackgroundTaskOutputOptions {
 }
 
 export interface ReadBackgroundTaskOutputDeltaOptions {
-  readonly cursor: number;
+  readonly cursor?: string;
   readonly maxBytes?: number;
 }
 
@@ -280,15 +300,14 @@ export interface PlanModeOptions {
 }
 
 /**
- * The narrow session surface a runtime frame (`RunState.session`) may touch. The full
+ * The session as a run sees it (`RunShared.session`): the part a run may touch. The full
  * `Session` carries every capability convenience; the engine and the spawn tools must not
  * depend on that breadth — everything they are allowed to reach is enumerated here, so a
  * new dependency on session state is an explicit interface change, not a silent grab.
  * Settings exposed as getters (`modelSetting`/`thinkingSetting`) stay lazy on purpose:
  * they take effect per step, never snapshotted at run start.
  */
-export interface SessionPort {
-  readonly store?: SessionStore;
+export interface RunSession {
   readonly logger: Logger;
   /** Session model override; wins over the agent's own model. */
   readonly modelSetting: string | ChatModel | undefined;
@@ -309,6 +328,8 @@ export interface SessionPort {
   setConversationHead(head: ConversationHead): void;
   /** Register a forked frame's inbox; the returned function unregisters it. */
   registerFrameBus(address: string, bus: SteerBus): () => void;
+  /** Whether a subagent is at work on the conversation at `address`, or queued to be. */
+  isAgentRunning(address: string): boolean;
   /**
    * Rebuild a frame's conversation from its shard to resume it — read from the shard's newest
    * checkpoint, never its head — and restore the frame's own capability state (its todo list)
@@ -319,15 +340,12 @@ export interface SessionPort {
   nextTurnId(address: string): string;
   /** Add one root-agent turn's usage to the session's running total and return the new total. */
   addSessionUsage(usage: Usage): Usage;
+  /** Persist that total now, at the end of a turn. */
+  saveSessionUsage(): void;
   /** Persist the session's runtime permission state after a grant was applied in memory. */
   persistPermissionState(): void;
-}
-
-/** An attach or detach waiting for a moment with no run in flight. */
-interface PendingCapabilityChange {
-  readonly apply: () => Promise<void>;
-  readonly resolve: () => void;
-  readonly reject: (error: unknown) => void;
+  /** Only the root frame commits the tree of suspended calls. */
+  persistInterruption(state: InterruptionState | null): Promise<void>;
 }
 
 /**
@@ -344,7 +362,7 @@ interface PendingCapabilityChange {
  * The session OWNS what its capabilities opened: `close()` runs every `closeSession` in reverse
  * open order, each under a deadline.
  */
-export class Session implements SessionPort {
+export class Session implements RunSession {
   readonly id: string;
   /** What each open capability published, by capability name. See `service()`. */
   private readonly services = new Map<string, unknown>();
@@ -362,6 +380,7 @@ export class Session implements SessionPort {
   private readonly eventPublisher: SessionEventPublisher;
   readonly responder?: Responder;
   private readonly permissionOptions: PermissionManagerOptions | undefined;
+  private readonly resumed: boolean | undefined;
   readonly steer: SteerBus;
   readonly signal: AbortSignal;
   /** Upstream of `signal`. Fires only via `abort()`; a host signal aborts independently. */
@@ -374,7 +393,7 @@ export class Session implements SessionPort {
   private readonly allCapabilities: readonly Capability[];
   // Runtime prompt data is live-Session state, not Agent state: environment identity + cwd isolate
   // root/subagent/worktree frames, and the date stays fixed for the Session's lifetime.
-  private readonly systemPromptContexts = new SystemPromptContextCache();
+  private readonly systemPromptContexts: SystemPromptContextCache;
   // Live in-memory conversation context per address, kept across turns so a long-lived session
   // appends instead of replaying the whole log each turn. Invalidated when the log is rewritten.
   private readonly liveContexts = new Map<string, ConversationContext>();
@@ -387,6 +406,7 @@ export class Session implements SessionPort {
   /** Caller-supplied one-shot log for open (see SessionOpenOptions.preloadedLog); cleared after
    *  provisionCapabilities so the array itself is not pinned for the session's lifetime. */
   private preloadedLog?: readonly AgentRecord[];
+  private readonly openingSettings?: SessionOpenOptions["preloadedSettings"];
   private thinkingOverride?: ThinkingLevel;
   private provisionedCapabilities: readonly Capability[] = [];
   private isOpen = false;
@@ -398,14 +418,6 @@ export class Session implements SessionPort {
   private closing: Promise<void> | undefined;
   private runChain: Promise<void> = Promise.resolve();
   private readonly pendingDiagnostics: CapabilityDiagnostic[] = [];
-  /** Builds the context a capability is opened with; set by `openCapabilities`, reused by attach. */
-  private contextFor: ((owner: string) => SessionContext) | undefined;
-  /** Runs currently holding an assembly of `capabilities` — see `enterRun` / `exitRun`. */
-  private activeRuns = 0;
-  /** Attach/detach requests waiting for a moment with no run in flight. */
-  private readonly pendingChanges: PendingCapabilityChange[] = [];
-  /** Serializes applied changes, and lets `close()` wait for the one in progress. */
-  private changeChain: Promise<void> = Promise.resolve();
   // Most-recent context-window breakdown, stamped by the Runner at each turn boundary and from
   // each step's final request. Undefined until the first turn assembles a request.
   private lastContextBreakdown?: ContextBreakdown;
@@ -436,6 +448,7 @@ export class Session implements SessionPort {
     this.id = id;
     this.signal = signal;
     this.ownController = ownController;
+    this.systemPromptContexts = new SystemPromptContextCache(new Date(), opts.readProjectInstructions);
     this.environmentTable = environments;
     this.environment = environments.root.environment;
     this.sandboxTtlMs = opts.sandboxTtlMs ?? 600_000;
@@ -460,6 +473,7 @@ export class Session implements SessionPort {
     this.responder = opts.responder;
     this.injectedSpawner = opts.spawner;
     this.permissionOptions = opts.permissionOptions;
+    this.resumed = opts.resumed;
     this.steer = opts.steer ?? new SteerBus();
     // Every enqueue — user steer/follow-up, cron fire, background settle, a managed delivery —
     // is journaled as a `steer.queued` record and surfaces on the event stream. The write is
@@ -487,9 +501,15 @@ export class Session implements SessionPort {
     this.durable = new DurableStateWriter(this.store, this.logger);
     this.allCapabilities = opts.capabilities ?? [];
     this.preloadedLog = opts.preloadedLog;
+    this.openingSettings = opts.preloadedSettings;
   }
 
   private lifecycleRecovered = false;
+  private openingFrames?: SessionProjection;
+  // undefined means the next operation must consult the store. null is a known
+  // absence of a pause, including a newly created session.
+  private interruption?: InterruptionState | null;
+  private ownsExecutionBetweenRuns = false;
   /** The number of the last turn handed out at each address — see `nextTurnId`. */
   private readonly turnNumbers = new Map<string, number>();
 
@@ -508,6 +528,20 @@ export class Session implements SessionPort {
     return `${this.id}-t${number}`;
   }
 
+  /** @internal The harness owns this session from assembly through execution.
+   * Keep the live checkpoint frames, never the log. A plain Session.open (even
+   * with preloaded history) does not establish exclusive ownership. */
+  seedExecution(rootAgentKey: string, records: readonly AgentRecord[], interruption: InterruptionState | null): void {
+    this.ownsExecutionBetweenRuns = true;
+    this.interruption = interruption;
+    if (interruption !== null) return;
+    this.openingFrames = this.checkpointing?.restoreFrames(records);
+    // Leave real transfers to the runner's edge and acceptance checks.
+    if (!records.some(r => r.type === "agent.handoff" && (r.address ?? DEFAULT_ADDRESS) === DEFAULT_ADDRESS)) {
+      this.setConversationHead({ agentKey: rootAgentKey, address: DEFAULT_ADDRESS });
+    }
+  }
+
   /**
    * Reconcile a cold session before its first run. The caller MUST hold this session's
    * run lock and exclusive execution ownership (a distributed lease for shared stores).
@@ -516,11 +550,10 @@ export class Session implements SessionPort {
   async recoverLifecycle(): Promise<void> {
     if (this.lifecycleRecovered) return;
     if (this.store !== undefined) {
-      const records = await readSessionTails(this.store);
-      for (const address of new Set(records.map((record) => record.address ?? DEFAULT_ADDRESS))) {
-        this.checkpointing?.restoreFrame(address, records);
-      }
-      await recoverOrphanedTurns(this.id, this.store, records);
+      const source = this.openingFrames ?? await readSessionTails(this.store);
+      this.openingFrames = undefined;
+      if (Array.isArray(source)) this.checkpointing?.restoreFrames(source);
+      await recoverOrphanedTurns(this.id, this.store, source, this.interrupted);
       await this.flushEvents();
     }
     this.lifecycleRecovered = true;
@@ -572,7 +605,8 @@ export class Session implements SessionPort {
     await session.openCapabilities();
     // Written only once the open has succeeded, so a session that never opened leaves nothing.
     if (resolved.declare !== undefined && opts.store !== undefined) {
-      await opts.store.putState(SESSION_ENVIRONMENTS_KEY, resolved.declare);
+      if (opts.preloadedSettings?.pending) opts.preloadedSettings.pending[SESSION_ENVIRONMENTS_KEY] = resolved.declare;
+      else await opts.store.putState(SESSION_ENVIRONMENTS_KEY, resolved.declare);
     }
     return session;
   }
@@ -597,7 +631,7 @@ export class Session implements SessionPort {
       seenSandboxes.add(sandboxId);
       const isRoot = entry.name === table.rootName;
       out.push(new SandboxKeepalive(entry.environment.sandbox, this.sandboxTtlMs,
-        () => this.turnActive || (this.background?.list().some(task => task.kind === 'process') ?? false),
+        () => this.turnActive || (this.background?.list().some(task => task.kind === 'process' || task.kind === 'code') ?? false),
         error => {
           const message = isRoot ? `sandbox renewal failed: ${messageOf(error)}` : `sandbox renewal failed for environment "${entry.name}": ${messageOf(error)}`;
           this.pendingDiagnostics.push({ capability: 'sandbox', phase: 'start', level: 'warn', message });
@@ -779,75 +813,59 @@ export class Session implements SessionPort {
       readAudit: async () => (this.store !== undefined ? readAudit(this.store) : []),
       append: (body) => this.appendAuditRecord(body),
     });
+    // Extensions open before the task manager. Advertise its policy without handing out
+    // a service whose openSession has not run yet.
+    const background = this.allCapabilities.find(cap => cap.name === "background")?.service;
     const shared = {
       sessionId: this.id,
+      canRunLocalTasks: asTaskRegistrar(background) !== undefined,
+      resumed: this.resumed ?? (mainRecords.length > 0),
+      permissionMode: () => this.permissionManager?.mode ?? this.permissionOptions?.mode ?? "manual",
       environment: this.environment,
       environments: this.environments,
       events: this.events,
       signal: this.signal,
       steer: this.steer,
+      inboxFor: (address: string) => this.inboxFor(address),
       controls: this.controls(),
       logRecords,
       ...(this.store !== undefined ? { store: this.store } : {}),
       ...(this.logger !== undefined ? { logger: this.logger } : {}),
     };
-    const contextFor = (this.contextFor = (owner: string): SessionContext => ({
-      ...shared,
-      state: data.stateFor(owner),
-      records: data.recordsFor(owner),
-      record: data.recorderFor(owner),
-      persistState: (address = DEFAULT_ADDRESS) => this.persistOwnerState(owner, address),
-    }));
-    // Checked before anything opens, so a refusal has nothing to undo.
-    for (const cap of this.allCapabilities) assertPoliciesInvariant(cap);
+    const dataFor = (owner: string) => ({
+      state: data.stateFor(owner), records: data.recordsFor(owner), record: data.recorderFor(owner),
+    });
     const opened: Capability[] = [];
     const seen = new Set<string>();
-    for (const cap of this.allCapabilities) {
-      if (seen.has(cap.name)) {
-        this.pendingDiagnostics.push({
-          capability: cap.name,
-          phase: "register",
-          level: "error",
-          message: `duplicate capability name "${cap.name}"; second registration skipped.`,
-        });
-        continue;
-      }
-      seen.add(cap.name);
-      try {
-        // A capability that throws here is absent for the session — its per-run assembly too,
-        // since it is not pushed onto `opened`. An `invariant` one is not allowed to be absent,
-        // so its failure fails the open instead.
+    let opening: string | undefined;
+    try {
+      for (const cap of this.allCapabilities) {
+        opening = cap.name;
+        if (seen.has(cap.name)) throw new Error("duplicate capability name: " + cap.name);
+        seen.add(cap.name);
         await this.restoreOwner(cap, DEFAULT_ADDRESS);
-        await cap.openSession?.(contextFor(cap.name));
-      } catch (error) {
-        // An `invariant` capability may not be absent, so its failure fails the open — but the
-        // capabilities already opened are this session's, and nobody else will close them. Undo
-        // them here, newest first, before the error leaves.
-        if (cap.contract === "invariant") {
-          await this.closeOpened(opened);
-          throw error;
-        }
-        this.pendingDiagnostics.push({
-          capability: cap.name,
-          phase: "start",
-          level: "error",
-          message: `openSession failed; capability absent for the session: ${messageOf(error)}`,
+        await cap.openSession?.({
+          ...shared, ...dataFor(cap.name), dataFor, background: this.background,
+          persistState: (address = DEFAULT_ADDRESS) => this.persistOwnerState(cap.name, address),
         });
-        this.logger.log("error", `capability "${cap.name}" openSession failed`, { capability: cap.name, phase: "start", error: messageOf(error) });
-        continue;
+        opened.push(cap);
+        if (cap.service !== undefined) this.services.set(cap.name, cap.service);
       }
-      if (cap.service !== undefined) this.services.set(cap.name, cap.service);
-      opened.push(cap);
+    } catch (error) {
+      await this.closeOpened(opened);
+      this.logger.log("error", `capability "${opening}" openSession failed`, { capability: opening, phase: "start", error: messageOf(error) });
+      throw error;
     }
     this.provisionedCapabilities = opened;
     this.openedForClose = opened;
-    const [usage, permission, model, thinking] = this.store === undefined
-      ? [undefined, undefined, undefined, undefined]
-      : await Promise.all([this.store.getState(SESSION_USAGE_KEY), this.store.getState(SESSION_PERMISSION_KEY), this.store.getState(SESSION_MODEL_KEY), this.store.getState(SESSION_THINKING_KEY)]);
-    if (usage !== null && usage !== undefined) this.totalUsage = usage as Usage;
-    if (typeof model === "string") this.modelOverride = model;
-    if (typeof thinking === "string") this.thinkingOverride = thinking as ThinkingLevel;
-    this.buildPermissionManager(opened, (permission ?? undefined) as PermissionState | undefined);
+    const [usage, settings] = await Promise.all([
+      this.store?.getState(SESSION_USAGE_KEY),
+      this.openingSettings ?? readSessionSettings(this.store),
+    ]);
+    if (usage != null) this.totalUsage = usage as Usage;
+    this.modelOverride = settings.model;
+    this.thinkingOverride = settings.thinking;
+    this.buildPermissionManager(opened, settings.permission);
     // A session opened without the workflow capability still needs ONE manager per session (the
     // resume journals of every workflow run in the session must land in the same store).
     if (!this.services.has("workflow")) this.services.set("workflow", new WorkflowManager(this.store));
@@ -918,14 +936,116 @@ export class Session implements SessionPort {
 
   addSessionUsage(usage: Usage): Usage {
     const total = (this.totalUsage = this.totalUsage === undefined ? usage : addUsage(this.totalUsage, usage));
-    void this.durable.write(SESSION_USAGE_KEY, () => this.totalUsage);
+    // Once per model step. The turn's end saves it for good; a crash inside a turn loses seconds.
+    this.durable.writeWithin(USAGE_SAVE_MS, SESSION_USAGE_KEY, () => this.totalUsage);
     return total;
+  }
+
+  saveSessionUsage(): void {
+    if (this.totalUsage !== undefined) void this.durable.write(SESSION_USAGE_KEY, () => this.totalUsage).catch(() => undefined);
   }
 
   /** The root agent's token usage across the session's whole life — every run, every reopen.
    *  Subagents' turns are not in it (each is audited in its own shard). */
   get usage(): Usage | undefined {
     return this.totalUsage;
+  }
+
+  /** @internal An uncertain write followed by a failed read leaves the outcome
+   * unknown. Only a confirmed false is safe for automatic wake-ups. */
+  get interrupted(): boolean | undefined {
+    return this.interruption === undefined ? undefined : this.interruption !== null;
+  }
+
+  /** @internal Check under the run lock, including runs queued behind a pause.
+   * Another process may have run a standalone session since. Even a pause it
+   * cannot decode must prevent a fresh prompt from overwriting the turn. */
+  async checkInterruption(): Promise<boolean> {
+    if (this.interruption !== undefined) return this.interruption !== null;
+    if (this.ownsExecutionBetweenRuns) return (await this.loadInterruption()) !== null;
+    if (this.store && await this.store.getState(INTERRUPTION_STATE_KEY) !== null) return true;
+    if (this.turnActive) this.interruption = null;
+    return false;
+  }
+
+  private async loadInterruption(): Promise<InterruptionState | null> {
+    if (this.interruption !== undefined) return this.interruption;
+    if (!this.store) return null;
+    const state = await readSessionInterruption(this.store);
+    // An observer can finish a retry after another caller has already recovered
+    // the state and committed a newer revision under the lock.
+    if (!this.ownsExecutionBetweenRuns) return state;
+    if (this.interruption === undefined) this.interruption = state;
+    return this.interruption;
+  }
+
+  /** @internal Never expose the authoritative continuation to a caller or tool. */
+  async currentInterruption(): Promise<InterruptionState | null> {
+    const state = await this.loadInterruption();
+    return state && structuredClone(state);
+  }
+
+  /** @internal Copy only the public fields when listing pending inputs. */
+  async pendingInterruptions(): Promise<readonly PendingRunInterrupt[]> {
+    const state = await this.loadInterruption();
+    return state ? structuredClone(flattenPendingInterrupts(state)) : [];
+  }
+
+  /** @internal Serialized by the run lock. A failed write can have committed
+   * before the connection dropped, so neither the old nor new value is safe. */
+  async persistInterruption(state: InterruptionState | null): Promise<void> {
+    if (!this.store) throw new Error("Cannot persist an interruption without a session store.");
+    const snapshot = state && structuredClone(state);
+    try {
+      if (snapshot === null) await this.store.deleteState(INTERRUPTION_STATE_KEY);
+      else await this.store.putState(INTERRUPTION_STATE_KEY, snapshot);
+      this.interruption = snapshot;
+    } catch (error) {
+      this.interruption = await readSessionInterruption(this.store).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** @internal A later pause or a committed delete has already superseded
+   * the resuming revision. An unknown outcome must be reloaded before retry. */
+  async markInterruptionRecovery(): Promise<void> {
+    const state = this.interruption;
+    if (state?.phase !== "resuming") return;
+    await this.persistInterruption({
+      ...state, phase: "recovery_required", revision: state.revision + 1, updatedAt: Date.now(),
+    });
+  }
+
+  /** Pair all unfinished calls before removing the continuation. Replaying after a
+   * partial write preserves siblings that already produced their own results. */
+  async cancelInterruption(): Promise<void> {
+    await this.withRunLock(async () => {
+      const pause = await this.loadInterruption();
+      if (!pause) return;
+      for (const frame of Object.values(pause.frames)) {
+        const { address, turnId } = frame;
+        const context = await this.openFrameContext(address);
+        const assistant = findAnchoredAssistant(context.messages, frame.anchor);
+        const completed = new Set<string>();
+        for (const message of context.messages.slice(context.messages.lastIndexOf(assistant) + 1)) {
+          if (message.role === "assistant") break;
+          if (message.role === "toolResult") completed.add(message.toolCallId);
+        }
+        for (const call of assistant.content) {
+          if (call.type !== "toolCall" || completed.has(call.id)) continue;
+          context.appendMessage({
+            role: "toolResult", toolCallId: call.id, toolName: call.name,
+            content: [{ type: "text", text: "Tool execution cancelled." }], isError: true, timestamp: Date.now(),
+          });
+        }
+        await context.flush();
+        this.setLiveContext(address, context);
+        await this.events.emit({ type: "turn.ended", sessionId: this.id, address, turnId, reason: "cancelled" });
+        await this.events.emit({ type: "agent.ended", sessionId: this.id, address, agent: frame.agent.name });
+      }
+      await this.flushEvents();
+      await this.persistInterruption(null);
+    });
   }
 
   async openFrameContext(address: string): Promise<ConversationContext> {
@@ -964,110 +1084,12 @@ export class Session implements SessionPort {
   }
 
 
-  // ==========================================================================
-  // Capabilities added and removed while the session is open
-  // ==========================================================================
-
-  /**
-   * Open `capability` in this live session. With no run in flight that is immediate; otherwise it
-   * waits for the last run to stop, so a run never sees its capability set change under it — the
-   * next run assembles with it. Resolves once `openSession` has run and the capability is part of
-   * the session; rejects, leaving nothing behind, when it throws.
-   *
-   * Only a `detachable` capability can come and go: an `invariant` one (permission, compaction)
-   * is part of the session from open — its policies were folded into the permission manager then.
-   */
-  attachCapability(capability: Capability): Promise<void> {
-    return this.submitChange(() => this.attachNow(capability));
-  }
-
-  /** Close and remove a `detachable` capability, at the same quiet point `attachCapability` uses. */
-  detachCapability(name: string): Promise<void> {
-    return this.submitChange(() => this.detachNow(name));
-  }
-
-  /** @internal The Runner is about to assemble `capabilities` for a run. Pair with `exitRun`. */
-  enterRun(): void {
-    this.activeRuns += 1;
-  }
-
-  /** @internal The run has stopped its capabilities. The last one out applies queued changes. */
-  async exitRun(): Promise<void> {
-    this.activeRuns = Math.max(0, this.activeRuns - 1);
-    if (this.activeRuns === 0) await this.drainChanges();
-  }
-
-  private submitChange(apply: () => Promise<void>): Promise<void> {
-    if (this.closing !== undefined || !this.isOpen) return Promise.reject(new Error("session is closed"));
-    return new Promise<void>((resolve, reject) => {
-      this.pendingChanges.push({ apply, resolve, reject });
-      if (this.activeRuns === 0) void this.drainChanges();
-    });
-  }
-
-  private drainChanges(): Promise<void> {
-    const next = this.changeChain.then(async () => {
-      while (this.pendingChanges.length > 0 && this.activeRuns === 0) {
-        const change = this.pendingChanges.shift()!;
-        try {
-          if (this.closing !== undefined) throw new Error("session is closed");
-          await change.apply();
-          change.resolve();
-        } catch (error) {
-          change.reject(error);
-        }
-      }
-    });
-    this.changeChain = next.catch(() => undefined);
-    return this.changeChain;
-  }
-
-  private async attachNow(capability: Capability): Promise<void> {
-    const name = capability.name;
-    // Colon-free: the name partitions state and records (`extension:<name>:`), and a colon would
-    // let one capability's partition swallow another's.
-    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) {
-      throw new Error(`capability name "${name}" must be a slug ([A-Za-z0-9_.-], no colons)`);
-    }
-    if (capability.contract === "invariant") {
-      throw new Error(`capability "${name}" is invariant: it is part of the session from open and cannot be attached later`);
-    }
-    assertPoliciesInvariant(capability);
-    if (this.provisionedCapabilities.some((open) => open.name === name)) {
-      throw new Error(`a capability named "${name}" is already open in this session`);
-    }
-    // Same restore as at open: its stored state outlived any earlier detach.
-    await this.restoreOwner(capability, DEFAULT_ADDRESS);
-    await capability.openSession?.(this.contextFor!(name));
-    if (capability.service !== undefined) this.services.set(name, capability.service);
-    this.provisionedCapabilities = [...this.provisionedCapabilities, capability];
-    this.openedForClose = [...this.openedForClose, capability];
-  }
-
-  private async detachNow(name: string): Promise<void> {
-    const capability = this.provisionedCapabilities.find((open) => open.name === name);
-    if (capability === undefined) throw new Error(`no capability named "${name}" is open in this session`);
-    if (capability.contract === "invariant") {
-      throw new Error(`capability "${name}" is invariant and cannot be detached`);
-    }
-    // Out of the session first — nothing assembles it again — then torn down.
-    this.provisionedCapabilities = this.provisionedCapabilities.filter((open) => open !== capability);
-    this.openedForClose = this.openedForClose.filter((open) => open !== capability);
-    if (this.services.get(name) === capability.service) this.services.delete(name);
-    if (capability.closeSession === undefined) return;
-    try {
-      await withTimeout(Promise.resolve(capability.closeSession("detach")), CLOSE_TIMEOUT_MS);
-    } catch (error) {
-      this.logger.log("warn", `capability "${name}" closeSession failed/timed out on detach`, { capability: name, phase: "stop", error: messageOf(error) });
-    }
-  }
-
   /** Close capabilities in reverse open order, each fault-isolated: used to undo a failed open. */
   private async closeOpened(opened: readonly Capability[]): Promise<void> {
     for (const cap of [...opened].reverse()) {
       if (cap.closeSession === undefined) continue;
       try {
-        await withTimeout(Promise.resolve(cap.closeSession("close")), CLOSE_TIMEOUT_MS);
+        await withTimeout(Promise.resolve(cap.closeSession()), CLOSE_TIMEOUT_MS);
       } catch (error) {
         this.logger.log("warn", `capability "${cap.name}" closeSession failed while undoing a failed open`, {
           capability: cap.name,
@@ -1160,11 +1182,15 @@ export class Session implements SessionPort {
 
   /** PROBE tier: what the capability named `name` published, or undefined when it is not open. */
   service<S = unknown>(name: string): S | undefined {
-    return this.services.get(name) as S | undefined;
+    if (this.services.has(name)) return this.services.get(name) as S;
+    for (const cap of this.provisionedCapabilities) {
+      if (cap.services?.has(name)) return cap.services.get(name) as S;
+    }
+    return undefined;
   }
   /** REQUIRE tier: the same, or a throw naming the capability that would have provided it. */
   requireService<S = unknown>(name: string): S {
-    const found = this.services.get(name);
+    const found = this.service(name);
     if (found === undefined) throw new Error(`no capability named "${name}" is open in this session`);
     return found as S;
   }
@@ -1218,8 +1244,8 @@ export class Session implements SessionPort {
   }
   /** The MCP control plane. Absent when no MCP capability is open — hence `get`, not `require`:
    *  a session without MCP has no servers to report, and that is an answer, not a failure. */
-  get mcp(): McpServersHandle | undefined {
-    return this.service<McpServersHandle>("mcp");
+  get mcp(): McpSessionService | undefined {
+    return this.service<McpSessionService>("mcp");
   }
   newWorkflowJournal(runId: string, parentToolCallId?: string): WorkflowJournal {
     return this.workflow.newJournal(runId, parentToolCallId);
@@ -1306,7 +1332,30 @@ export class Session implements SessionPort {
     this.frameBuses.set(address, bus);
     return () => {
       if (this.frameBuses.get(address) === bus) this.frameBuses.delete(address);
+      // A task can settle between the frame's last look at its inbox and this line. Its notice
+      // belongs to whoever takes over the frame's work.
+      const heir = this.inboxFor(address).steer;
+      if (heir === bus) return;
+      for (const item of bus.queued()) if (item.origin.kind === "background_task") heir.requeue(item);
     };
+  }
+
+  isAgentRunning(address: string): boolean {
+    return this.frameBuses.has(address)
+      || (this.background?.list().some((task) =>
+        task.kind === "agent" && joinAddress(task.parentAddress ?? DEFAULT_ADDRESS, task.agentId ?? "") === address) ?? false);
+  }
+
+  /**
+   * The inbox for news about work started at `address`: that frame's own while it runs, else its
+   * nearest running ancestor's — the one its result went to — and finally the main conversation.
+   */
+  inboxFor(address: string): { readonly address: string; readonly steer: SteerBus } {
+    for (let at = address; at !== ""; at = at.slice(0, Math.max(0, at.lastIndexOf("/")))) {
+      const steer = this.frameBuses.get(at);
+      if (steer !== undefined) return { address: at, steer };
+    }
+    return { address: DEFAULT_ADDRESS, steer: this.steer };
   }
 
   /**
@@ -1339,6 +1388,7 @@ export class Session implements SessionPort {
   /** Drop the cached live context(s) so the next turn replays from the store (e.g. after a log
    *  rewrite, or an out-of-band store mutation). Omit `address` to clear all. */
   invalidateLiveContext(address?: string): void {
+    this.openingFrames = undefined;
     if (address === undefined) this.liveContexts.clear();
     else this.liveContexts.delete(address);
     this.invalidateConversationHead();
@@ -1377,6 +1427,10 @@ export class Session implements SessionPort {
   /** Switch the session's model. A `provider/model` id survives a reopen; a built `ChatModel` cannot. */
   setModel(model: string | ChatModel): void {
     this.modelOverride = model;
+    if (this.openingSettings?.pending) {
+      this.openingSettings.pending[SESSION_MODEL_KEY] = typeof model === "string" ? model : null;
+      return;
+    }
     void this.durable.write(SESSION_MODEL_KEY, () => (typeof this.modelOverride === "string" ? this.modelOverride : null));
   }
   setDefaultThinking(level: ThinkingLevel): void {
@@ -1384,6 +1438,10 @@ export class Session implements SessionPort {
   }
   setThinking(level: ThinkingLevel): void {
     this.thinkingOverride = level;
+    if (this.openingSettings?.pending) {
+      this.openingSettings.pending[SESSION_THINKING_KEY] = level;
+      return;
+    }
     void this.durable.write(SESSION_THINKING_KEY, () => this.thinkingOverride);
   }
   /**
@@ -1399,6 +1457,10 @@ export class Session implements SessionPort {
     this.explicitPermissionMode = mode;
     this.permission.setMode(mode);
     if (this.store === undefined) return Promise.resolve();
+    if (this.openingSettings?.pending) {
+      this.openingSettings.pending[SESSION_PERMISSION_KEY] = this.permissionState();
+      return Promise.resolve();
+    }
     // The audit trail of the change, best effort; the stored state is what a reopen reads, and
     // what the returned promise waits for.
     appendAudit(this.store, { type: "permission.set_mode", mode }, DEFAULT_ADDRESS).catch((error: unknown) => {
@@ -1424,8 +1486,15 @@ export class Session implements SessionPort {
   /** How to give back each live additional environment this session resolved, by name. */
   private readonly environmentReleases = new Map<string, EnvironmentRelease>();
   private turnActive = false;
+  private lockUsers = 0;
+
+  /** Includes callers waiting for a turn or an environment / extension change. */
+  get hasRunLockUsers(): boolean {
+    return this.lockUsers !== 0;
+  }
 
   async withRunLock<T>(body: () => Promise<T>): Promise<T> {
+    this.lockUsers++;
     const prev = this.runChain;
     let release!: () => void;
     this.runChain = new Promise<void>((resolve) => (release = resolve));
@@ -1436,8 +1505,16 @@ export class Session implements SessionPort {
       return await body();
     } finally {
       this.turnActive = false;
+      // Another process can run a standalone session between consecutive runs.
+      if (!this.ownsExecutionBetweenRuns) this.interruption = undefined;
+      this.lockUsers--;
       release();
     }
+  }
+
+  /** Record position available to synchronous observers of a committed event. */
+  committedSequence(eventId: string): string | undefined {
+    return this.eventPublisher.committedSequence(eventId);
   }
 
   flushEvents(): Promise<void> {
@@ -1462,10 +1539,8 @@ export class Session implements SessionPort {
     this.environmentReleases.clear();
     await this.releaseEnvironments(releases);
     this.isOpen = false;
-    // Nothing queued will be applied now; one already being applied finishes first, so the
-    // capability it opens is on the list the teardown below walks.
-    for (const change of this.pendingChanges.splice(0)) change.reject(new Error("session is closed"));
-    await this.changeChain;
+    this.interruption = undefined;
+    this.ownsExecutionBetweenRuns = false;
     this.systemPromptContexts.clear();
     this.unsubscribeTracing?.();
     this.unsubscribeTelemetry?.();
@@ -1501,7 +1576,7 @@ export class Session implements SessionPort {
     for (const cap of [...this.openedForClose].reverse()) {
       if (cap.closeSession === undefined) continue;
       try {
-        await withTimeout(Promise.resolve(cap.closeSession("close")), CLOSE_TIMEOUT_MS);
+        await withTimeout(Promise.resolve(cap.closeSession()), CLOSE_TIMEOUT_MS);
       } catch (error) {
         this.pendingDiagnostics.push({ capability: cap.name, phase: "stop", level: "warn", message: `closeSession failed/timed out: ${messageOf(error)}` });
         this.logger.log("warn", `capability "${cap.name}" closeSession failed/timed out`, { capability: cap.name, phase: "stop", error: messageOf(error) });
@@ -1513,38 +1588,6 @@ export class Session implements SessionPort {
   /** Public URL for a port inside the environment, or undefined when the backend can't expose one. */
   async resolveExposedPort(port: number): Promise<string | undefined> {
     return await this.environment.sandbox.getUrl(port);
-  }
-}
-
-function normalizeGoalBudget(input: GoalBudgetInput): GoalBudgetInput {
-  let fields = 0;
-  const budget: { turns?: number; tokens?: number; wallClockMs?: number } = {};
-  if (input.turns !== undefined) {
-    budget.turns = positiveInt("turns", input.turns);
-    fields += 1;
-  }
-  if (input.tokens !== undefined) {
-    budget.tokens = positiveInt("tokens", input.tokens);
-    fields += 1;
-  }
-  if (input.wallClockMs !== undefined) {
-    budget.wallClockMs = positiveInt("wallClockMs", input.wallClockMs);
-    fields += 1;
-  }
-  if (fields === 0) throw new Error("At least one goal budget field is required.");
-  return budget;
-}
-
-function positiveInt(name: string, value: number): number {
-  if (!Number.isInteger(value) || value <= 0) throw new Error(`Goal budget ${name} must be a positive integer.`);
-  return value;
-}
-
-/** A permission rule that can be timed out or detached is one that fails OPEN — see
- *  `Capability.policies`. Refused rather than dropped, since dropping a rule fails open too. */
-function assertPoliciesInvariant(capability: Capability): void {
-  if (capability.contract !== "invariant" && (capability.policies?.length ?? 0) > 0) {
-    throw new Error(`capability "${capability.name}" is detachable and may not contribute policies; declare it invariant`);
   }
 }
 
@@ -1587,98 +1630,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
       },
     );
   });
-}
-
-// ── Background agent-task → SubagentRecord projection ──────────────────────────
-// A background subagent is a task of kind "agent"; its SubagentRecord view is derived from
-// the task's persisted info, replacing the old conversation fold.
-
-const SUBAGENT_STATUS_SET: ReadonlySet<string> = new Set<SubagentStatus>([
-  "running",
-  "completed",
-  "error",
-  "paused",
-  "cancelled",
-  "lost",
-]);
-
-function taskToSubagentRecord(info: BackgroundTaskInfo): SubagentRecord | undefined {
-  if (info.kind !== "agent" || info.agentId === undefined) return undefined;
-  if (info.outputRef?.kind !== "conversation") return undefined;
-  const address = info.outputRef.address;
-  return {
-    agentId: info.agentId,
-    type: info.subagentType ?? "unknown",
-    address,
-    description: info.description,
-    background: true,
-    taskId: info.taskId,
-    createdAt: info.startedAt,
-    status: subagentStatusFromTask(info.status, info.agentStatus),
-    updatedAt: info.endedAt ?? info.startedAt,
-  };
-}
-
-/** Map a background task status to the finer subagent status, preferring the run's own
- *  `agentStatus` (e.g. "paused") when it reported one. */
-function subagentStatusFromTask(status: BackgroundTaskStatus, agentStatus?: string): SubagentStatus {
-  if (agentStatus !== undefined && SUBAGENT_STATUS_SET.has(agentStatus)) return agentStatus as SubagentStatus;
-  switch (status) {
-    case "completed":
-      return "completed";
-    case "killed":
-      return "cancelled";
-    case "paused":
-      return "paused";
-    case "lost":
-      return "lost";
-    case "running":
-      return "running";
-    default:
-      return "error"; // failed / timed_out
-  }
-}
-
-// ── Background workflow-task → WorkflowSnapshot projection ─────────────────────
-// A background workflow run is a task of kind "workflow"; its discovery row is derived from the
-// task's persisted info, replacing the old conversation fold (WorkflowSnapshotStore).
-
-const WORKFLOW_STATUS_SET: ReadonlySet<string> = new Set<WorkflowSnapshotStatus>([
-  "running",
-  "completed",
-  "failed",
-  "aborted",
-]);
-
-function taskToWorkflowSnapshot(info: BackgroundTaskInfo): WorkflowSnapshot | undefined {
-  if (info.kind !== "workflow" || info.runId === undefined) return undefined;
-  return {
-    runId: info.runId,
-    workflowName: info.workflowName ?? "unknown",
-    description: info.description,
-    status: workflowStatusFromTask(info.status, info.runStatus),
-    background: true,
-    taskId: info.taskId,
-    startedAt: new Date(info.startedAt).toISOString(),
-    endedAt: info.endedAt !== null ? new Date(info.endedAt).toISOString() : undefined,
-  };
-}
-
-/** Map a background task status to the workflow discovery status, preferring the run's own
- *  `runStatus` (e.g. "failed") when it reported one. */
-function workflowStatusFromTask(status: BackgroundTaskStatus, runStatus?: string): WorkflowSnapshotStatus {
-  if (runStatus !== undefined && WORKFLOW_STATUS_SET.has(runStatus)) return runStatus as WorkflowSnapshotStatus;
-  switch (status) {
-    case "completed":
-      return "completed";
-    case "killed":
-    case "lost":
-      return "aborted";
-    case "running":
-      return "running";
-    default:
-      return "failed"; // failed / timed_out
-  }
 }
 
 // ── Environment declaration ─────────────────────────────────────────────────────────────

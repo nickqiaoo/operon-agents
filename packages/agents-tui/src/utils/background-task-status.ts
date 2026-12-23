@@ -57,6 +57,8 @@ export function backgroundTaskSubject(info: BackgroundTaskInfo): string {
       return 'workflow task';
     case 'code':
       return 'code task';
+    case 'mcp':
+      return 'MCP task';
     case 'process':
       return 'bash task';
   }
@@ -100,6 +102,7 @@ function detailFor(info: BackgroundTaskInfo): string | undefined {
   }
   if (info.status === 'timed_out') parts.push('timed out');
   if (info.status === 'lost') parts.push('session restarted before completion');
+  if (info.outputIncomplete) parts.push('output log incomplete');
 
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }

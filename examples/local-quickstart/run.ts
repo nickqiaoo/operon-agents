@@ -42,7 +42,7 @@ const harness = await createLocalHarness({
     },
   },
 });
-const session = await harness.createSession();
+const session = await harness.sessions.create();
 
 console.log(`session ${session.id}  ·  model ${MODEL}  ·  workspace ${WORK}\n`);
 console.log(`❯ ${TASK}\n`);

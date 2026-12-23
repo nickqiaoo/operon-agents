@@ -13,13 +13,15 @@ export interface InjectionContext {
 export interface InjectionResult {
   readonly text: string;
   readonly variant?: string;
+  /** Builds on this injector's earlier text, which stays the one that must be in the context. */
+  readonly followUp?: boolean;
 }
 
 export interface Injector {
   readonly id: string;
   inject(ctx: InjectionContext): InjectionResult | null;
   onContextCleared?(): void;
-  onContextCompacted?(compactedCount: number): void;
+  onContextCompacted?(compactedCount: number, retainedCount?: number): void;
   onContextMessageRemoved?(index: number): void;
 }
 
@@ -36,7 +38,7 @@ export abstract class BoundaryInjector implements Injector {
     }
     const result = this.getInjection(ctx);
     if (result === null) return null;
-    this.injectedAt = ctx.history.length;
+    if (!result.followUp) this.injectedAt = ctx.history.length;
     return result;
   }
 
@@ -44,14 +46,14 @@ export abstract class BoundaryInjector implements Injector {
     this.injectedAt = null;
   }
 
-  onContextCompacted(compactedCount: number): void {
+  onContextCompacted(compactedCount: number, retainedCount = 0): void {
     if (this.injectedAt === null) return;
     if (this.injectedAt < compactedCount) {
       this.injectedAt = null;
       return;
     }
-    // N old messages → 1 summary: surviving tail positions shift down by N - 1.
-    this.injectedAt = this.injectedAt - compactedCount + 1;
+    // The new prefix contains the summary and any retained human prompts.
+    this.injectedAt = this.injectedAt - compactedCount + 1 + retainedCount;
   }
 
   onContextMessageRemoved(index: number): void {
@@ -116,10 +118,10 @@ export class InjectionManager {
     }
   }
 
-  onContextCompacted(compactedCount: number): void {
+  onContextCompacted(compactedCount: number, retainedCount = 0): void {
     for (const injector of this.injectors) {
       try {
-        injector.onContextCompacted?.(compactedCount);
+        injector.onContextCompacted?.(compactedCount, retainedCount);
       } catch {
         continue;
       }

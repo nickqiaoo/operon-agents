@@ -13,12 +13,13 @@ import { join } from "node:path";
 import type { ManagedStreamEvent } from "../src/protocol/types.ts";
 import { MemoryEventBroadcaster } from "../src/server/broadcast.ts";
 import { ManagedConflictError, ManagedInvalidRequestError, ManagedSessionNotFoundError } from "../src/server/errors.ts";
-import { DiskManagedSessionMetadataStore } from "../src/server/metadata.ts";
+import { DiskManagedSessionStore } from "../src/server/metadata.ts";
 import { SessionService } from "../src/server/session-service.ts";
 import { MemorySessionWork } from "../src/server/work-memory.ts";
+import { checkInputContract } from "./input-contract.ts";
 
 const root = mkdtempSync(join(tmpdir(), "session-service-"));
-const metadataStore = new DiskManagedSessionMetadataStore(join(root, "managed"));
+const metadataStore = new DiskManagedSessionStore(join(root, "managed"));
 const work = new MemorySessionWork();
 const broadcaster = new MemoryEventBroadcaster();
 const service = new SessionService({ work, metadataStore, broadcaster, ownerKey: "tenant-a" });
@@ -60,7 +61,7 @@ async function main(): Promise<void> {
     && created.agent.id === "default" && created.environment_id === "default" && created.metadata["team"] === "a");
   check("create: nothing is in line for a worker", await only());
   check("create: no history", (await service.listEvents(created.id)).data.length === 0);
-  check("create: a duplicate id conflicts", await rejects(() => service.create({ id: created.id, agent: "default", environment_id: "default" }), ManagedConflictError));
+  check("create: caller cannot choose an id", await rejects(() => service.create({ id: created.id, agent: "default", environment_id: "default" } as never), ManagedInvalidRequestError));
   check("create: environment_id is required", await rejects(() => service.create({ agent: "default" } as never), ManagedInvalidRequestError));
   check("create: initial_events take messages only", await rejects(() => service.create({ agent: "default", environment_id: "default", initial_events: [{ type: "user.interrupt" }] as never }), ManagedInvalidRequestError));
 
@@ -76,8 +77,11 @@ async function main(): Promise<void> {
   const third = await service.create({ agent: "default", environment_id: "default" });
   const page1 = await service.list({ limit: 2 });
   const page2 = await service.list({ limit: 2, page: page1.next_page! });
-  check("list: newest first, paged", page1.data.map((s) => s.id).join() === [third.id, seeded.id].join() && page1.next_page !== null);
-  check("list: the next page continues", page2.data.map((s) => s.id).join() === created.id && page2.next_page === null);
+  const ordered = [created, seeded, third].sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
+  check("list: newest first, paged", page1.data.map(s => s.id).join() === ordered.slice(0, 2).map(s => s.id).join() && page1.next_page !== null);
+  check("list: the next page continues", page2.data.map(s => s.id).join() === ordered[2]!.id && page2.next_page === null);
+  check("list: reject order changes", await rejects(() => service.list({ page: page1.next_page!, order: "asc" }), ManagedInvalidRequestError));
+  check("list: reject malformed cursor", await rejects(() => service.list({ page: "bad cursor" }), ManagedInvalidRequestError));
   const renamed = await service.update(created.id, { title: "renamed", metadata: { team: "b" } });
   check("update: title and metadata", renamed.title === "renamed" && renamed.metadata["team"] === "b");
   check("update: a blank title is rejected", await rejects(() => service.update(created.id, { title: "  " }), ManagedInvalidRequestError));
@@ -129,15 +133,16 @@ async function main(): Promise<void> {
   check("delete: gone from retrieve", await rejects(() => service.retrieve(third.id), ManagedSessionNotFoundError));
   check("delete: gone from events", await rejects(() => service.listEvents(third.id), ManagedSessionNotFoundError));
   check("delete: gone from list", !(await service.list()).data.some((s) => s.id === third.id));
-  check("delete: the tombstone wakes a worker to remove the runtime session", (await woken()).includes(third.id));
+  check("delete: a worker is woken to mark the runtime session deleted", (await woken()).includes(third.id));
 
   // ── validateCreate: a catalog check before anything is recorded ──────────────
+  let refused = "";
   const strict = new SessionService({
     work, metadataStore,
-    validateCreate: ({ environment }) => { if (environment.id !== "default") throw new ManagedInvalidRequestError(`unknown environment "${environment.id}"`); },
+    validateCreate: ({ environment, sessionId }) => { refused = sessionId; if (environment.id !== "default") throw new ManagedInvalidRequestError(`unknown environment "${environment.id}"`); },
   });
-  check("validate: an unknown environment is refused at create", await rejects(() => strict.create({ id: "refused", agent: "default", environment_id: "elsewhere" }), ManagedInvalidRequestError));
-  check("validate: and nothing was recorded", (await metadataStore.get("refused")) === undefined);
+  check("validate: an unknown environment is refused at create", await rejects(() => strict.create({ agent: "default", environment_id: "elsewhere" }), ManagedInvalidRequestError));
+  check("validate: and nothing was recorded", refused.startsWith("sesn_") && (await metadataStore.get(refused)) === undefined);
 
   // ── tenancy ───────────────────────────────────────────────────────────────────
   const other = new SessionService({ work, metadataStore, ownerKey: "tenant-b" });
@@ -145,6 +150,39 @@ async function main(): Promise<void> {
   await strict.create({ agent: "default", environment_id: "default", title: "untenanted" }).then((s) => strict.delete(s.id));
   check("tenancy: a tenant's list holds only its own sessions", (await service.list()).data.length === 2);
 
+  const queued = await service.create({ agent: "default", environment_id: "default" });
+  const accepted = await service.sendEvents(queued.id, { events: [message("next")] });
+  const lease = (await work.acquire(queued.id))!;
+  try {
+    const page = accepted.result_page!;
+    const idle = { type: "session.status_idle" as const, stop_reason: { type: "end_turn" as const }, processed_at: null };
+    await work.recordOutput(queued.id, [{ ...idle, id: "earlier" }], lease.fence);
+    check("result: an earlier idle cannot complete a queued input", !!page && !(await service.listEvents(queued.id, { page })).data.length);
+    const input = accepted.data[0]!.id;
+    await work.settleInputs(queued.id, [input], "consumed", lease.fence);
+    const echo = await service.listEvents(queued.id, { page, limit: 1 });
+    check("result: a lone processed input is the last page", echo.data[0]?.id === input && echo.next_page === null);
+    await work.recordOutput(queued.id, [
+      { type: "agent.message", id: "reply", content: [{ type: "text", text: "answer" }], processed_at: null },
+      { ...idle, id: "done" },
+    ], lease.fence);
+    await work.settleInputs(queued.id, [input], "consumed", lease.fence);
+    check("result: an idle still in teardown is only visible in raw history",
+      (await service.listEvents(queued.id, { page })).data.length === 1);
+    await lease.settleOutput();
+    const single = await service.listEvents(queued.id, { page, limit: 1 });
+    check("result: one-event pages resume immediately after consumption", !!single.next_page &&
+      (await service.listEvents(queued.id, { page: single.next_page, limit: 1 })).data[0]?.id === "reply");
+    const result = await service.listEvents(queued.id, { page, limit: 2 });
+    const end = await service.listEvents(queued.id, { page: result.next_page! });
+    check("result: paging starts at consumption and excludes the previous turn", result.data[0]?.id === input &&
+      result.data[0]?.processed_at !== null && result.data[1]?.id === "reply" &&
+      end.data.length === 1 && end.data[0]?.id === "done" && end.next_page === null);
+    check("result: authorization precedes input lookup", await rejects(() => other.listEvents(queued.id, { page }), ManagedSessionNotFoundError));
+    check("result: rejects descending order", await rejects(() => service.listEvents(queued.id, { page, order: "desc" }), ManagedInvalidRequestError));
+  } finally { await lease.release(); }
+
+  await checkInputContract(work, metadataStore, work);
   const passed = checks.filter(([, ok]) => ok).length;
   console.log(`\n${passed}/${checks.length} checks passed`);
   rmSync(root, { recursive: true, force: true });

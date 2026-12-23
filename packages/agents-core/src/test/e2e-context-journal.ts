@@ -1,5 +1,5 @@
 /**
- * Unit-style coverage for ConversationContext's write chain (loop/context.ts).
+ * Unit-style coverage for ConversationContext's write chain (conversation/context.ts).
  *
  * Regression test for a bug where a single failed `store.appendRecord` permanently
  * poisoned `writeChain` into a rejected promise: every later `journal()` call chained

@@ -52,7 +52,7 @@ async function main(): Promise<void> {
     infrastructure: () => ({ sessionRepository: new DiskSessionRepository(home) }),
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "manual" } } }
   });
-    const session1 = await harness1.createSession({
+    const session1 = await harness1.sessions.create({
     bindings: { agent: writer, context: initialContext }
   });
     const sessionId = session1.id;
@@ -76,7 +76,7 @@ async function main(): Promise<void> {
     infrastructure: () => ({ sessionRepository: new DiskSessionRepository(home) }),
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "manual" } } }
   });
-    const session2 = await harness2.resumeSession(sessionId, {
+    const session2 = await harness2.sessions.resume(sessionId, {
     bindings: { agent: writer, context: resumedContext }
   });
     check("hitl-harness: reopened durable pause reports interrupted before resume", session2.status.state === "interrupted");

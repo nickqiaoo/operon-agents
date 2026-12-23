@@ -1,7 +1,8 @@
+import { addUsage, emptyUsage } from "../../llm/usage.ts";
 import type { ChatModel } from "../../llm/define-model.ts";
-import type { LlmRequest } from "../../llm/model.ts";
+import type { HttpExchange, LlmRequest } from "../../llm/model.ts";
 import { completeWithRetry } from "../../llm/retry.ts";
-import type { AssistantMessage, TextContent } from "../../protocol/index.ts";
+import type { AssistantMessage, TextContent, Usage } from "../../protocol/index.ts";
 import type { AutoApprovalInput, AutoApprovalVerdict, AutoApprover } from "../types.ts";
 import { buildClassifierSystemPrompt, type ClassifierRules } from "./prompts.ts";
 import { buildToolLookup, buildTranscriptText, environmentMetaLine, projectToolCall, serializeProjectedCall } from "./transcript.ts";
@@ -21,6 +22,11 @@ export type AutoApprovalOutcome =
 /** Telemetry record emitted once per `classify` call. */
 export interface AutoApprovalReport {
   readonly outcome: AutoApprovalOutcome;
+  readonly model?: string;
+  /** Total metered usage across stages and retries. IDs refer to the last response. */
+  readonly usage?: Usage;
+  readonly requestId?: string;
+  readonly responseId?: string;
   readonly toolName: string;
   readonly stage?: "fast" | "thinking" | "decision";
   readonly reason?: string;
@@ -132,11 +138,24 @@ export class LlmAutoApprover implements AutoApprover {
   async classify(input: AutoApprovalInput): Promise<AutoApprovalVerdict> {
     const startedAt = Date.now();
     const toolName = input.ctx.toolCall.name;
-    const report = (outcome: AutoApprovalOutcome, extra?: { stage?: "fast" | "thinking"; reason?: string; category?: string }): void => {
-      this.options.onOutcome?.({ outcome, toolName, durationMs: Date.now() - startedAt, ...extra });
+    const model = this.options.model ?? input.ctx.model;
+    let usage: Usage | undefined;
+    let requestId: string | undefined;
+    let responseId: string | undefined;
+    let stage: "fast" | "thinking" = "fast";
+    const onResult = (message: AssistantMessage, exchange?: HttpExchange): void => {
+      if (signal.aborted) return;
+      requestId = exchange?.headers["x-request-id"] ?? exchange?.headers["request-id"];
+      responseId = message.responseId;
+      if (message.usage) usage = addUsage(usage ?? emptyUsage(), message.usage);
+      input.onUsage?.({ model: model.id, stage, usage: message.usage, requestId, responseId });
     };
-    const escalate = (outcome: AutoApprovalOutcome, reason: string, stage?: "fast" | "thinking"): AutoApprovalVerdict => {
-      report(outcome, { stage, reason });
+    const meter = input.onUsage || this.options.onOutcome ? onResult : undefined;
+    const report = (outcome: AutoApprovalOutcome, extra?: { stage?: "fast" | "thinking"; reason?: string; category?: string }): void => {
+      this.options.onOutcome?.({ outcome, toolName, model: model.id, usage, requestId, responseId, durationMs: Date.now() - startedAt, ...extra });
+    };
+    const escalate = (outcome: AutoApprovalOutcome, reason: string, failedStage?: "fast" | "thinking"): AutoApprovalVerdict => {
+      report(outcome, { stage: failedStage ?? stage, reason });
       return { decision: "escalate", reason };
     };
     const blocked = (text: string, fallback: string, stage: "fast" | "thinking"): AutoApprovalVerdict => {
@@ -161,9 +180,8 @@ export class LlmAutoApprover implements AutoApprover {
       ? environmentMetaLine(input.ctx.environment.name, input.environments)
       : "";
     const actionLine = environmentLine + serializeProjectedCall(toolName, action, input.ctx.toolCall.id);
-    const transcript = buildTranscriptText(input.transcript, lookup, input.ctx.toolCall.id, input.environments);
+    const transcript = buildTranscriptText(input.transcript, lookup, input.ctx.toolCall.id, input.environments, input.originOf);
     const content = `<transcript>\n${transcript}${actionLine}</transcript>\n`;
-    const model = this.options.model ?? input.ctx.model;
     const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), timeoutMs);
@@ -178,7 +196,7 @@ export class LlmAutoApprover implements AutoApprover {
         // `fast` has only this stage: it reads the reason behind a block too, and an unreadable
         // answer has no stage 2 to fall to.
         const { text, block, unreadable } = await this.runStage(
-          model, content + suffix, max, signal, system,
+          model, content + suffix, max, signal, system, meter,
           mode === "fast" ? { attempts: MAX_PARSE_ATTEMPTS } : { attempts: 1, until: (sofar) => STAGE1_VERDICT.test(sofar) },
         );
         if (block === false) {
@@ -192,8 +210,9 @@ export class LlmAutoApprover implements AutoApprover {
         // mode "both": a block (or unparseable) stage 1 escalates to the thinking stage.
       }
 
+      stage = "thinking";
       const max = this.options.stage2MaxTokens ?? DEFAULT_STAGE2_MAX_TOKENS;
-      const { text, block, unreadable } = await this.runStage(model, content + XML_S2_SUFFIX, max, signal, system, { attempts: MAX_PARSE_ATTEMPTS });
+      const { text, block, unreadable } = await this.runStage(model, content + XML_S2_SUFFIX, max, signal, system, meter, { attempts: MAX_PARSE_ATTEMPTS });
       if (block === null) return escalate("parse_failure", `Classifier response was ${unreadable}.`, "thinking");
       if (block === false) {
         report("allow", { stage: "thinking" });
@@ -249,6 +268,7 @@ export class LlmAutoApprover implements AutoApprover {
     maxTokens: number,
     signal: AbortSignal,
     system: string,
+    onResult: ((message: AssistantMessage, exchange?: HttpExchange) => void) | undefined,
     { attempts, until }: { readonly attempts: number; readonly until?: (text: string) => boolean },
   ): Promise<{ readonly text: string; readonly block: boolean | null; readonly unreadable: string }> {
     const request: LlmRequest = {
@@ -263,7 +283,7 @@ export class LlmAutoApprover implements AutoApprover {
       providerOptions: { cacheRetention: "long" },
     };
     for (let attempt = 1; ; attempt++) {
-      const message = await raceAbort(completeWithRetry(model, request, { signal, ...(until !== undefined ? { until } : {}) }, CLASSIFIER_RETRY_POLICY), signal);
+      const message = await raceAbort(completeWithRetry(model, request, { signal, onResult, ...(until !== undefined ? { until } : {}) }, CLASSIFIER_RETRY_POLICY), signal);
       signal.throwIfAborted(); // an aborted request resolves; its empty text is no answer
       if (message.stopReason === "error") throw new Error(message.errorMessage ?? "classifier stream error");
       this.consecutiveErrors = 0; // the model responded — clear the breaker

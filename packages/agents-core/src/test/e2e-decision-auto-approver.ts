@@ -1,5 +1,5 @@
 import type { ClassifierContext, ClassifierResult } from "@earendil-works/pi-ai";
-import { DecisionAutoApprover, DecisionModel, LlmAutoApprover, createAutoApprover } from "../index.ts";
+import { emptyUsage, DecisionAutoApprover, DecisionModel, LlmAutoApprover, createAutoApprover } from "../index.ts";
 import type { AutoApprovalInput, AutoApprovalReport, ModelManager } from "../index.ts";
 
 function decisionModel(respond: (context: ClassifierContext) => Partial<ClassifierResult>): DecisionModel {
@@ -35,6 +35,27 @@ function input(toolName: string, args: unknown, signal = new AbortController().s
 
 async function main(): Promise<void> {
   const checks: Array<[string, boolean]> = [];
+
+  {
+    const reports: AutoApprovalReport[] = [];
+    let seen = "";
+    const judge = new DecisionAutoApprover({
+      model: decisionModel((ctx) => {
+        seen = String(ctx.state.conversation);
+        return { ...yes(1), responseId: "decision-1", usage: { ...emptyUsage(), input: 8, totalTokens: 8 } };
+      }),
+      onOutcome: (report) => reports.push(report),
+    });
+    let billed = 0;
+    await judge.classify({
+      ...input("Submit", {}),
+      transcript: ["injected", "earlier restrictions", "direct request"].map((text, timestamp) => ({ role: "user", content: [{ type: "text", text }], timestamp })),
+      originOf: (message) => message.timestamp === 0 ? { kind: "external", source: "peer" } : message.timestamp === 1 ? { kind: "compaction_summary" } : { kind: "user" },
+      onUsage: (entry) => { billed += entry.usage?.totalTokens ?? 0; },
+    });
+    checks.push(["decision model uses only human intent and distinct constraints", !seen.includes("injected") && seen.includes('{"constraint":"earlier restrictions"}') && seen.includes('{"user":"direct request"}')]);
+    checks.push(["decision model reports billed usage once", billed === 8 && reports[0]?.usage?.totalTokens === 8 && reports[0]?.responseId === "decision-1" && reports[0]?.model === "jev"]);
+  }
 
   {
     const reports: AutoApprovalReport[] = [];

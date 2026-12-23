@@ -47,10 +47,12 @@ export interface ManagedAuthorizationContext {
   readonly sessionId?: string;
 }
 
+type Authorization = boolean | void | { readonly ownerKey: string };
+
 export type ManagedAuthorize = (
   request: IncomingMessage,
   context: ManagedAuthorizationContext,
-) => boolean | void | Promise<boolean | void>;
+) => Authorization | Promise<Authorization>;
 
 /**
  * Authorize every request. For local demos and tests only.
@@ -76,6 +78,7 @@ export interface ManagedHttpServerOptions {
    * not let you skip. To deliberately run without checks (a local demo, a test), pass
    * `allowAllRequests` and let the name say so at the call site.
    *
+   * Return { ownerKey } from trusted authentication to bind the entire request, including SSE.
    * Returning false denies the request; throwing ManagedUnauthorizedError or
    * ManagedForbiddenError preserves the distinction between "who are you" and "not yours".
    * Throwing ManagedSessionNotFoundError instead is how a multi-tenant deployment avoids
@@ -94,9 +97,10 @@ export function createManagedHttpServer(options: ManagedHttpServerOptions): Mana
   const basePath = normalizeBasePath(options.basePath ?? "/v1");
   const heartbeatMs = options.heartbeatMs ?? 15_000;
   const maxBodyBytes = options.maxBodyBytes ?? 1024 * 1024;
-  const openStreams = new Map<ServerResponse, () => void>();
+  const openStreams = new Map<ServerResponse, AbortController>();
   const server = createServer((request, response) => {
     void route(request, response).catch((error) => {
+      if (response.destroyed || response.writableEnded) return;
       if (response.headersSent) {
         response.end();
         return;
@@ -122,17 +126,16 @@ export function createManagedHttpServer(options: ManagedHttpServerOptions): Mana
     const relative = url.pathname.slice(basePath.length);
     const parts = relative.split("/").filter(Boolean).map(decodeURIComponent);
     const method = request.method ?? "GET";
-    const service = options.service;
 
     if (parts[0] !== "sessions") return sendJson(response, 404, apiError("not_found_error", "route not found"));
 
     if (parts.length === 1) {
       if (method === "POST") {
-        await authorize(request, "sessions.create");
+        const service = await authorize(request, "sessions.create");
         return sendJson(response, 200, await service.create(await readJson<CreateManagedSessionRequest>(request, maxBodyBytes)));
       }
       if (method === "GET") {
-        await authorize(request, "sessions.list");
+        const service = await authorize(request, "sessions.list");
         return sendJson(response, 200, await service.list({
           ...optionalInteger(url, "limit", 1, 1000),
           ...optionalString(url, "page"),
@@ -145,32 +148,32 @@ export function createManagedHttpServer(options: ManagedHttpServerOptions): Mana
     const sessionId = parts[1]!;
     if (parts.length === 2) {
       if (method === "GET") {
-        await authorize(request, "sessions.read", sessionId);
+        const service = await authorize(request, "sessions.read", sessionId);
         return sendJson(response, 200, await service.retrieve(sessionId));
       }
       if (method === "POST") {
-        await authorize(request, "sessions.update", sessionId);
+        const service = await authorize(request, "sessions.update", sessionId);
         return sendJson(response, 200, await service.update(sessionId, await readJson<UpdateManagedSessionRequest>(request, maxBodyBytes)));
       }
       if (method === "DELETE") {
-        await authorize(request, "sessions.delete", sessionId);
+        const service = await authorize(request, "sessions.delete", sessionId);
         await service.delete(sessionId);
         return sendJson(response, 200, { id: sessionId, type: "session_deleted" });
       }
     }
     if (parts.length === 3 && parts[2] === "archive" && method === "POST") {
-      await authorize(request, "sessions.archive", sessionId);
+      const service = await authorize(request, "sessions.archive", sessionId);
       return sendJson(response, 200, await service.archive(sessionId));
     }
     if (parts.length === 3 && parts[2] === "events") {
       if (method === "POST") {
-        await authorize(request, "events.send", sessionId);
+        const service = await authorize(request, "events.send", sessionId);
         const body = await readJson<SendManagedEventsRequest>(request, maxBodyBytes);
         const key = singleHeader(request.headers["idempotency-key"]);
         return sendJson(response, 200, await service.sendEvents(sessionId, body, key));
       }
       if (method === "GET") {
-        await authorize(request, "events.list", sessionId);
+        const service = await authorize(request, "events.list", sessionId);
         return sendJson(response, 200, await service.listEvents(sessionId, {
           ...optionalInteger(url, "limit", 1, 1000),
           ...optionalString(url, "page"),
@@ -179,8 +182,7 @@ export function createManagedHttpServer(options: ManagedHttpServerOptions): Mana
       }
     }
     if (parts.length === 4 && parts[2] === "events" && parts[3] === "stream" && method === "GET") {
-      await authorize(request, "events.stream", sessionId);
-      return streamEvents(sessionId, request, response, eventDeltas(url));
+      return streamEvents(sessionId, request, response, url);
     }
     return sendJson(response, 404, apiError("not_found_error", "route not found"));
   }
@@ -189,22 +191,38 @@ export function createManagedHttpServer(options: ManagedHttpServerOptions): Mana
     sessionId: string,
     request: IncomingMessage,
     response: ServerResponse,
-    deltas: readonly ManagedPreviewableEventType[],
+    url: URL,
   ): Promise<void> {
+    // Track the handshake too. Either the caller or the server can disconnect
+    // while authorization or the session lookup is still in flight.
+    if (response.destroyed || !server.listening) { response.destroy(); return; }
     const controller = new AbortController();
-    // Subscribed before the headers go out: a client that sends right after the stream opens
-    // cannot lose events to the gap.
-    const events = await options.service.stream(sessionId, controller.signal, { eventDeltas: deltas });
-    response.writeHead(200, {
-      "content-type": "text/event-stream",
-      "cache-control": "no-cache, no-transform",
-      connection: "keep-alive",
-      "x-accel-buffering": "no",
-    });
-    response.flushHeaders();
-    response.write(": connected\n\n");
-    manageStream(request, response, () => controller.abort());
+    const { signal } = controller;
+    const abort = () => controller.abort();
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    openStreams.set(response, controller);
+    response.once("close", abort);
+    signal.addEventListener("abort", () => {
+      clearInterval(heartbeat);
+      openStreams.delete(response);
+      response.off("close", abort);
+    }, { once: true });
     try {
+      const service = await authorize(request, "events.stream", sessionId);
+      if (signal.aborted) return;
+      // Subscribe before sending headers so an immediate send cannot lose events.
+      const events = await service.stream(sessionId, signal, { eventDeltas: eventDeltas(url) });
+      if (signal.aborted) return;
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      });
+      response.write(": connected\n\n");
+      heartbeat = setInterval(() => {
+        if (!response.write(": heartbeat\n\n")) response.destroy();
+      }, heartbeatMs);
       for await (const event of events) {
         if (response.destroyed || response.writableEnded) break;
         if (!writeSse(response, event.type, event, isManagedPreviewEvent(event) ? undefined : event.id)) {
@@ -213,7 +231,9 @@ export function createManagedHttpServer(options: ManagedHttpServerOptions): Mana
         }
       }
     } finally {
-      controller.abort();
+      abort();
+      // Leave pre-header failures to the normal JSON error handler.
+      if (response.headersSent && !response.destroyed && !response.writableEnded) response.end();
     }
   }
 
@@ -221,30 +241,15 @@ export function createManagedHttpServer(options: ManagedHttpServerOptions): Mana
     request: IncomingMessage,
     action: ManagedAuthorizationAction,
     sessionId?: string,
-  ): Promise<void> {
+  ): Promise<SessionService> {
     const allowed = await options.authorize(request, {
       action,
       ...(sessionId !== undefined ? { sessionId } : {}),
     });
     if (allowed === false) throw new ManagedForbiddenError();
-  }
-
-  function manageStream(request: IncomingMessage, response: ServerResponse, unsubscribe: () => void): void {
-    const heartbeat = setInterval(() => {
-      if (!response.write(": heartbeat\n\n")) response.destroy();
-    }, heartbeatMs);
-    let closed = false;
-    const close = (): void => {
-      if (closed) return;
-      closed = true;
-      clearInterval(heartbeat);
-      unsubscribe();
-      openStreams.delete(response);
-      if (!response.writableEnded) response.end();
-    };
-    openStreams.set(response, close);
-    request.once("close", close);
-    response.once("close", close);
+    if (allowed === true || allowed === undefined) return options.service;
+    if (!allowed || typeof allowed.ownerKey !== "string" || !allowed.ownerKey.trim()) throw new ManagedForbiddenError();
+    return options.service.for(allowed.ownerKey);
   }
 
   return {
@@ -259,8 +264,11 @@ export function createManagedHttpServer(options: ManagedHttpServerOptions): Mana
     }),
     close: async () => {
       // End long-lived SSE connections before waiting for Node's server to drain them.
-      for (const close of [...openStreams.values()]) close();
-      openStreams.clear();
+      for (const [response, controller] of openStreams) {
+        controller.abort();
+        if (response.headersSent) response.end();
+        else response.destroy();
+      }
       await new Promise<void>((resolve, reject) => {
         if (!server.listening) return resolve();
         server.close((error) => error === undefined ? resolve() : reject(error));

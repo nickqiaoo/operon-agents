@@ -63,22 +63,22 @@ async function modelReplacesTheHarnessDefault(): Promise<void> {
   const seen = script(faux, [stop("a"), stop("b"), stop("c"), stop("d")]);
   const harness = harnessOn(faux);
 
-  await (await harness.createSession()).prompt("hi");
+  await (await harness.sessions.create()).prompt("hi");
   check("model: a session that names none runs on the harness default", seen[0]?.model === "main", seen[0]?.model);
 
-  const named = await harness.createSession({
+  const named = await harness.sessions.create({
     config: { model: "faux/other" }
   });
   await named.prompt("hi");
   check("model: a session's id replaces the default", seen[1]?.model === "other", seen[1]?.model);
 
-  await (await harness.createSession({
+  await (await harness.sessions.create({
     bindings: { model: faux.getChatModel("other")! }
   })).prompt("hi");
   check("model: a session may bring a built ChatModel", seen[2]?.model === "other", seen[2]?.model);
 
   await named.close();
-  await (await harness.resumeSession(named.id)).prompt("hi");
+  await (await harness.sessions.resume(named.id)).prompt("hi");
   check("model: a resume that names none keeps the session's model", seen[3]?.model === "other", seen[3]?.model);
   await harness.close();
 }
@@ -91,21 +91,21 @@ async function settingsReplaceWholeNotMerge(): Promise<void> {
     config: { defaults: { modelSettings: { temperature: 0.1, maxTokens: 111 } } }
   });
 
-  await (await harness.createSession()).prompt("hi");
+  await (await harness.sessions.create()).prompt("hi");
   check("modelSettings: the harness's apply by default", seen[0]?.temperature === 0.1 && seen[0]?.maxTokens === 111);
   check("tools: the default palette includes Write", seen[0]?.tools.includes("Write") === true);
 
-  await (await harness.createSession({
+  await (await harness.sessions.create({
     config: { modelSettings: { temperature: 0.9 } }
   })).prompt("hi");
   check("modelSettings: a session's replace them whole", seen[1]?.temperature === 0.9 && seen[1]?.maxTokens === undefined);
 
-  await (await harness.createSession({
+  await (await harness.sessions.create({
     bindings: { tools: tools }
   })).prompt("hi");
   check("tools: a session's palette replaces the default", seen[2]?.tools.includes("Read") === true && seen[2]?.tools.includes("Write") === false);
 
-  await (await harness.createSession()).prompt("hi");
+  await (await harness.sessions.create()).prompt("hi");
   check("tools: other sessions keep the harness's", seen[3]?.tools.includes("Write") === true);
   await harness.close();
 }
@@ -115,15 +115,15 @@ async function subagentSettingsAreOneSessionEach(): Promise<void> {
   const seen = script(faux, [stop("a"), stop("b"), stop("c")]);
   const harness = harnessOn(faux);
 
-  await (await harness.createSession()).prompt("hi");
+  await (await harness.sessions.create()).prompt("hi");
   check("workflow: offered by default", seen[0]?.tools.includes("Workflow") === true);
 
-  await (await harness.createSession({
+  await (await harness.sessions.create({
     config: { subagents: { workflowTool: false } }
   })).prompt("hi");
   check("workflowTool: false withholds it from this session and keeps Agent", seen[1]?.tools.includes("Workflow") === false && seen[1]?.tools.includes("Agent") === true);
 
-  await (await harness.createSession({
+  await (await harness.sessions.create({
     config: { subagents: false }
   })).prompt("hi");
   check("subagentProvider: null hides Agent for this session", seen[2]?.tools.includes("Agent") === false && seen[2]?.tools.includes("Workflow") === false);
@@ -134,7 +134,7 @@ async function subagentSettingsAreOneSessionEach(): Promise<void> {
   const closed = harnessOn(off, {
     config: { defaults: { subagents: false } }
   });
-  await (await closed.createSession()).prompt("hi");
+  await (await closed.sessions.create()).prompt("hi");
   check("subagentProvider: null on the harness hides Agent", offSeen[0]?.tools.includes("Agent") === false);
   await closed.close();
 }
@@ -155,10 +155,10 @@ async function disabledToolsAreGone(): Promise<void> {
     config: { defaults: { disabledTools: ["Monitor"] } }
   });
 
-  await (await harness.createSession()).prompt("hi");
+  await (await harness.sessions.create()).prompt("hi");
   check("disabledTools: the harness's apply by default", seen[0]?.tools.includes("Monitor") === false && seen[0]?.tools.includes("Bash") === true);
 
-  const narrowed = await harness.createSession({
+  const narrowed = await harness.sessions.create({
     config: { disabledTools: ["Bash", "Workflow"] }
   });
   await narrowed.prompt("go");
@@ -168,15 +168,15 @@ async function disabledToolsAreGone(): Promise<void> {
   check("disabledTools: a call to one fails as unknown, even in yolo mode", seen[2]?.lastMessage.includes("unknown tool: Bash") === true, seen[2]?.lastMessage);
 
   await narrowed.close();
-  await (await harness.resumeSession(narrowed.id)).prompt("hi");
+  await (await harness.sessions.resume(narrowed.id)).prompt("hi");
   check("disabledTools: a resumed session keeps them", seen[3]?.tools.includes("Bash") === false);
 
-  await (await harness.createSession({
+  await (await harness.sessions.create({
     config: { disabledTools: [] }
   })).prompt("hi");
   check("disabledTools: an empty list brings everything back", seen[4]?.tools.includes("Monitor") === true);
 
-  await (await harness.createSession({
+  await (await harness.sessions.create({
     config: { disabledTools: ["Bash"] }
   })).prompt("go");
   check("disabledTools: a subagent inherits them", seen[6] !== undefined && !seen[6].tools.includes("Bash") && seen[6].tools.includes("Read"), seen[6]?.tools.join(","));
@@ -205,29 +205,29 @@ async function extraToolsAreTheRootAgents(): Promise<void> {
     stop("c"),
   ]);
   const harness = harnessOn(faux);
-  const session = await harness.createSession({ bindings: { extraTools: [ping] } });
+  const session = await harness.sessions.create({ bindings: { extraTools: [ping] } });
   await session.prompt("go");
   check("extraTools: offered to the root agent beside its profile's", seen[0]?.tools.includes("ping_host") === true && seen[0]?.tools.includes("Read") === true);
   check("extraTools: run in process", calls[0] === "one" && seen[1]?.lastMessage.includes("pong one") === true, seen[1]?.lastMessage);
   check("extraTools: not handed to its subagents", seen[2] !== undefined && !seen[2].tools.includes("ping_host"), seen[2]?.tools.join(","));
 
-  await (await harness.createSession({ config: { disabledTools: ["ping_host"] }, bindings: { extraTools: [ping] } })).prompt("hi");
+  await (await harness.sessions.create({ config: { disabledTools: ["ping_host"] }, bindings: { extraTools: [ping] } })).prompt("hi");
   check("extraTools: disabledTools still applies", seen[4]?.tools.includes("ping_host") === false);
 
   await session.close();
   let missing = "";
   try {
-    await harness.resumeSession(session.id);
+    await harness.sessions.resume(session.id);
   } catch (error) {
     missing = error instanceof Error ? error.name : String(error);
   }
   check("extraTools: a restore must hand them in again", missing === "SessionDependencyMissingError", missing);
-  await (await harness.resumeSession(session.id, { bindings: { extraTools: [ping] } })).prompt("again");
+  await (await harness.sessions.resume(session.id, { bindings: { extraTools: [ping] } })).prompt("again");
   check("extraTools: handed in again, they work after a restore", calls[1] === "two");
 
   let clash = "";
   try {
-    await harness.createSession({ bindings: { extraTools: [defineTool({ name: "Read", description: "", parameters: z.object({}), execute: async () => "" })] } });
+    await harness.sessions.create({ bindings: { extraTools: [defineTool({ name: "Read", description: "", parameters: z.object({}), execute: async () => "" })] } });
   } catch (error) {
     clash = error instanceof Error ? error.message : String(error);
   }
@@ -257,9 +257,9 @@ async function concurrencyCapIsPerSession(): Promise<void> {
   const harness = harnessOn(faux, {
     config: { defaults: { subagents: { maxConcurrent: 4 } } }
   });
-  const open = await peakConcurrency(await harness.createSession(), faux);
+  const open = await peakConcurrency(await harness.sessions.create(), faux);
   check("maxConcurrentSubagents: the harness's cap lets two overlap", open === 2, String(open));
-  const capped = await peakConcurrency(await harness.createSession({
+  const capped = await peakConcurrency(await harness.sessions.create({
     config: { subagents: { maxConcurrent: 1 } }
   }), faux);
   check("maxConcurrentSubagents: a session's cap replaces it", capped === 1, String(capped));
@@ -278,7 +278,7 @@ async function childModel(
   const harness = harnessOn(faux, options.helper
     ? { config: { defaults: { agent: "lead" } }, registry: { agents: { lead: defineAgent({ name: "lead", model: "faux/main", instructions: "Lead.", subagents: [helper] }) } } }
     : {});
-  const session = await harness.createSession(options.sessionModel !== undefined ? { config: { model: options.sessionModel } } : {});
+  const session = await harness.sessions.create(options.sessionModel !== undefined ? { config: { model: options.sessionModel } } : {});
   await session.prompt("go");
   await harness.close();
   return { models: seen.map((entry) => entry.model), result: seen.at(-1)?.lastMessage ?? "" };
@@ -303,7 +303,7 @@ async function subagentModelOrder(): Promise<void> {
   const faux = provider();
   const seen = script(faux, [fauxAssistantMessage(fauxToolCall("Workflow", { script: workflow(`agent("x", { model: "faux/nope" })`) }), { stopReason: "toolUse" }), stop("done")]);
   const harness = harnessOn(faux);
-  await (await harness.createSession()).prompt("go");
+  await (await harness.sessions.create()).prompt("go");
   await harness.close();
   check("order: a model id that names nothing fails that agent clearly", seen.at(-1)?.lastMessage.includes("unknown model") === true, seen.at(-1)?.lastMessage);
 
@@ -313,7 +313,7 @@ async function subagentModelOrder(): Promise<void> {
     config: { defaults: { agent: "default" } },
     registry: { agents: { default: defineAgent({ name: "lead", model: "faux/main", instructions: "Lead." }) } }
   });
-  await (await rootHarness.createSession({
+  await (await rootHarness.sessions.create({
     config: { model: "faux/other" }
   })).prompt("hi");
   await rootHarness.close();

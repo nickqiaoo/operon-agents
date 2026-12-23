@@ -4,9 +4,9 @@
  * host (no Runner/LLM), so they can force exact behaviour:
  *   #1 abort unwinds the script instead of hanging (no external VM teardown here);
  *   #5 the token budget stops DISPATCH once a freed slot sees it exhausted;
- *   resume — chained/prefix: same run → 100% hit; an edit re-runs from
- *           the change onward; an interrupted agent (started-without-result) respawns;
- *   nested workflow() shares the parent's key chain (no journal collision);
+ *   resume — same run → 100% hit, whatever order agents finish in; an edit re-runs what follows
+ *           it in the script; an interrupted agent (started-without-result) respawns;
+ *   nested workflow() continues where its parent stands (no journal collision);
  *   snapshots — the /workflows-style discovery records (write/list/read round-trip).
  */
 import {
@@ -147,7 +147,7 @@ async function main(): Promise<void> {
       );
     }
 
-    // ── resume: chained/prefix (sequential → deterministic order) ──
+    // ── resume: one line of steps ──
     {
       const seq = (extra = "") =>
         [
@@ -181,7 +181,7 @@ async function main(): Promise<void> {
       await run(seq("2"), { runAgent: r3.runAgent }, j3); // edit B → B & C re-run, A cached
 
       check("resume: first run executed all 3", r1.calls() === 3, String(r1.calls()));
-      check("resume: unchanged re-run is a 100% prefix hit (0 re-runs)", r2.calls() === 0, String(r2.calls()));
+      check("resume: unchanged re-run is a 100% hit (0 re-runs)", r2.calls() === 0, String(r2.calls()));
       check("resume: editing B re-runs B and C only (A cached)", r3.calls() === 2, String(r3.calls()));
     }
 
@@ -226,7 +226,76 @@ async function main(): Promise<void> {
       check("respawn: resumed run completes ok with full result", run2.ok === true && JSON.stringify(run2.result) === JSON.stringify(["A", "B", "C"]), JSON.stringify(run2));
     }
 
-    // ── nested workflow(): child continues the parent's chain (no key collision) ─
+    // ── resume of concurrent work: keyed by the script, not by who finished first ──
+    {
+      let nth = 0;
+      /** Run once, then again on the same journal with other timings. Returns what ran live the second time. */
+      const rerun = async (first: string, second: string, o: { fail?: string } = {}): Promise<string[]> => {
+        const id = `concurrent-${nth++}`;
+        const live: string[] = [];
+        const go = async (script: string, delay: (prompt: string) => number, fail?: string): Promise<void> => {
+          const journal = new WorkflowJournal(id, root); await journal.load();
+          live.length = 0;
+          const result = await run(script, { concurrency: 16, runAgent: async ({ prompt, onStart }) => {
+            live.push(prompt);
+            const identity = agentIdentity(`id-${live.length}`);
+            onStart(identity);
+            await sleep(delay(prompt));
+            if (prompt === fail) throw new Error("boom");
+            return { value: `<${prompt}>`, outputTokens: 1, ...identity };
+          } }, journal);
+          if (!result.ok) throw new Error(result.error);
+          await sleep(5);
+        };
+        const item = (prompt: string): number => Number(/\d/.exec(prompt)?.[0] ?? 0);
+        await go(first, (prompt) => 5 + item(prompt) * 8, o.fail);
+        await go(second, (prompt) => 5 + (5 - item(prompt)) * 8);
+        return [...live].sort();
+      };
+      const pipe = (items: string, tail = "") => `export const meta = { name: 'p', description: 'x' }
+        const out = await pipeline([${items}], x => agent('find ' + x), r => agent('check ' + r))
+        const sum = await agent('sum')
+        ${tail}
+        return out`;
+      const same = (got: string[], want: string[]) => JSON.stringify(got) === JSON.stringify(want.sort());
+
+      let got = await rerun(pipe("1,2,3,4"), pipe("1,2,3,4"));
+      check("resume: an unchanged pipeline is a full hit though its items finished in another order", got.length === 0, got.join());
+      got = await rerun(pipe("1,2,3,4"), pipe("1,2,5,4"));
+      check("resume: editing one item re-runs it and what follows the pipeline, not its neighbours",
+        same(got, ["find 5", "check <find 5>", "sum"]), got.join());
+      got = await rerun(pipe("1,2,3"), pipe("4,1,2,3"));
+      check("resume: a new first item leaves the others cached", same(got, ["find 4", "check <find 4>", "sum"]), got.join());
+      got = await rerun(pipe("1,2,3"), pipe("1,2,3"), { fail: "check <find 2>" });
+      check("resume: a failed item re-runs from the step that failed", same(got, ["check <find 2>", "sum"]), got.join());
+
+      const votes = (n: number) => `export const meta = { name: 'v', description: 'x' }
+        const votes = await parallel(Array.from({ length: ${n} }, () => () => agent('vote')))
+        return votes`;
+      got = await rerun(votes(3), votes(3));
+      check("resume: identical calls in parallel each keep their own result", got.length === 0, got.join());
+      got = await rerun(votes(3), votes(4));
+      check("resume: one more vote runs one more agent", same(got, ["vote"]), got.join());
+
+      const both = (b: string) => `export const meta = { name: 'b', description: 'x' }
+        await Promise.all([
+          parallel([() => agent('a1'), () => agent('a4')]),
+          pipeline([2, 3], x => agent('b' + x), () => agent('${b}')),
+        ])
+        return await agent('end')`;
+      got = await rerun(both("step"), both("step"));
+      check("resume: forks that overlap are ordered by the script too", got.length === 0, got.join());
+      got = await rerun(both("step"), both("other"));
+      check("resume: an edit in one of them leaves the other cached", same(got, ["other", "other", "end"]), got.join());
+
+      const files = (edit: string) => `export const meta = { name: 'f', description: 'x' }
+        await parallel([async () => { await agent('${edit}'); await agent('run the tests') }, () => agent('docs')])`;
+      got = await rerun(files("edit"), files("edit more"));
+      check("resume: a step re-runs after a changed one even if its own prompt is the same",
+        same(got, ["edit more", "run the tests"]), got.join());
+    }
+
+    // ── nested workflow(): child continues where the parent stands (no key collision) ─
     {
       let n = 0;
       const runAgent = async ({ onStart }: WorkflowAgentRunArgs): Promise<WorkflowAgentRunResult> => {
@@ -246,7 +315,7 @@ async function main(): Promise<void> {
       const res = await run(parent, { runAgent, resolveWorkflowScript: async (name) => (name === "child" ? child : null) }, journal);
       const out = res.ok ? (res.result as { a: string; b: string }) : { a: "", b: "" };
       check("nested: parent agent ran first", out.a === "call#1", JSON.stringify(out));
-      check("nested: child agent actually ran (shared chain → distinct key)", out.b === "call#2", JSON.stringify(out));
+      check("nested: child agent actually ran (later place → distinct key)", out.b === "call#2", JSON.stringify(out));
     }
 
   }

@@ -4,17 +4,13 @@
  * application-specific Agent, session repository and execution environment.
  */
 import { mkdirSync } from "node:fs";
-import { ConsoleSink, defaultCapabilities, DiskSessionRepository, McpOAuthService, MemoryMcpCredentialStore, sinkLogger } from "operon-agents/advanced";
-import { createHarness, LocalEnvironment } from "operon-agents";
+import { ConsoleSink, DiskSessionRepository, sinkLogger } from "operon-agents/advanced";
+import { createServerHarness, LocalEnvironment } from "operon-agents";
 import {
-  allowAllRequests,
-  createManagedHttpServer,
-  DiskManagedSessionMetadataStore,
+  createManagedServer,
+  DiskManagedSessionStore,
   ManagedUnauthorizedError,
-  MemoryEventBroadcaster,
   MemorySessionWork,
-  SessionService,
-  SessionWorker,
   StaticEnvironmentRegistry,
 } from "operon-managed-agents/server";
 
@@ -25,18 +21,12 @@ const HOME = new URL("./.agent-home/", import.meta.url).pathname;
 const WORK = new URL("./workspace/", import.meta.url).pathname;
 mkdirSync(WORK, { recursive: true });
 
-// A hosted deployment assembles its own backends — there is no server preset, on purpose.
-// The four choices below ARE what "this is a server" means; everything else is the same
-// engine the local CLI runs. In production: swap the repository for Pg/Redis, the environment
-// for a sandbox factory, and the credential store for your secret manager.
+// This demo uses disk storage and an explicit workspace. Production hosts can inject
+// their repository and bind a sandbox or leave sessions fileless.
 const repository = new DiskSessionRepository(HOME);
-const harness = createHarness({
+const harness = await createServerHarness({
   config: {
     workDir: WORK,
-    // What a multi-tenant worker requires of its harness, stated once here rather than on each
-    // open: every session on an environment of its own, and events durable before they are seen.
-    policy: { strictIsolation: true },
-    eventPublication: "committed",
     defaults: {
       model: MODEL,
       appendSystemPrompt: "Use the tools to inspect and edit the workspace; explain what you do.",
@@ -45,22 +35,11 @@ const harness = createHarness({
   },
   infrastructure: () => ({
     sessionRepository: repository,
-    environment: new LocalEnvironment(WORK),
     logger: sinkLogger(new ConsoleSink({ write: (line) => process.stdout.write(`${line}\n`) })),
   }),
-  sessionCapabilities: (ctx) =>
-    // The standard bundle for this session — the MCP servers its configuration names, its
-    // isolation and its credentials all come from `ctx` — plus an OAuth store of this host's own.
-    defaultCapabilities({
-      session: ctx,
-      oauthService: new McpOAuthService({ store: new MemoryMcpCredentialStore() }),
-    }),
 });
 
-// The API surface and the execution half are separate objects joined only by the store. Here
-// they share a process; a larger deployment runs them as separate services, and the HTTP layer
-// stays identical because it never reaches into a running session.
-const metadataStore = new DiskManagedSessionMetadataStore(
+const metadataStore = new DiskManagedSessionStore(
   new URL("./.agent-home/managed/", import.meta.url).pathname,
 );
 const environments = new StaticEnvironmentRegistry({
@@ -73,42 +52,25 @@ const environments = new StaticEnvironmentRegistry({
     },
   },
 });
-// Carries live events from the worker to whoever is watching, already translated to managed
-// session events.
+// The API and a worker in one process, joined only by the stores: the service appends sent events
+// to the work table and wakes their session; the worker claims woken sessions and pulls them.
 //
-// In-memory is correct HERE because this file runs the service and the worker in one process.
-// It is the wrong choice the moment they are separate services: each side would hold its own
-// Map and the worker's events would never reach a subscriber. Swap in `RedisEventBroadcaster`
-// (publisher + a SEPARATE subscriber connection) and nothing else in this file changes.
-const broadcaster = new MemoryEventBroadcaster();
-// The work table: the managed event log (what was sent, what the session emitted) and the
-// lease. The service appends sent events and wakes their session; the worker claims woken
-// sessions and pulls their events. The two share nothing else — not even here, in one process.
-// Across nodes it is `PgSessionWork`, and nothing else in this file changes.
-const work = new MemorySessionWork();
-const worker = new SessionWorker({
+// Across nodes, use SQL metadata and work tables, a shared, fenced sessionRepository on the
+// harness (PostgreSQL or Redis) and a `RedisEventBroadcaster`; to scale the two apart, build
+// `SessionService` + `createManagedHttpServer` and `SessionWorker` as separate services.
+const managed = createManagedServer({
   harness,
-  repository,
   metadataStore,
   environments,
-  broadcaster,
-  work,
-});
-// Claim woken sessions. Nothing else ever hands this worker work.
-worker.start();
-const service = new SessionService({ work, metadataStore, broadcaster });
-const managed = createManagedHttpServer({
-  service,
-  // Required, so running without authentication is something this file says out loud rather
-  // than something it gets by omitting an option.
-  authorize:
-    API_KEY === undefined
-      ? allowAllRequests
-      : (request) => {
-          if (request.headers.authorization !== `Bearer ${API_KEY}`) {
-            throw new ManagedUnauthorizedError();
-          }
-        },
+  work: new MemorySessionWork(),
+  // This example has one demo account. A production authenticator returns the verified
+  // owner for each request, including event streams.
+  authorize(request) {
+    if (API_KEY !== undefined && request.headers.authorization !== `Bearer ${API_KEY}`) {
+      throw new ManagedUnauthorizedError();
+    }
+    return { ownerKey: "demo" };
+  },
 });
 await managed.listen(PORT);
 
@@ -118,6 +80,6 @@ if (API_KEY === undefined) console.error("warning: MANAGED_API_KEY is unset; HTT
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
-    void managed.close().then(() => worker.stop()).finally(() => process.exit(0));
+    void managed.close().finally(() => process.exit(0));
   });
 }

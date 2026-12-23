@@ -52,7 +52,6 @@ export type {
 export function pluginsCapability(manager: PluginManager, resolveSkill: SessionStartSkillResolver): Capability {
   return {
     name: "plugins",
-    contract: "detachable",
     service: manager,
     openSession: async () => {
       await manager.load();

@@ -11,8 +11,8 @@ import type { Environment } from "operon-agents-core";
  * `tail -c +N` is 1-indexed, so a 0-based offset becomes `N = offset + 1`; at offset 0 it is
  * a pass-through, which keeps one command shape for every case.
  *
- * `undefined` means the image lacks these coreutils; the caller falls back to a whole-file
- * read. Returning a value it cannot vouch for would be worse than being slow.
+ * An unavailable window returns `undefined`. Task readers require a bounded window.
+ * Ordinary small-file reads can still use the provider's full-file API.
  */
 /** Apply a byte range to bytes already in hand — the fallback path's share of the contract. */
 export function sliceRange(bytes: Buffer, range?: { readonly offset?: number; readonly length?: number }): Buffer {
@@ -32,10 +32,17 @@ export async function readWindowViaShell(
   const cut = length === undefined ? "" : ` | head -c ${String(length)}`;
   // The path goes through `$0` rather than string interpolation, so no quoting scheme has to
   // be trusted with a filename containing quotes, spaces or newlines. The numbers are ours.
+  // sh reports only the final command's status in a pipeline. Refuse a false EOF
+  // when an earlier utility is missing, or when opening the log itself failed.
+  const check = `[ -f "$0" ] && [ -r "$0" ] && command -v tail >/dev/null${cut ? " && command -v head >/dev/null" : ""} || exit 1`;
   const result = await environment
-    .commands.run(["sh", "-c", `tail -c +${String(offset + 1)} -- "$0"${cut} | base64`, absPath])
+    .commands.run(["sh", "-c", `${check}; tail -c +${String(offset + 1)} -- "$0"${cut} | base64`, absPath])
     .catch(() => undefined);
-  if (result === undefined || result.exitCode !== 0) return undefined;
+  if (result === undefined || result.exitCode !== 0 || result.truncated) return undefined;
   // base64(1) wraps its output; strip every kind of whitespace before decoding.
-  return Buffer.from(result.stdout.replace(/\s+/g, ""), "base64");
+  const encoded = result.stdout.replace(/\s+/g, "");
+  if (encoded.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) return;
+  const bytes = Buffer.from(encoded, "base64");
+  if (length !== undefined && bytes.length > length) return;
+  return bytes;
 }

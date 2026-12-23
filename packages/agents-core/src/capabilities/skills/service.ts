@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { systemReminder } from "../injection.ts";
 import type { EventSink } from "../../events/index.ts";
-import type { SteerBus } from "../../loop/steer.ts";
+import type { SteerBus } from "../../conversation/steer.ts";
 import { SkillNotFoundError, type SkillRegistry } from "./registry.ts";
 import {
   isUserActivatableSkillType,

@@ -1,4 +1,5 @@
 import type { Message } from "../../protocol/index.ts";
+import { estimateTokensForMessage, estimateTokensForMessages } from "../../llm/tokens.ts";
 
 export interface MicroCompactionConfig {
   readonly keepRecentMessages: number;
@@ -16,15 +17,6 @@ export const DEFAULT_MICRO_CONFIG: MicroCompactionConfig = {
   minContextUsageRatio: 0.5,
 };
 
-function contentTokens(message: Message): number {
-  let chars = 0;
-  for (const part of message.content) {
-    if (typeof part === "string") chars += part.length;
-    else if (part.type === "text") chars += part.text.length;
-  }
-  return Math.ceil(chars / 4);
-}
-
 function isMarkerOnly(message: Message, marker: string): boolean {
   if (message.content.length !== 1) return false;
   const part = message.content[0];
@@ -32,8 +24,12 @@ function isMarkerOnly(message: Message, marker: string): boolean {
   return part?.type === "text" && part.text === marker;
 }
 
+/**
+ * Clears old tool results once the provider's cache of them has expired and they would be billed
+ * in full anyway. Holds no state: what is old follows from the history it is given, so one
+ * instance can serve every agent of a session, before and after a full compaction.
+ */
 export class MicroCompaction {
-  private cutoff = 0;
   readonly config: MicroCompactionConfig;
 
   constructor(config: Partial<MicroCompactionConfig> = {}) {
@@ -44,21 +40,15 @@ export class MicroCompaction {
     const cacheAgeMs = Date.now() - lastAssistantAtMs;
     if (cacheAgeMs < this.config.cacheMissedThresholdMs) return 0; // cache still hot → never touch
 
-    const used = messages.reduce((sum, m) => sum + contentTokens(m), 0);
-    const ratio = maxContextTokens > 0 ? used / maxContextTokens : 1;
+    const ratio = maxContextTokens > 0 ? estimateTokensForMessages(messages) / maxContextTokens : 1;
     if (ratio < this.config.minContextUsageRatio) return 0;
 
-    this.cutoff = Math.max(this.cutoff, Math.max(0, messages.length - this.config.keepRecentMessages));
-    return this.clearOld(messages);
-  }
-
-  private clearOld(messages: Message[]): number {
     let cleared = 0;
-    for (let i = 0; i < this.cutoff && i < messages.length; i++) {
+    for (let i = 0; i < messages.length - this.config.keepRecentMessages; i++) {
       const m = messages[i]!;
       if (
         m.role === "toolResult" &&
-        contentTokens(m) >= this.config.minContentTokens &&
+        estimateTokensForMessage(m) >= this.config.minContentTokens &&
         !isMarkerOnly(m, this.config.truncatedMarker)
       ) {
         messages[i] = { ...m, content: [{ type: "text", text: this.config.truncatedMarker }] };
@@ -67,4 +57,12 @@ export class MicroCompaction {
     }
     return cleared;
   }
+}
+
+/** When the model last answered: the moment the provider last read this history. */
+export function lastAssistantAt(messages: readonly Message[]): number | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.role === "assistant") return messages[i]!.timestamp;
+  }
+  return undefined;
 }

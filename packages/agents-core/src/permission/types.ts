@@ -1,5 +1,7 @@
-import type { ResolvedToolExecutionHookContext } from "../loop/types.ts";
-import type { Message } from "../protocol/index.ts";
+import type { PermissionRuleConfig } from "./rule-schema.ts";
+import type { PromptOrigin } from "../store/origin.ts";
+import type { ResolvedToolExecutionHookContext } from "../conversation/types.ts";
+import type { Message, Usage } from "../protocol/index.ts";
 import type { Tool } from "../tool/types.ts";
 import type { QuestionResponder } from "../tool/questions.ts";
 
@@ -17,25 +19,13 @@ export type {
   QuestionResponder,
 } from "../tool/questions.ts";
 
-export type PermissionRuleDecision = "allow" | "deny" | "ask";
-export type PermissionRuleScope = "turn-override" | "session-runtime" | "project" | "user";
+export type PermissionRule = Readonly<PermissionRuleConfig>;
+export type PermissionRuleDecision = PermissionRule["decision"];
+export type PermissionRuleScope = PermissionRule["scope"];
 
 // `auto` is the model-judged tier: the static chain runs first (deny/approve short-circuit),
 // and any residual `ask` is handed to an injected `AutoApprover` instead of prompting a human.
 export type PermissionMode = "manual" | "workspace" | "yolo" | "auto";
-
-export interface PermissionRule {
-  readonly decision: PermissionRuleDecision;
-  readonly scope: PermissionRuleScope;
-  readonly pattern: string;
-  readonly reason?: string;
-  /**
-   * The environment the rule is for, in a session with several. Absent = the session's ROOT
-   * environment only: a rule written for the local workspace does not silently extend to a
-   * remote machine the session also reaches.
-   */
-  readonly environment?: string;
-}
 
 export interface ApprovalRequest {
   readonly toolCallId: string;
@@ -92,6 +82,15 @@ export interface PermissionPolicy {
   ): PermissionPolicyResult | undefined | Promise<PermissionPolicyResult | undefined>;
 }
 
+/** One classifier response, including retries. Some providers omit token counts. */
+export interface AutoApprovalUsage {
+  readonly model: string;
+  readonly stage: "fast" | "thinking" | "decision";
+  readonly requestId?: string;
+  readonly responseId?: string;
+  readonly usage?: Usage;
+}
+
 /** Input handed to the `auto`-mode judge for a single would-prompt action. */
 export interface AutoApprovalInput {
   /** Per-session classifier rules (see `ClassifierRules`): each section replaces the built-in one, `"$defaults"` splices it in. */
@@ -108,6 +107,10 @@ export interface AutoApprovalInput {
   readonly ctx: ResolvedToolExecutionHookContext;
   /** Conversation so far. The judge sanitises this (user text + tool calls only). */
   readonly transcript: readonly Message[];
+  /** When supplied, only known human origins can establish user intent. */
+  readonly originOf?: (message: Message) => PromptOrigin | undefined;
+  /** Charges the calling frame only, never a shared model or permission manager. */
+  readonly onUsage?: (entry: AutoApprovalUsage) => void;
   /** The approval-rule subject the static chain produced for this action. */
   readonly approvalRule: string;
   /** Tool registry, so the judge can project prior tool calls in the transcript faithfully. */

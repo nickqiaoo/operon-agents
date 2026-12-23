@@ -9,7 +9,7 @@
  * `setQuestionHandler` to reverse-RPC requests — the cross-process form of the
  * in-process `approvalHandlers` map.
  *
- * Both happen in the harness's open hook (`onSessionOpened`), so every session the harness opens
+ * Both happen in the harness's open hook (`sessions.onOpened`), so every session the harness opens
  * is wired — one a client asked for, one an extension created, one a teammate's message woke —
  * before it can run, and unwired when that instance closes. Joining concurrent resumes and racing
  * a close are the harness's (`resumeSession` / `closeSession`); nothing here keeps its own table.
@@ -73,7 +73,7 @@ import {
 
 export interface AppServerOptions {
   /** Any harness: the server only forwards, so the host's context and output types do not matter. */
-  readonly harness: Harness<any, any>;
+  readonly harness: Harness<any>;
   readonly transport: JsonRpcTransport;
   readonly serverInfo?: { readonly name: string; readonly version: string };
   /** Diagnostics sink. Never write protocol to this — it is for human logs. */
@@ -87,7 +87,7 @@ interface PendingReverse {
 }
 
 export class AppServer {
-  private readonly harness: Harness<any, any>;
+  private readonly harness: Harness<any>;
   private readonly transport: JsonRpcTransport;
   private readonly serverInfo: { readonly name: string; readonly version: string };
   private readonly log: (message: string) => void;
@@ -109,8 +109,8 @@ export class AppServer {
     this.serverInfo = opts.serverInfo ?? { name: "operon-app-server", version: "0.0.0" };
     this.log = opts.log ?? (() => undefined);
     // Sessions opened before this server existed are picked up here; every later one by the hook.
-    for (const session of this.harness.sessions.values()) this.wire(session);
-    this.stopWiring = this.harness.onSessionOpened((session) => this.wire(session));
+    for (const session of this.harness.sessions.loaded.values()) this.wire(session);
+    this.stopWiring = this.harness.sessions.onOpened((session) => this.wire(session));
   }
 
   /** Run the dispatch loop until the transport closes. */
@@ -183,7 +183,7 @@ export class AppServer {
       case Method.SessionFork:
         return this.onSessionFork(parseParams(SessionForkParamsSchema, params));
       case Method.SessionList:
-        return this.harness.listSessions();
+        return this.harness.sessions.list();
       case Method.SessionClose:
         return this.onSessionClose(parseParams(SessionCloseParamsSchema, params));
       case Method.SessionPrompt:
@@ -225,9 +225,9 @@ export class AppServer {
 
   private async onSessionNew(params: SessionNewParams): Promise<SessionInfo> {
     // A client sends data only: names and settings, checked against the harness's policy like any
-    // other configuration. Live objects are the host's to provide (`resolveSession`).
+    // other configuration. Live objects are the host's to provide (`resolveBindings`).
     const config = params.model !== undefined ? { ...params.config, model: params.model } : params.config;
-    const session = await this.harness.createSession({
+    const session = await this.harness.sessions.create({
       ...(params.workDir !== undefined ? { workDir: params.workDir } : {}),
       ...(params.title !== undefined ? { title: params.title } : {}),
       ...(config !== undefined ? { config } : {}),
@@ -239,12 +239,12 @@ export class AppServer {
   private async onSessionResume(params: SessionResumeParams): Promise<SessionInfo> {
     // A client reconnecting may find its session mid-run, so this attaches or reopens: a loaded
     // session is returned as it is, a load in flight is joined.
-    const session = await this.harness.resumeSession(params.sessionId);
+    const session = await this.harness.sessions.resume(params.sessionId);
     return { sessionId: session.id, workDir: session.workDir };
   }
 
   private async onSessionFork(params: SessionForkParams): Promise<SessionInfo> {
-    const session = await this.harness.forkSession(params.sessionId, {
+    const session = await this.harness.sessions.fork(params.sessionId, {
       ...(params.title !== undefined ? { title: params.title } : {}),
       ...(params.config !== undefined ? { config: params.config } : {}),
       origin: { kind: "remote" },
@@ -256,7 +256,7 @@ export class AppServer {
     // Whatever the session is still asking the client is abandoned first, so its run can settle;
     // closing the instance then runs its unwiring (the open hook's cleanup).
     this.rejectReverseForSession(params.sessionId, "session closed");
-    await this.harness.closeSession(params.sessionId);
+    await this.harness.sessions.close(params.sessionId);
     return {};
   }
 
@@ -416,7 +416,7 @@ export class AppServer {
   // ── Helpers ──────────────────────────────────────────────────────────────────
 
   private requireSession(ref: SessionRef): HarnessSession {
-    const session = this.harness.getSession(ref.sessionId);
+    const session = this.harness.sessions.get(ref.sessionId);
     if (!session) throw new RpcError(ErrorCode.SessionNotFound, `session not found: ${ref.sessionId}`);
     return session;
   }

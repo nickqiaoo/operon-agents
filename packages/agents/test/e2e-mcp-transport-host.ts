@@ -1,14 +1,14 @@
 /**
  * The host half of MCP transport admission: `defaultCapabilities` passes the host's statement
- * down to every MCP capability it builds.
+ * (`policy.allowedMcpTransports`) down to every MCP capability it builds.
  *
  * Core owns the refusal (`e2e-mcp-transport-admission.ts` in agents-core pins it). What is
  * verified here is only that a server host CAN state the rule once, at the place it assembles
  * capabilities, and have it reach both the workspace servers and a session's own overlay.
  */
-import { defaultCapabilities, McpTransportNotPermittedError } from "../src/advanced.ts";
+import { defaultCapabilities, McpTransportNotPermittedError, type SessionCapabilityContext } from "../src/advanced.ts";
 import { McpServerConfigSchema } from "operon-agents-core";
-import type { McpServerConfig } from "operon-agents-core";
+import type { McpServerConfig, SessionPolicy } from "operon-agents-core";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -18,6 +18,11 @@ function check(label: string, ok: boolean): void {
 
 const STDIO: McpServerConfig = McpServerConfigSchema.parse({ command: "npx", args: ["-y", "some-server"] });
 const HTTP: McpServerConfig = McpServerConfigSchema.parse({ transport: "http", url: "https://mcp.example.com/sse" });
+
+/** What the harness hands a capability factory for a session that sees `servers`. */
+function contextFor(servers: Record<string, McpServerConfig>, policy: SessionPolicy = {}): SessionCapabilityContext {
+  return { sessionId: "s", workDir: "/tmp", config: { mcp: { servers } }, shared: {}, bindings: {}, policy };
+}
 
 function thrownBy(fn: () => unknown): unknown {
   try {
@@ -29,36 +34,25 @@ function thrownBy(fn: () => unknown): unknown {
 }
 
 function main(): void {
-  const workspace = thrownBy(() =>
-    defaultCapabilities({ mcpServers: { local: STDIO }, allowedMcpTransports: ["http"] }),
-  );
-  check(
-    "a server host's workspace stdio server is refused while capabilities are assembled",
-    workspace instanceof McpTransportNotPermittedError,
-  );
+  const refused = thrownBy(() => defaultCapabilities(contextFor({ local: STDIO }, { allowedMcpTransports: ["http"] })));
+  check("a stdio server is refused while capabilities are assembled on an http-only host", refused instanceof McpTransportNotPermittedError);
 
-  // The overlay is the path a caller reaches through the API (`createSession({ mcpServers })`),
-  // so it is the one that would carry a config the deployer never reviewed.
-  const overlay = thrownBy(() =>
-    defaultCapabilities({ sessionMcpServers: { local: STDIO }, allowedMcpTransports: ["http"] }),
-  );
-  check(
-    "a session's own stdio overlay is refused too",
-    overlay instanceof McpTransportNotPermittedError,
-  );
+  // Servers offered beside the session's configuration (a directory's, a plugin's) are held to it too.
+  const offered = { ...contextFor({}, { allowedMcpTransports: ["http"] }), config: {} };
+  const beside = thrownBy(() => defaultCapabilities(offered, { workspaceMcp: { pool: undefined!, servers: { local: STDIO } } }));
+  check("a stdio server the host offers is refused too", beside instanceof McpTransportNotPermittedError);
 
   check(
     "http servers assemble normally on an http-only host",
-    thrownBy(() => defaultCapabilities({ mcpServers: { remote: HTTP }, allowedMcpTransports: ["http"] })) === undefined,
+    thrownBy(() => defaultCapabilities(contextFor({ remote: HTTP }, { allowedMcpTransports: ["http"] }))) === undefined,
   );
-  // A local host states nothing and keeps every transport — this must not become opt-out.
   check(
-    "a host that states nothing still runs stdio",
-    thrownBy(() => defaultCapabilities({ mcpServers: { local: STDIO } })) === undefined,
+    "strict isolation alone rules out stdio",
+    thrownBy(() => defaultCapabilities(contextFor({ local: STDIO }, { strictIsolation: true }))) instanceof McpTransportNotPermittedError,
   );
-  // And the capability is still actually built, not quietly skipped.
-  const local = defaultCapabilities({ mcpServers: { local: STDIO } });
-  check("the mcp capability is present on a permissive host", local.some((c) => c.name === "mcp"));
+  // A local host states nothing and keeps every transport, and the capability is actually built.
+  const local = defaultCapabilities(contextFor({ local: STDIO }));
+  check("a host that states nothing still runs stdio", local.some((c) => c.name === "mcp"));
 
   const passed = checks.filter(([, ok]) => ok).length;
   const total = checks.length;

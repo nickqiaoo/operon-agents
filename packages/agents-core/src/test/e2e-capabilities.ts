@@ -199,6 +199,7 @@ async function testPlanReminderRefresh(): Promise<void> {
 async function main(): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "agent-fw-cap-e2e-"));
   const environment = new LocalEnvironment(dir);
+  environment.gethome = () => dir; // Keep PlanMode's plans/ inside this test's temporary directory.
   try {
     await testPlanGuard(dir, environment);
     await testExitPlanReviewAsk(environment);

@@ -6,7 +6,7 @@
  * the ledger rather than in the session facade, so a caller reading the ledger by any route sees
  * the same rows.
  */
-import type { BackgroundTaskInfo, BackgroundTaskStatus } from "./task.ts";
+import type { BackgroundTaskInfo, BackgroundTaskStatus } from "../../tool/background-task.ts";
 import type { SubagentRecord, SubagentStatus } from "../../agent/subagent.ts";
 import type { WorkflowSnapshot, WorkflowSnapshotStatus } from "../../agent/workflow/snapshot.ts";
 

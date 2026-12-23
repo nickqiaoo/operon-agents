@@ -26,6 +26,30 @@ export async function findGitWorkTreeMarker(environment: GitWorkTreeEnvironment,
   return null;
 }
 
+/**
+ * Whether git, run in `cwd`, would take a plain directory for a bare repository.
+ *
+ * Git accepts any directory holding `HEAD`, `objects` and `refs`, and then obeys the `config`
+ * beside them — which can name programs that even `git status` runs. Unlike `.git`, such a
+ * directory can be committed, so it arrives with a clone.
+ */
+export async function isInsideBareRepository(environment: GitWorkTreeEnvironment, cwd: string): Promise<boolean> {
+  if (cwd.length === 0 || !pathe.isAbsolute(cwd)) return true;
+  const exists = (path: string): Promise<boolean> => environment.files.getInfo(path).then(() => true, () => false);
+  let current = pathe.normalize(cwd);
+  for (let depth = 0; depth < MAX_WALK_DEPTH; depth += 1) {
+    if (await exists(pathe.join(current, ".git"))) return false;
+    if (await exists(pathe.join(current, "HEAD"))) {
+      const [objects, refs] = await Promise.all([exists(pathe.join(current, "objects")), exists(pathe.join(current, "refs"))]);
+      if (objects && refs) return true;
+    }
+    const parent = pathe.dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+  return true;
+}
+
 async function probeGitMarker(
   environment: GitWorkTreeEnvironment,
   dotGitPath: string,

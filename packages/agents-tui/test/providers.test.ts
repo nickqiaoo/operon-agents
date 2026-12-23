@@ -196,7 +196,7 @@ test('a harness built on the configured runtime can open a session on an endpoin
         modelRuntime,
       });
       try {
-        const session = await harness.createSession({ workDir });
+        const session = await harness.sessions.create({ workDir });
         // The switch a /model pick performs, against a model no built-in catalog knows.
         session.setModel(defineModel({ provider: 'local', model: 'qwen3-coder', runtime: modelRuntime }));
         assert.equal(session.status.state, 'idle');

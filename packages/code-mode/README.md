@@ -18,6 +18,12 @@ createHarness({ config: { defaults: { model } }, extensions: [codeMode()] });
 createHarness({ config: { defaults: { model } }, extensions: [codeMode({ hide: "none" })] });
 ```
 
+Use the same `extensions` option on `createServerHarness`. A multi-tenant Managed
+worker runs the program in the foreground, with the current session's tools,
+permissions and journal. It needs no local project directory or background log.
+Use `codeMode({ hide: "none" })` to offer `RunCode` even when the model supports
+native tool search or the session has no MCP catalog.
+
 For orchestration: instead of `Read a.ts` → `Read b.ts` → `Read c.ts` → `Grep …`, four round-trips each dragging its
 result back into context, the model writes:
 
@@ -117,29 +123,60 @@ with an approval response:
 await session.respond({ [pending.approvalId]: { kind: "input", data: { decision: "approved" } } });
 ```
 
+Managed clients receive an `agent.tool_use` with `evaluated_permission: "ask"`
+for the nested tool. Send a `user.tool_confirmation` with that event's `id` as
+`tool_use_id`. Each further approval gets a new event ID.
+
 The program then runs again from the top — possibly in another process — with calls found in the
 journal answered from it (not re-executed), the call that asked dispatched with the user's answer
 (a rejection reaches the program as a `ToolCallError`), and the rest running live. The result's
 `details.replayed` counts the replayed calls. A program that branches on `Date.now()` or
 `Math.random()` may stop matching its journal on the re-run; from that call on everything runs live
-and the result says so (`details.divergedAt`).
+and the result says so (`details.divergedAt`). An answer applies only to the
+reviewed call. A changed replay path, input or MCP schema cannot reuse it.
+The check uses the schema returned by the MCP client. The bundled HTTP
+client drops a tool's custom top-level `version` field, so changing that
+field alone will not invalidate a pending approval.
 
 One thing a program still cannot do is ask the user a question: a tool that suspends for input
 (`AskUserQuestion`) fails inside a program with a message telling the model to call it directly.
 
-## Long programs: the background
+## Background execution
 
-A program that polls, or makes many slow calls, need not hold the turn. `run_in_background: true`
-returns a task id at once; a program already running can be moved with `session.detachTool(id)`
-(the tool announces `tool.detachable`, the cue a UI uses to offer "move to background"). Either
-way it becomes a `code` background task: its `console.log` lines, each nested call's outcome and
-the final result go to a log file on the environment — where a background command's output goes. The
-model `Read`s that file (the result names its path); a completion notice reaches it on its own. A host reads the same file through
-`session.readBackgroundTaskOutput` / `readBackgroundTaskOutputDelta`. A program in the background
-has no turn to pause, so an approval nobody can give fails inside it instead of pausing.
+The extension checks `api.canRunLocalTasks` when it opens each session. Local
+sessions normally support both forms of background execution. Managed
+multi-tenant sessions and the default server harness omit the background
+parameter and detach action. A stale background request fails before the program runs.
 
-While attached, `console.log` lines stream as `tool.progress` (`update.kind: "stdout"`), and each
-nested call's outcome as a `status` update.
+Use `run_in_background: true` to request admission before the program starts.
+To move a running program, retain its `tool.detachable` event and call
+`await session.background?.requestDetach(event.toolCallId, event.executionId)`.
+Wait for `moved: true` before showing the background task. A pending approval
+keeps the program attached. A detached program cannot pause its original turn.
+
+Console lines and nested call summaries stream as `tool.progress` stdout.
+A detachable program keeps up to 64 KiB in memory. A larger program or a
+transfer starts a dedicated `code-run:<uuid>` shard in `SessionStore`.
+The transfer waits for the already emitted prefix. New events follow it in
+order. A small foreground execution creates no shard. After a spill, foreground
+completion allows 250 ms for the final flush. The result details include
+`outputAddress` once the store confirms the stream, or `outputIncomplete`
+if confirmation fails or takes longer.
+
+The `code_output` records contain console text, nested tool names, duration
+and success, and the final return value or error. Nested arguments and tool
+payloads stay out of these summaries. Approval replay uses its own journal.
+A resumed attempt gets a new output address. No log file is needed in the
+execution environment.
+
+The receipt names the task. The model uses `BackgroundOutput({ task_id })`
+and passes `next_cursor` as `cursor` for the next page. A host can open
+`await session.background.outputSource(taskId)` to preview or follow the
+same records. The default 32 KiB runtime limit still applies to the captured
+return value and the model's log preview. The console stream reaches the
+output writer before preview truncation. Text is cut at UTF-8 boundaries.
+`outputIncomplete` reports a storage failure even when the program succeeded.
+File-backed RunCode records from older versions are not loaded.
 
 ## Measuring it
 

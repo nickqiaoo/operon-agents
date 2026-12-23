@@ -1,12 +1,11 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "./faux.ts";
-import { defineModel, LocalEnvironment, ConversationContext, writeTool, editTool, readTool, globTool, bashTool, grepTool } from "../index.ts";
-import { runTurn } from "../internal.ts";
+import { fauxAssistantMessage, fauxToolCall, registerFauxProvider, testRunner } from "./faux.ts";
+import { defineAgent, LocalEnvironment, writeTool, editTool, readTool, globTool, bashTool, grepTool } from "../index.ts";
 import type { Message, ToolResultMessage } from "../index.ts";
 
-function toolOutput(messages: Message[], name: string): { text: string; isError: boolean } {
+function toolOutput(messages: readonly Message[], name: string): { text: string; isError: boolean } {
   const m = messages.find((x): x is ToolResultMessage => x.role === "toolResult" && x.toolName === name);
   return {
     text: m?.content.map((c) => (c.type === "text" ? c.text : "")).join("") ?? "",
@@ -31,19 +30,13 @@ async function main(): Promise<void> {
 
   const model = faux.getChatModel()!;
   const environment = new LocalEnvironment(dir);
-  const context = new ConversationContext();
-  context.seed([{ role: "user", content: [{ type: "text", text: "create, edit, read, then glob" }], timestamp: Date.now() }]);
-  const messages = context.messages; // live array the loop appends to
-
-  const result = await runTurn({
-    turnId: "t1",
-    signal: new AbortController().signal,
-    model,
-    environment,
-    context,
+  const agent = defineAgent({
+    name: "main", model, instructions: "x", maxStepsPerTurn: 12,
     tools: [writeTool, editTool, readTool, globTool, bashTool, grepTool],
-    maxSteps: 12,
   });
+  const result = await testRunner({ environment, permission: { mode: "yolo" } }).run(agent, "create, edit, read, then glob");
+  const { messages } = result;
+  const steps = result.executionUsage?.steps;
 
   faux.unregister();
 
@@ -60,10 +53,10 @@ async function main(): Promise<void> {
   const globOk = !glob.isError && glob.text.includes("note.txt");
   const bashOk = !bash.isError && bash.text.includes("BASH_OK") && bash.text.includes("LINE TWO");
   const grepOk = !grep.isError && grep.text.includes("LINE TWO");
-  const loopOk = result.stopReason === "end_turn" && result.steps === 7;
+  const loopOk = result.status === "completed" && steps === 7;
   const ok = diskOk && readOk && globOk && bashOk && grepOk && loopOk;
 
-  console.log("steps:", result.steps, "| stopReason:", result.stopReason);
+  console.log("steps:", steps, "| status:", result.status);
   console.log("file on disk:", JSON.stringify(onDisk));
   console.log("Bash output:", JSON.stringify(bash.text));
   console.log("Grep output:", JSON.stringify(grep.text));

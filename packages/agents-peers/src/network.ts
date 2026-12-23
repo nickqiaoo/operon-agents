@@ -4,7 +4,7 @@
  * Nothing here is in the engine. The whole thing rests on four public seams:
  *   - `api.onEvent` — root-frame lifecycle says who is awake, asleep, or gone
  *   - `api.registerTool` — the `Team` tool (creators) and the `Hub` tool (members)
- *   - host `resumeSession` — get a session, loading it if needed (`harness.resumeSession(id)`)
+ *   - host `resumeSession` — get a session, loading it if needed (`harness.sessions.resume(id)`)
  *   - `handle.steerTo(address, …)` — hand a message to one specific frame
  *
  * TWO ROLES, TWO TOOLS, both fixed at birth (a toolset never changes mid-conversation):
@@ -96,13 +96,13 @@ export interface PeerNetworkOptions {
    */
   readonly spawnable?: Readonly<Record<string, TeammateFactory>>;
   /** How a recipient that is not loaded is brought back: `host.resumeSession` in the extension,
-   *  i.e. `harness.resumeSession(id)` — a loaded session is returned as it is, a load in flight is
+   *  i.e. `harness.sessions.resume(id)` — a loaded session is returned as it is, a load in flight is
    *  joined, a cold one is restored from what is stored with it and what the host's
-   *  `resolveSession` supplies. Required: peers selects no runtime configuration itself. */
+   *  `resolveBindings` supplies. Required: peers selects no runtime configuration itself. */
   readonly resumeSession: (sessionId: string) => Promise<HarnessSessionHandle>;
   /**
    * How a member's transcript is read without waking it: `host.readSessionMessages` in the
-   * extension, i.e. `harness.readSessionMessages(id)`. Optional — without it `getMemberHistory`
+   * extension, i.e. `harness.sessions.messages(id)`. Optional — without it `getMemberHistory`
    * rejects, and nothing else changes.
    */
   readonly readSessionMessages?: (sessionId: string, options?: TranscriptPageOptions) => Promise<TranscriptPage>;
@@ -829,7 +829,7 @@ const UNDELIVERABLE_ERRORS = new Set(["SteerTargetNotFoundError", "SessionInterr
  * MCP, other extensions' parameters), what it is called, plus a directory or owner when it should
  * not take its lead's. `peers` adds the member's peer identity to `config.extensions`, so the host
  * never wires a mount. Live objects (a sandbox, credentials) are not given here: the host's
- * `resolveSession` supplies them, told that the teammate is created from its lead.
+ * `resolveBindings` supplies them, told that the teammate is created from its lead.
  *
  * What `peers` fills in when this does not say:
  * - **title** — `` `${name} · ${typeTitle}` ``, `typeTitle` defaulting to the type's key;
@@ -882,12 +882,12 @@ export interface TeammateIdentity {
  * Whether `session` is a teammate, and who: what a host needs to treat teammates specially (a row
  * in its own list, a different notification) without knowing how `peers` tags them. Reads the
  * session's assembled configuration (`HarnessSession.config`), so it answers the moment the
- * session exists — in `harness.onSessionOpened`, before its first turn.
+ * session exists — in `harness.sessions.onOpened`, before its first turn.
  *
  * `undefined` for an ordinary session, and for a fork of a teammate: a fork does not take the
  * member's seat (`forkParams: "drop"`), so it is an ordinary session.
  */
-export function teammateOf(session: { readonly config: SessionConfig }): TeammateIdentity | undefined {
+export function teammateOf(session: { readonly config: Pick<SessionConfig, "extensions"> }): TeammateIdentity | undefined {
   const params = session.config.extensions?.[PEERS_SERVICE];
   if (params === null || typeof params !== "object") return undefined;
   const member = (params as PeerParams).member;
@@ -959,7 +959,7 @@ export interface PeerOptions extends Omit<PeerNetworkOptions, "spawnable" | "rep
    * string replaces it; `false` leaves it out. A type's own `instructions` follow either way.
    *
    * These go in as the session's `config.appendSystemPrompt`, which shapes the default agent
-   * only. A host whose `resolveSession` binds a complete agent for teammates (`bindings.agent`)
+   * only. A host whose `resolveBindings` binds a complete agent for teammates (`bindings.agent`)
    * sets `false` here and gives that agent the protocol itself — `DEFAULT_MEMBER_INSTRUCTIONS` —
    * since the harness refuses an appended prompt it would have to ignore.
    */
@@ -987,7 +987,7 @@ export interface PeerDefinitionOptions<TServices extends Readonly<Record<string,
  *   process, taken down by `harness.close()`. Its spawn factory creates each teammate through
  *   `host.createSession`, created from its lead (`from`) and tagged
  *   `config.extensions.peers = { member }`: it takes the lead's workDir and owner unless the
- *   teammate options say otherwise, and the host's `resolveSession` supplies its live objects.
+ *   teammate options say otherwise, and the host's `resolveBindings` supplies its live objects.
  * - `session` (the per-session half) runs on every session: a teammate (has `params.member`) gets
  *   the member `Hub`; every other session gets the creator `Team`. It reaches the network only
  *   through the `shared` handle, so a reload swaps the network under live sessions.

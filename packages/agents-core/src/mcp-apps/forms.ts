@@ -1,5 +1,5 @@
-import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { CallToolResultSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { Client, CallToolResult, InputResponses } from "@modelcontextprotocol/client";
+import { CallToolResultSchema, ElicitResultSchema } from "@modelcontextprotocol/core";
 import { z } from "zod";
 
 /** A person's answer to a form (MCP `elicitation/create`). */
@@ -20,16 +20,13 @@ const ELICIT_METHODS = ["elicitation/create", "openai/elicitation/create"] as co
  */
 export function handleServerElicitation(client: Client, elicit: McpElicitHandler): void {
   for (const method of ELICIT_METHODS) {
-    client.setRequestHandler(
-      z.object({ method: z.literal(method), params: z.record(z.string(), z.unknown()) }),
-      (request) => elicit(request.params),
-    );
+    client.setRequestHandler(method, { params: z.record(z.string(), z.unknown()) }, (params) => elicit(params));
   }
 }
 
 const InputRequiredSchema = z.object({
   resultType: z.literal("input_required"),
-  requestState: z.unknown(),
+  requestState: z.unknown().optional(),
   inputRequests: z.record(
     z.string(),
     z.object({
@@ -60,31 +57,34 @@ export async function callToolWithInput(
   elicit: McpElicitHandler,
   options: CallToolWithInputOptions = {},
 ): Promise<CallToolResult> {
-  let response: Record<string, unknown> = {};
+  let response: { inputResponses?: InputResponses; requestState?: unknown } = {};
   const requestOptions = {
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
     ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
   };
   for (let round = 0; round < (options.maxRounds ?? 8); round++) {
-    const result = await client.request(
-      {
-        method: "tools/call",
-        params: {
-          name,
-          ...(args !== null ? { arguments: args } : {}),
-          ...response,
-          ...(options.meta !== undefined ? { _meta: options.meta } : {}),
-        },
-      },
-      z.union([InputRequiredSchema, CallToolResultSchema]),
-      requestOptions,
-    );
+    const result = client.getProtocolEra() === "modern"
+      ? await client.callTool({ name, arguments: args ?? undefined, _meta: options.meta, ...response },
+          { ...requestOptions, allowInputRequired: true })
+      : await client.request(
+          {
+            method: "tools/call",
+            params: {
+              name,
+              ...(args !== null ? { arguments: args } : {}),
+              ...response,
+              ...(options.meta !== undefined ? { _meta: options.meta } : {}),
+            },
+          },
+          z.union([InputRequiredSchema, CallToolResultSchema]),
+          requestOptions,
+        );
     if (!("resultType" in result) || result.resultType !== "input_required") return CallToolResultSchema.parse(result);
     const pending = InputRequiredSchema.parse(result);
-    const inputResponses: Record<string, unknown> = {};
+    const inputResponses: InputResponses = {};
     for (const [id, input] of Object.entries(pending.inputRequests)) {
       options.signal?.throwIfAborted();
-      inputResponses[id] = await elicit(input.params);
+      inputResponses[id] = ElicitResultSchema.parse(await elicit(input.params));
     }
     response = { inputResponses, requestState: pending.requestState };
   }

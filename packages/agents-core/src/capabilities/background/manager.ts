@@ -1,21 +1,23 @@
+import { OutputBudget } from "../../tool/execution/tool-output.ts";
+import { outputEnvironmentId } from "../../tool/task-log.ts";
 import type { Environment } from '../../tool/environment.ts';
 import { taskToSubagentRecord, taskToWorkflowSnapshot } from "./projections.ts";
 import type { SubagentRecord } from "../../agent/subagent.ts";
 import type { WorkflowSnapshot } from "../../agent/workflow/snapshot.ts";
 import { randomBytes } from "node:crypto";
 
-import { errorMessage } from "../../loop/errors.ts";
+import { errorMessage } from "../../conversation/errors.ts";
 import type { AgentEvent, EventSink } from "../../events/index.ts";
-import type { SteerBus } from "../../loop/steer.ts";
-import { reduceHistory, type AgentRecord, type SessionStore } from "../../store/index.ts";
-import type { Message, TextContent } from "../../protocol/index.ts";
+import type { SteerBus } from "../../conversation/steer.ts";
+import type { SessionContext } from "../capability.ts";
+import type { SessionStore } from "../../store/index.ts";
+import { conversationOutput, fileOutput, observable, recordOutput, snapshotOutput } from "./output-source.ts";
 import { STALL_THRESHOLD_MS, startStallWatchdog, type StallWatchdogTiming } from "./stall-watchdog.ts";
-import type { AttachedOutcome, AttachedRunOptions, AttachedSettleStatus, BackgroundSpawner, CommandStarter, MonitorSpawnOptions, ProcessSpawnOptions, QuestionSpawnOptions } from "../../tool/background.ts";
+import type { BackgroundSpawner, CommandStarter, DetachOffer, DetachResult, LocalTaskHost, MonitorSpawnOptions, ProcessSpawnOptions, QuestionSpawnOptions, TaskAdoption } from "../../tool/background.ts";
 import type { ToolResult } from "../../tool/types.ts";
-import { CommandBackgroundTask, COMMAND_NOT_STOPPED_REASON } from "./command-task.ts";
+import { CommandBackgroundTask, COMMAND_NOT_STOPPED_REASON } from "../../tool/command-task.ts";
 import { isMonitorInfo, MonitorBackgroundTask, monitorTerminalHead } from "./monitor-task.ts";
 import { QuestionBackgroundTask } from "./question-task.ts";
-import { SwappableSink } from "./swappable-sink.ts";
 import { isPersistedTaskTerminal, type BackgroundTaskPersistence, type PersistedTask } from "./persist.ts";
 import {
   TERMINAL_STATUSES,
@@ -28,13 +30,13 @@ import {
   type BackgroundTaskSettlement,
   type BackgroundTaskStatus,
   type TaskOutputLocation,
+  type TaskOutputSource,
   taskOutputRef,
-} from "./task.ts";
+} from "../../tool/background-task.ts";
 
 /** The file variant, named so the read helpers can take it without re-narrowing. */
 type TaskFileLocation = Extract<TaskOutputLocation, { kind: "file" }>;
 
-const MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MiB
 const SIGTERM_GRACE_MS = 5_000;
 
 const _ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
@@ -58,156 +60,26 @@ function publicTaskInfo(task: PersistedTask): BackgroundTaskInfo {
   return info as BackgroundTaskInfo;
 }
 
-export type { BackgroundTaskOutputDelta, BackgroundTaskOutputSnapshot } from "./task.ts";
-
-/**
- * UTF-8 window alignment. Every read in this file is a BYTE window over text — the tail of a
- * log, a delta from an offset — and a byte offset lands mid-character often enough to matter:
- * any CJK log produces a replacement character at the seam on essentially every read.
- *
- * Two directions, because the two window kinds are cut differently. A tail is cut at the
- * FRONT (start at `size - n`), so the fix is to skip a leading run of continuation bytes. A
- * delta is cut at the BACK (read `n` bytes from a cursor), so the fix is to drop a trailing
- * partial sequence and leave those bytes for the next read — which is why `nextCursor` must be
- * derived from the trimmed length, never from what was read.
- *
- * Deliberately not a StringDecoder: that carries state across calls, which is right for a
- * follower with one reader and wrong here, where reads are independent, repeatable, and may
- * come from several consumers at different offsets.
- */
-function utf8ContinuationByte(byte: number): boolean {
-  return (byte & 0b1100_0000) === 0b1000_0000;
-}
-
-/** Bytes a leading sequence needs, from its first byte. 1 when it is not a lead byte. */
-function utf8SequenceLength(byte: number): number {
-  if ((byte & 0b1000_0000) === 0) return 1;
-  if ((byte & 0b1110_0000) === 0b1100_0000) return 2;
-  if ((byte & 0b1111_0000) === 0b1110_0000) return 3;
-  if ((byte & 0b1111_1000) === 0b1111_0000) return 4;
-  return 1;
-}
-
-/** Offset of the first whole character, skipping a partial one the window opened inside of. */
-function utf8AlignStart(buf: Buffer): number {
-  const max = Math.min(buf.byteLength, 3);
-  let i = 0;
-  while (i < max && utf8ContinuationByte(buf[i]!)) i += 1;
-  return i;
-}
-
-/** Length of the longest prefix that ends on a character boundary. */
-function utf8AlignEnd(buf: Buffer): number {
-  const len = buf.byteLength;
-  // A sequence spans at most 4 bytes, so only the last 3 can be an unfinished one.
-  for (let back = 1; back <= Math.min(3, len); back += 1) {
-    const start = len - back;
-    const byte = buf[start]!;
-    if (utf8ContinuationByte(byte)) continue;
-    const needed = utf8SequenceLength(byte);
-    return needed > back ? start : len;
-  }
-  return len;
-}
-
-/** The journal record name workflow runs append under (see agent/workflow/journal.ts). */
-const WORKFLOW_JOURNAL_ENTRY = "wf_journal";
-
-/**
- * One journal entry as a line of a run's story.
- *
- * Deliberately a separate renderer from `renderWorkflowProgress`: that one formats LIVE events
- * for a terminal, this one formats RECORDS for a model reading back. The entries carry more
- * than the events did (a full result rather than a preview), and unknown types are skipped so
- * a record written by a newer version never breaks an older reader.
- */
-function renderWorkflowJournalEntry(data: unknown): string | undefined {
-  if (typeof data !== "object" || data === null) return undefined;
-  const e = data as Record<string, unknown>;
-  const where = [e["phase"], e["label"]].filter((v) => typeof v === "string" && v.length > 0).join(" / ");
-  switch (e["type"]) {
-    case "run":
-      return `workflow: ${String(e["name"])}${e["args"] === undefined ? "" : `\nargs: ${safeJson(e["args"])}`}`;
-    case "phase":
-      return `── phase ${String(e["index"])}: ${String(e["title"])}`;
-    case "started":
-      return `▶ ${where || String(e["agentId"] ?? "agent")}`;
-    case "result":
-      return `✔ ${where || String(e["agentId"] ?? "agent")} → ${safeJson(e["result"])}`;
-    case "error":
-      return `✘ ${where || String(e["agentId"] ?? "agent")}: ${String(e["error"])}`;
-    case "log":
-      return String(e["message"]);
-    case "outcome":
-      return e["ok"] === true
-        ? `outcome: ${String(e["status"] ?? "completed")} (${String(e["agentCount"] ?? 0)} agents)\nresult: ${safeJson(e["result"])}`
-        : `outcome: ${String(e["status"] ?? "failed")} (${String(e["agentCount"] ?? 0)} agents)\nerror: ${String(e["error"] ?? "")}`;
-    default:
-      return undefined;
-  }
-}
-
-function safeJson(value: unknown): string {
-  if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value) ?? String(value);
-  } catch {
-    return String(value);
-  }
-}
-
-function emptyOutputSnapshot(): BackgroundTaskOutputSnapshot {
-  return { content: "", sizeBytes: 0, contentBytes: 0, truncated: false };
-}
-
-/** A front-sliced window over an in-memory text value — unlike a log tail, an answer or a
- *  shard reduction reads from its beginning. */
-function textSnapshot(text: string, maxBytes: number): BackgroundTaskOutputSnapshot {
-  const full = Buffer.from(text, "utf-8");
-  const window = full.subarray(0, Math.min(Math.max(0, Math.trunc(maxBytes)), full.byteLength));
-  const aligned = window.subarray(0, utf8AlignEnd(window));
-  return {
-    content: aligned.toString("utf-8"),
-    sizeBytes: full.byteLength,
-    contentBytes: aligned.byteLength,
-    truncated: full.byteLength > aligned.byteLength,
-  };
-}
-
-/**
- * The last `maxBytes` of a task's output file. Reads only that window — a 2 GB build log
- * costs the same as a 2 KB one — and reports the file's full size so the caller learns how
- * much it is NOT seeing. The file keeps everything either way; this is just the window.
- */
-async function tailFileSnapshot(file: { environment: TaskFileLocation["environment"]; path: string }, maxBytes: number): Promise<BackgroundTaskOutputSnapshot> {
-  try {
-    const size = (await file.environment.files.getInfo(file.path)).size;
-    const windowBytes = Math.min(maxBytes, size);
-    if (windowBytes === 0) return { content: "", sizeBytes: size, contentBytes: 0, truncated: size > 0 };
-    const bytes = await file.environment.files.read(file.path, { range: { offset: size - windowBytes, length: windowBytes } });
-    const aligned = bytes.subarray(utf8AlignStart(bytes));
-    return {
-      content: aligned.toString("utf-8"),
-      sizeBytes: size,
-      contentBytes: aligned.byteLength,
-      truncated: size > aligned.byteLength,
-    };
-  } catch {
-    // The file may have been removed or its Environment may no longer be reachable. Empty is the
-    // honest snapshot; the task metadata still preserves the canonical location.
-    return emptyOutputSnapshot();
-  }
-}
-
-/** How long a foreground run must last before the user is offered "move to background". */
-const DETACHABLE_AFTER_MS = 2_000;
+export type { BackgroundTaskOutputDelta, BackgroundTaskOutputSnapshot } from "../../tool/background-task.ts";
 
 export interface BackgroundManagerOptions {
+  /** Track resumable remote jobs while keeping in-process executors unavailable. */
+  readonly remoteOnly?: boolean;
+  readonly cancelRemote?: (taskId: string) => Promise<boolean>;
   readonly maxRunningTasks?: number;
+  /** Shared cap for unflushed text from all local tool executions. Defaults to 8 MiB. */
+  readonly maxBufferedOutputBytes?: number;
   readonly now?: () => number;
   /** Timing of the stuck-on-a-prompt check for command tasks (see stall-watchdog.ts). */
   readonly stallDetection?: StallWatchdogTiming;
+  /** How long a finishing subagent waits for commands it left running. Defaults to 10 minutes. */
+  readonly commandWaitMs?: number;
 }
+
+/** As long as a foreground command may take: past that it is likelier a server than a job. */
+const COMMAND_WAIT_MS = 10 * 60_000;
+/** Longest delay a timer accepts; the subagent's own deadline ends the wait well before it. */
+const MAX_WAIT_MS = 2 ** 31 - 1;
 
 export interface BackgroundManagerRuntime {
   readonly environment?: Environment;
@@ -217,7 +89,10 @@ export interface BackgroundManagerRuntime {
    * root environment only.
    */
   readonly environments?: readonly Environment[];
+  /** The main conversation's inbox, and the only one without `inboxFor`. */
   readonly steer?: SteerBus;
+  /** The inbox of the frame a task was started from (`SessionContext.inboxFor`). */
+  readonly inboxFor?: SessionContext["inboxFor"];
   readonly events?: EventSink;
   readonly sessionId?: string;
   readonly address?: string;
@@ -244,17 +119,61 @@ interface ManagedTask {
   notificationQueuedAt?: number | undefined;
   notifiedAt?: number | undefined;
   revision: number;
+  /** Last write the store confirmed. Failed writes must keep running work resident. */
+  persistedRevision?: number;
   readonly abortController: AbortController;
+  readonly outputStatus?: TaskAdoption["outputStatus"];
+  readonly outputRef?: BackgroundTaskInfo["outputRef"];
   lifecyclePromise: Promise<void>;
   /** Stops the stuck-on-a-prompt watch; set while a command task is running in the background. */
   stopStallWatch?: (() => void) | undefined;
 }
 
+export interface BackgroundTaskDefinition {
+  readonly kind: BackgroundTaskInfo["kind"];
+  restore?(record: PersistedTask): Promise<BackgroundTask | "lost" | "parked" | "handled">;
+  readOutput?(record: BackgroundTaskInfo): Promise<string | undefined>;
+}
+
 export class BackgroundManager implements BackgroundSpawner {
+  private readonly definitions = new Map<BackgroundTaskInfo["kind"], BackgroundTaskDefinition>();
+
+  /** @internal Installed by the capability owning this kind of work. */
+  define(definition: BackgroundTaskDefinition): () => void {
+    this.definitions.set(definition.kind, definition);
+    return () => {
+      if (this.definitions.get(definition.kind) === definition) this.definitions.delete(definition.kind);
+    };
+  }
+
+  async restoreKind(kind: BackgroundTaskInfo["kind"]): Promise<void> {
+    for (const task of [...this.ghosts.values()]) {
+      if (task.kind === kind && !isPersistedTaskTerminal(task.status)) await this.restoreTask(task);
+    }
+  }
+
+  private readonly restoring = new Map<string, Promise<boolean>>();
+  private restoreTask(record: PersistedTask): Promise<boolean> {
+    const id = record.taskId;
+    const existing = this.restoring.get(id);
+    if (existing) return existing;
+    const pending = (async () => {
+      const result = await this.definitions.get(record.kind)?.restore?.(record);
+      if (result === undefined || result === "lost") return false;
+      if (typeof result !== "string" && !this.tasks.has(id)) {
+        this.registerTask(result, record);
+        this.ghosts.delete(id);
+      }
+      return true;
+    })().finally(() => this.restoring.delete(id));
+    this.restoring.set(id, pending);
+    return pending;
+  }
+
   private readonly tasks = new Map<string, ManagedTask>();
-  // Per-tool-call detach triggers: the loop registers one around each running tool call
-  // (keyed by toolCallId); firing it moves an attached foreground run into a background task.
-  private readonly detachControllers = new Map<string, AbortController>();
+  private readonly offers = new Map<string, Map<string, DetachOffer>>();
+  private reservations = 0;
+  readonly outputBudget: OutputBudget;
   // Tasks loaded from the persistence store on reopen with no live process driving them.
   // `reconcile` reclassifies the non-terminal ones as `lost`. Terminal ghosts stay as a
   // read-through record for `/tasks` (list activeOnly=false) and `getTask`.
@@ -268,6 +187,7 @@ export class BackgroundManager implements BackgroundSpawner {
   private readonly now: () => number;
 
   private steer?: SteerBus;
+  private inboxes?: SessionContext["inboxFor"];
   private events?: EventSink;
   private sessionId = "";
   private address = "main";
@@ -277,11 +197,20 @@ export class BackgroundManager implements BackgroundSpawner {
   /** Serialize the whole task store, including the KV backend's shared task index. */
   private persistenceChain: Promise<void> = Promise.resolve();
   private readonly stallDetection: StallWatchdogTiming;
+  private readonly commandWaitMs: number;
+
+  readonly remoteOnly: boolean;
+  readonly cancelRemote?: BackgroundManagerOptions["cancelRemote"];
 
   constructor(options: BackgroundManagerOptions = {}) {
+    this.remoteOnly = options.remoteOnly ?? false;
+    this.outputBudget = new OutputBudget(options.maxBufferedOutputBytes);
+    this.cancelRemote = options.cancelRemote;
+    this.define({ kind: "process", restore: async record => await this.restoreCommand(record) ? "handled" : "lost" });
     this.maxRunningTasks = options.maxRunningTasks;
     this.now = options.now ?? Date.now;
     this.stallDetection = options.stallDetection ?? {};
+    this.commandWaitMs = options.commandWaitMs ?? COMMAND_WAIT_MS;
   }
 
   private environment?: Environment;
@@ -291,6 +220,7 @@ export class BackgroundManager implements BackgroundSpawner {
     this.environment = runtime.environment;
     this.environments = runtime.environments ?? [];
     this.steer = runtime.steer;
+    this.inboxes = runtime.inboxFor;
     this.events = runtime.events;
     this.sessionId = runtime.sessionId ?? "";
     this.address = runtime.address ?? "main";
@@ -325,7 +255,9 @@ export class BackgroundManager implements BackgroundSpawner {
     // durable registry, not the prior session's already-loaded ghosts.
     this.ghosts.clear();
     if (this.persistence === undefined) return;
-    for (const task of await this.persistence.listTasks()) {
+    const records = this.remoteOnly && this.persistence.listPending
+      ? await this.persistence.listPending() : await this.persistence.listTasks();
+    for (const task of records) {
       if (this.tasks.has(task.taskId)) continue;
       this.ghosts.set(task.taskId, task);
     }
@@ -341,7 +273,7 @@ export class BackgroundManager implements BackgroundSpawner {
     const lost: BackgroundTaskInfo[] = [];
     for (const [id, task] of this.ghosts) {
       if (!isPersistedTaskTerminal(task.status)) {
-        if (await this.restoreCommand(task)) continue;
+        if (await this.restoreTask(task)) continue;
         const updated: PersistedTask = {
           ...task,
           status: "lost",
@@ -386,230 +318,61 @@ export class BackgroundManager implements BackgroundSpawner {
 
   // ── Attach / detach (foreground ↔ background) ─────────────────────────────────
 
-  registerDetachable(toolCallId: string): AbortSignal {
-    let controller = this.detachControllers.get(toolCallId);
-    if (controller === undefined) {
-      controller = new AbortController();
-      this.detachControllers.set(toolCallId, controller);
-    }
-    return controller.signal;
+  get outputStore(): SessionStore | undefined { return this.store; }
+
+  get localTaskHost(): LocalTaskHost | undefined { return this.remoteOnly ? undefined : this; }
+
+  offerDetach(id: string, executionId: string, offer: DetachOffer): () => void {
+    const calls = this.offers.get(id) ?? new Map<string, DetachOffer>();
+    calls.set(executionId, offer);
+    this.offers.set(id, calls);
+    return () => {
+      if (calls.delete(executionId) && !calls.size) this.offers.delete(id);
+    };
   }
 
-  unregisterDetachable(toolCallId: string): void {
-    this.detachControllers.delete(toolCallId);
-  }
-
-  detach(toolCallId: string): boolean {
-    const controller = this.detachControllers.get(toolCallId);
-    if (controller === undefined) return false;
-    controller.abort();
-    return true;
-  }
-
-  async runCommandAttached(
-    start: CommandStarter,
-    command: string,
-    description: string,
-    options: AttachedRunOptions,
-  ): Promise<AttachedOutcome> {
-    const task = new CommandBackgroundTask(start, command, description, {
-      logPath: options.logPath,
-      environment: options.environment,
-      parentAddress: options.parentAddress,
-      toolCallId: options.toolCallId,
-    });
-    return this.runAttached(task, {
-      foregroundSignal: options.foregroundSignal,
-      detachSignal: options.detachSignal,
-      foregroundTimeoutMs: options.foregroundTimeoutMs,
-      onForegroundTimeout: options.onForegroundTimeout,
-      onLive: options.onLive,
-      onDetachable: options.onDetachable,
-      getExitCode: () => task.exitCode,
-      stopUnconfirmed: () => task.stopUnconfirmed,
-    });
-  }
-
-  /**
-   * Drive a task attached to the foreground, racing its settlement against a detach trigger.
-   * Owns the ONE controller both phases use: while attached it is bridged from
-   * `foregroundSignal` (abort → kill) and an optional foreground timeout; on detach the bridge
-   * is dropped (so the turn ending can't kill the now-background process) and the SAME
-   * controller is handed to the manager so BackgroundStop still works.
-   */
-  private async runAttached(
-    task: BackgroundTask,
-    opts: {
-      readonly foregroundSignal: AbortSignal;
-      readonly detachSignal?: AbortSignal;
-      readonly foregroundTimeoutMs?: number;
-      readonly onForegroundTimeout?: "kill" | "detach";
-      readonly onLive?: (chunk: string) => void;
-      readonly onDetachable?: () => void;
-      readonly getExitCode?: () => number | null;
-      readonly stopUnconfirmed?: () => boolean;
-    },
-  ): Promise<AttachedOutcome> {
-    // BackgroundManager's attached driver always requires canonical durable output, even when
-    // a low-level caller omitted the detach routing signal. Validate before starting so the
-    // optional routing seam can never silently reintroduce a pipe-only manager path.
-    this.assertDurableOutput(task);
-    const controller = new AbortController();
-    const sink = new SwappableSink(controller.signal);
-
-    let detached = false;
-    let cause: "timeout" | "aborted" | undefined;
-
-    let resolveSettled!: (settlement: BackgroundTaskSettlement) => void;
-    const settledP = new Promise<BackgroundTaskSettlement>((resolve) => {
-      resolveSettled = resolve;
-    });
-    type Detached = Extract<AttachedOutcome, { kind: "detached" }>;
-    let resolveDetached!: (detached: Detached) => void;
-    const detachedP = new Promise<Detached>((resolve) => {
-      resolveDetached = resolve;
-    });
-
-    // A file-backed task pushes nothing (its output never enters this process), so the live
-    // echo comes from reading the file. The poll exists ONLY while someone is watching: it
-    // starts because `onLive` was supplied, and stops the moment the run detaches or settles.
-    // Nobody watching → not a single read, which is the whole reason the file is the store.
-    const unsubscribeOutput = task instanceof CommandBackgroundTask
-      ? task.subscribeOutput(chunk => { if (!detached) opts.onLive?.(chunk); }) : undefined;
-    sink.setDownstream({
-      settle: async (settlement) => {
-        // Final read first: the command may have written between the last tick and its exit.
-        resolveSettled(settlement);
-        return true;
+  /** Capacity is reserved before any asynchronous log preparation. No task is
+   * visible to listeners until the same controller and output have an owner. */
+  reserveTask(): ReturnType<LocalTaskHost["reserveTask"]> {
+    if (this.remoteOnly || !this.hasCapacity()) return undefined;
+    this.reservations++;
+    let active = true;
+    const release = () => {
+      if (active) this.reservations--;
+      active = false;
+    };
+    return {
+      release,
+      install: (task, adoption) => {
+        if (!active) throw new Error("Expired task reservation");
+        release();
+        return this.install(task, undefined, adoption);
       },
-    });
-
-    // Aborting IS the whole stop protocol: a command task forwards the signal to `environment.run`,
-    // where SIGTERM → grace → SIGKILL escalation lives (the layer that can actually kill).
-    const kill = (why: "timeout" | "aborted"): void => {
-      if (cause === undefined) cause = why;
-      controller.abort();
     };
-    const onForegroundAbort = (): void => kill("aborted");
-    if (opts.foregroundSignal.aborted) kill("aborted");
-    else opts.foregroundSignal.addEventListener("abort", onForegroundAbort);
-    const onTimeout = (): void => {
-      // Already being stopped: there is nothing left to keep running in the background.
-      if (opts.onForegroundTimeout === "detach" && cause === undefined) detachAs("timeout");
-      else kill("timeout");
-    };
-    const timeoutTimer =
-      opts.foregroundTimeoutMs !== undefined ? setTimeout(onTimeout, opts.foregroundTimeoutMs) : undefined;
-
-    // Start the task. Its output already goes to its durable location; the sink owns only stop
-    // and settlement. On an error before settle, synthesize one so `settledP` always resolves.
-    const startPromise = Promise.resolve()
-      .then(() => task.start(sink))
-      .catch(async (error: unknown) => {
-        const aborted = controller.signal.aborted;
-        await sink.settle({
-          status: aborted ? "killed" : "failed",
-          stopReason: aborted ? undefined : errorMessage(error),
-        });
-      });
-
-    // "Long enough to be worth offering." A command that returns in milliseconds never makes
-    // the UI flash a "move to background" affordance the user could not have acted on; one
-    // that is still going after this gets the offer, and only then. Mirrors the threshold a
-    // progress indicator appears at, because it answers the same question: is this run slow?
-    const detachableTimer =
-      opts.detachSignal !== undefined && opts.onDetachable !== undefined
-        ? setTimeout(() => {
-            if (!detached) opts.onDetachable?.();
-          }, DETACHABLE_AFTER_MS)
-        : undefined;
-    if (detachableTimer !== undefined && typeof detachableTimer.unref === "function") detachableTimer.unref();
-
-    const detachAs = (reason: Detached["reason"]): void => {
-      if (detached) return;
-      detached = true;
-      // The watcher is gone; the task keeps running and its file keeps growing, but nobody
-      // is looking, so nobody reads. Whoever wants it reads the file on demand instead.
-      unsubscribeOutput?.();
-      if (task instanceof CommandBackgroundTask) void task.disconnectOutput();
-      opts.foregroundSignal.removeEventListener("abort", onForegroundAbort);
-      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
-      const taskId = this.adoptRunning(task, controller, sink, startPromise);
-      resolveDetached({ kind: "detached", taskId, reason });
-    };
-    const onDetach = (): void => detachAs("requested");
-    if (opts.detachSignal !== undefined) {
-      if (opts.detachSignal.aborted) onDetach();
-      else opts.detachSignal.addEventListener("abort", onDetach, { once: true });
-    }
-
-    try {
-      const outcome = await Promise.race([
-        settledP.then((settlement) => ({ settlement }) as const),
-        detachedP,
-      ]);
-      if ("taskId" in outcome) return outcome;
-      let status: AttachedSettleStatus = outcome.settlement.status === "paused" ? "failed" : outcome.settlement.status;
-      // A stop the backend could not confirm settles the TASK as failed; to the foreground caller
-      // it is still the timeout or interrupt it asked for, flagged as possibly still running.
-      const stillRunning = cause !== undefined && opts.stopUnconfirmed?.() === true;
-      if (stillRunning) status = "killed";
-      // The task reports a plain "killed" on abort; distinguish a foreground timeout.
-      if (status === "killed" && cause === "timeout") status = "timed_out";
-      return { kind: "settled", status, exitCode: opts.getExitCode?.() ?? null, ...(stillRunning ? { stillRunning: true } : {}) };
-    } finally {
-      unsubscribeOutput?.();
-      if (task instanceof CommandBackgroundTask) void task.disconnectOutput();
-      if (detachableTimer !== undefined) clearTimeout(detachableTimer);
-      opts.foregroundSignal.removeEventListener("abort", onForegroundAbort);
-      opts.detachSignal?.removeEventListener("abort", onDetach);
-      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
-    }
   }
 
-  /**
-   * Adopt an already-running task (started by `runAttached`) into the managed set, reusing its
-   * existing abort controller and swapping the sink downstream to this manager. Does NOT call
-   * `task.start` (already running) and intentionally bypasses the running-task cap: detaching
-   * promotes work that is already executing, it does not start new work.
-   */
-  private adoptRunning(
-    task: BackgroundTask,
-    controller: AbortController,
-    sink: SwappableSink,
-    lifecyclePromise: Promise<void>,
-  ): string {
-    this.assertDurableOutput(task);
-    const taskId = generateTaskId(task.idPrefix);
-    const entry: ManagedTask = {
-      taskId,
-      task,
-      status: "running",
-      startedAt: this.now(),
-      endedAt: null,
-      waiters: [],
-      terminalFired: false,
-      revision: 0,
-      abortController: controller,
-      lifecyclePromise,
-    };
-    this.tasks.set(taskId, entry);
-    // Hand the still-running task's eventual settlement to this manager entry. Its output
-    // continues writing to the same durable location it had while attached.
-    sink.setDownstream({
-      update: () => this.persistLive(entry),
-      settle: (settlement) => this.settleTask(entry, settlement),
-    });
-    this.emitStarted(this.toInfo(entry));
-    void this.persistLive(entry);
-    this.watchForStall(entry);
-    return taskId;
+  /** The execution id prevents an old UI action affecting a later call with a reused id. */
+  async requestDetach(toolCallId: string, executionId: string): Promise<DetachResult> {
+    const offer = this.offers.get(toolCallId)?.get(executionId);
+    if (!offer) return { moved: false, reason: "unavailable" };
+    try { return await offer.request(); }
+    catch { return { moved: false, reason: "failed" }; }
   }
 
   registerTask(task: BackgroundTask, restored?: PersistedTask): string {
+    return this.install(task, restored);
+  }
+
+  private install(
+    task: BackgroundTask,
+    restored?: PersistedTask,
+    adoption?: TaskAdoption,
+  ): string {
+    if (this.remoteOnly && task.kind !== "mcp") throw new Error("Local background execution is disabled");
     this.assertDurableOutput(task);
     if (!restored) this.assertCanRegister();
     const taskId = restored?.taskId ?? generateTaskId(task.idPrefix);
+    task.onRegistered?.(taskId);
     const entry: ManagedTask = {
       taskId,
       task,
@@ -619,10 +382,14 @@ export class BackgroundManager implements BackgroundSpawner {
       waiters: [],
       terminalFired: false,
       revision: restored?.revision ?? 0,
-      abortController: new AbortController(),
+      abortController: adoption?.owner ?? new AbortController(),
+      outputStatus: adoption?.outputStatus,
+      outputRef: restored?.outputRef ?? taskOutputRef(task.outputLocation),
       lifecyclePromise: Promise.resolve(),
     };
     this.tasks.set(taskId, entry);
+
+    adoption?.commit(taskId);
 
     // Persist the origin + stable task id BEFORE starting user work. If the process dies after
     // start but before the spawn ack reaches conversation history, cold recovery can still map
@@ -664,13 +431,79 @@ export class BackgroundManager implements BackgroundSpawner {
     entry.stopStallWatch = startStallWatchdog(location, (tail) => this.steerStalled(entry, tail), this.stallDetection);
   }
 
+  /** The inbox a task's news goes to, and whether that is still the frame that started it. */
+  private inboxOf(task: { readonly parentAddress?: string | undefined }): { readonly steer: SteerBus; readonly adoptedFrom?: string } | undefined {
+    const owner = task.parentAddress;
+    const inbox = owner === undefined ? undefined : this.inboxes?.(owner);
+    if (inbox === undefined) return this.steer === undefined ? undefined : { steer: this.steer };
+    // Only a subagent's address has a parent segment; a root frame's is flat, handoff or not.
+    return inbox.address === owner || !owner!.includes("/")
+      ? { steer: inbox.steer }
+      : { steer: inbox.steer, adoptedFrom: owner!.slice(owner!.lastIndexOf("/") + 1) };
+  }
+
+  /** File a settle notice. A frame that did not start the task is told who did. */
+  private steerSettled(info: BackgroundTaskInfo, summary: string): void {
+    const inbox = this.inboxOf(info);
+    if (inbox === undefined) return;
+    const text = inbox.adoptedFrom === undefined ? summary : `${summary}\n(Started by subagent ${inbox.adoptedFrom}, which has already finished.)`;
+    // The rendered tag is the durable settle record (journaled next turn); the identity
+    // attrs are what the subagent/workflow folds match on.
+    inbox.steer.steer(text, {
+      kind: "background_done",
+      taskId: info.taskId,
+      summary: text,
+      ...(info.toolCallId !== undefined ? { toolCallId: info.toolCallId } : {}),
+      ...settleIdentity(info),
+    });
+    this.stampNotificationQueued(info.taskId);
+  }
+
+  /**
+   * Hold a subagent that is about to finish while work it started is still running.
+   *
+   * A main conversation can stop and be woken by the notice; a subagent that stops is gone, and
+   * its last words ("waiting for the tests") become its answer. So wait for the notice here, and
+   * answer whether the frame has something new to read.
+   *
+   * Agents, workflows, programs and questions always end, so they are waited for without a limit
+   * of their own (the subagent's deadline still applies). A command may be a server that never
+   * does, so commands get `COMMAND_WAIT_MS`. A monitor is an event stream and is not waited for.
+   */
+  async holdForOwnedTasks(address: string, signal: AbortSignal): Promise<boolean> {
+    const inbox = this.inboxes?.(address);
+    if (inbox === undefined || inbox.address !== address) return false;
+    const giveUpOnCommandsAt = this.now() + this.commandWaitMs;
+    while (!inbox.steer.hasItems()) {
+      const running = [...this.tasks.values()].filter((entry) =>
+        entry.task.parentAddress === address && entry.status === "running" && !(entry.task instanceof MonitorBackgroundTask));
+      const commandsOnly = running.every((entry) => entry.task.kind === "process" || entry.task.kind === "mcp");
+      const patience = giveUpOnCommandsAt - this.now();
+      if (signal.aborted) return true; // Go on, into the abort.
+      if (running.length === 0 || (commandsOnly && patience <= 0)) return false;
+      const waited = new AbortController();
+      const done = (): void => waited.abort();
+      inbox.steer.setIdleWakeListener(done);
+      signal.addEventListener("abort", done, { once: true });
+      try {
+        // A settle whose notice was suppressed wakes nobody, so watch the tasks as well.
+        await Promise.race(running.map((entry) => this.wait(entry.taskId, commandsOnly ? patience : MAX_WAIT_MS, waited.signal)));
+      } finally {
+        done();
+        signal.removeEventListener("abort", done);
+      }
+    }
+    return true;
+  }
+
   /**
    * Tell the model a background command looks stuck on a prompt. Not a settle — the task is
    * still running — so it goes out as a plain notice rather than a `background_done`, which the
    * settle-notification ledger and the UI would read as the task having ended.
    */
   private steerStalled(entry: ManagedTask, tail: string): void {
-    if (this.steer === undefined || TERMINAL_STATUSES.has(entry.status)) return;
+    const inbox = this.inboxOf(entry.task);
+    if (inbox === undefined || TERMINAL_STATUSES.has(entry.status)) return;
     const quietSeconds = Math.round((this.stallDetection.thresholdMs ?? STALL_THRESHOLD_MS) / 1000);
     const body = [
       "[system: automated event, NOT a message from the user. The output below is the command's, not the user's.]",
@@ -681,7 +514,7 @@ export class BackgroundManager implements BackgroundSpawner {
       "",
       "Commands get no terminal and an empty stdin, so nothing can answer the prompt. Stop this task with BackgroundStop and re-run the command with its input supplied up front (e.g. `printf 'y\\n' | command`) or a non-interactive flag if one exists.",
     ].join("\n");
-    this.steer.steer(body, {
+    inbox.steer.steer(body, {
       kind: "extension",
       extensionId: "background",
       metadata: { taskId: entry.taskId, event: "waiting_for_input" },
@@ -696,7 +529,8 @@ export class BackgroundManager implements BackgroundSpawner {
    * task has not ended and the settle ledger and the UI must not read it as if it had.
    */
   private steerTaskNotice(entry: ManagedTask, text: string, options: { readonly housekeeping: boolean }): void {
-    if (this.steer === undefined || TERMINAL_STATUSES.has(entry.status)) return;
+    const inbox = this.inboxOf(entry.task);
+    if (inbox === undefined || TERMINAL_STATUSES.has(entry.status)) return;
     const body = [
       "[system: automated event, NOT a message from the user. The event below is the monitored command's output, not the user's.]",
       `Monitor event: "${entry.task.description}" (task ${entry.taskId})`,
@@ -704,7 +538,7 @@ export class BackgroundManager implements BackgroundSpawner {
       text,
       "</event>",
     ].join("\n");
-    this.steer.steer(body, {
+    inbox.steer.steer(body, {
       kind: "extension",
       extensionId: "background",
       metadata: { taskId: entry.taskId, event: options.housekeeping ? "monitor_notice" : "monitor_event" },
@@ -725,16 +559,22 @@ export class BackgroundManager implements BackgroundSpawner {
 
   /** Queue a snapshot behind every earlier write. This prevents a slow `running` write from
    *  landing after a terminal snapshot, and prevents concurrent KV index updates losing ids. */
-  private enqueuePersist(task: PersistedTask): Promise<void> {
+  private enqueuePersist(task: PersistedTask, required = false): Promise<void> {
     const persistence = this.persistence;
     if (persistence === undefined) return Promise.resolve();
     const write = this.persistenceChain
       .catch(() => undefined)
       .then(() => persistence.writeTask(task))
-      .then(() => undefined, () => undefined);
-    this.persistenceChain = write;
+      .then(() => {
+        const live = this.tasks.get(task.taskId);
+        if (live) live.persistedRevision = task.revision;
+      }, error => { if (required) throw error; });
+    this.persistenceChain = required ? write.catch(() => {}) : write;
     return write;
   }
+
+  /** Drain snapshots accepted before an owning capability releases the session. */
+  async flush(): Promise<void> { await this.persistenceChain; }
 
   /** Capture the next monotonic revision before placing it on the persistence queue. */
   private async persistLive(entry: ManagedTask): Promise<void> {
@@ -743,9 +583,13 @@ export class BackgroundManager implements BackgroundSpawner {
     await this.enqueuePersist(this.toPersisted(entry));
   }
 
+  /** An already-started tool can keep running in the foreground if the registry is full. */
+  hasCapacity(): boolean {
+    return this.maxRunningTasks === undefined || this.activeTaskCount() + this.reservations < this.maxRunningTasks;
+  }
+
   private assertCanRegister(): void {
-    if (this.maxRunningTasks === undefined) return;
-    if (this.activeTaskCount() < this.maxRunningTasks) return;
+    if (this.hasCapacity()) return;
     throw new Error("Too many background tasks are already running.");
   }
 
@@ -757,18 +601,57 @@ export class BackgroundManager implements BackgroundSpawner {
       (task.kind === "process" && kind === "file") ||
       (task.kind === "agent" && kind === "conversation") ||
       (task.kind === "workflow" && kind === "workflow-run") ||
-      (task.kind === "code" && kind === "file") ||
+      (task.kind === "code" && kind === "code-run") ||
+      (task.kind === "mcp" && (kind === "store" || kind === undefined)) ||
       (task.kind === "question" && kind === undefined);
     if (!valid) {
       throw new Error(`Background ${task.kind} tasks require their canonical durable output location.`);
     }
-    if ((kind === "conversation" || kind === "workflow-run") && this.store === undefined) {
+    if ((kind === "conversation" || kind === "workflow-run" || kind === "code-run") && this.store === undefined) {
       throw new Error(`Background ${task.kind} tasks require an attached durable session store.`);
     }
   }
 
+  /** Only this narrow interface is handed to server tools. */
+  get remoteSpawner(): BackgroundSpawner | undefined {
+    const environment = this.environment;
+    if (!environment?.commands.durable || !this.persistence || !outputEnvironmentId(environment)) return;
+    return {
+      spawnCommand() { throw new Error("Local commands are disabled"); },
+      submitCommand: async (target, command, cwd, path, parentAddress, toolCallId) => {
+        if (target !== environment || !target.commands.durable) throw new Error("Durable commands unavailable on this environment");
+        this.assertCanRegister();
+        const taskId = generateTaskId("bash");
+        const sandboxId = target.sandbox.id;
+        const outputRef = taskOutputRef({ kind: "file", environment: target, path });
+        if (outputRef?.kind !== "file" || !outputRef.environmentId) throw new Error("Missing durable output environment identity");
+        const task: PersistedTask = {
+          taskId, command, description: "bash: " + command.slice(0, 50), parentAddress, toolCallId,
+          kind: "process", status: "running", startedAt: this.now(), endedAt: null, exitCode: null,
+          schemaVersion: 2, revision: 1, outputRef,
+        };
+        this.ghosts.set(taskId, task);
+        let handle;
+        try {
+          handle = await target.commands.start(command, { cwd, outputFile: path, retainOutput: false });
+          const record = { ...task, process: { sandboxId, pid: handle.pid } };
+          this.ghosts.set(taskId, record);
+          await this.enqueuePersist(record, true);
+          await handle.disconnect();
+          this.emitStarted(publicTaskInfo(record));
+          return taskId;
+        } catch (error) {
+          await handle?.kill().catch(() => false);
+          this.ghosts.delete(taskId);
+          throw error;
+        }
+      },
+    };
+  }
+
   private activeTaskCount(): number {
     let count = 0;
+    if (this.remoteOnly) for (const task of this.ghosts.values()) if (!isPersistedTaskTerminal(task.status)) count++;
     for (const entry of this.tasks.values()) if (!TERMINAL_STATUSES.has(entry.status)) count++;
     return count;
   }
@@ -854,33 +737,31 @@ export class BackgroundManager implements BackgroundSpawner {
     this.environments = environments;
   }
 
-  /** Whether a live (non-terminal) process task runs on `environment`. */
+  /** A process or a code task must retain its output environment through the final drain. */
   hasLiveProcessOn(environment: Environment): boolean {
     for (const entry of this.tasks.values()) {
       if (TERMINAL_STATUSES.has(entry.status)) continue;
       const location = entry.task.outputLocation;
-      if (entry.task.kind === "process" && location?.kind === "file" && location.environment === environment) return true;
+      if (entry.task.executionEnvironment === environment || (location?.kind === "file" && location.environment === environment)) return true;
     }
     return false;
   }
 
-  /** The session environment a recorded process ran on, by its sandbox id. */
-  private environmentOfSandbox(sandboxId: string): Environment | undefined {
-    for (const environment of [this.environment, ...this.environments]) {
-      if (environment === undefined) continue;
-      try {
-        if (environment.sandbox.id === sandboxId) return environment;
-      } catch {
-        // an environment that cannot name its sandbox cannot own a recorded process
-      }
-    }
-    return undefined;
+  /** Resolve process control and output through the same uniquely identified environment.
+   * A sandbox id alone is shared by unrelated SSH connections. */
+  private recordedEnvironment(ref: Extract<NonNullable<BackgroundTaskInfo["outputRef"]>, { kind: "file" }>): Environment | undefined {
+    if (!ref.environmentId) return;
+    const matches = [...new Set([this.environment, ...this.environments])].filter(
+      (env): env is Environment => !!env && outputEnvironmentId(env) === ref.environmentId,
+    );
+    return matches.length === 1 ? matches[0] : undefined;
   }
 
   private async restoreCommand(record: PersistedTask): Promise<boolean> {
     if (record.kind !== 'process' || !record.process || record.outputRef?.kind !== 'file') return false;
-    const environment = this.environmentOfSandbox(record.process.sandboxId);
-    if (!environment) return false;
+    const environment = this.recordedEnvironment(record.outputRef);
+    if (!environment || environment.sandbox.id !== record.process.sandboxId) return false;
+    if (this.remoteOnly && (!environment.commands.durable || record.monitor)) return false;
     const { pid } = record.process;
     const path = record.outputRef.path;
     const processes = await environment.commands.list().catch(() => []);
@@ -899,6 +780,7 @@ export class BackgroundManager implements BackgroundSpawner {
       }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false; }
     if (!matches) return false;
+    if (this.remoteOnly) return true;
     try {
       const handle = await environment.commands.connect(pid, { retainOutput: false });
       const task = new CommandBackgroundTask(async ({ signal, onStart }) => {
@@ -918,6 +800,44 @@ export class BackgroundManager implements BackgroundSpawner {
     } catch { return false; }
   }
 
+  /** Ask running tasks to recheck external state. Repeated requests may coalesce. */
+  requestRefresh(): void {
+    for (const entry of this.tasks.values()) {
+      if (entry.status === "running") entry.task.requestRefresh?.();
+    }
+  }
+
+  get refreshing(): boolean {
+    for (const entry of this.tasks.values()) {
+      if (entry.task.refreshing && !entry.terminalFired) return true;
+    }
+    return false;
+  }
+
+  /** A task must support resumption and have its latest snapshot committed before unload. */
+  holdsSession(): boolean {
+    for (const entry of this.tasks.values()) {
+      if (entry.terminalFired) continue;
+      if (entry.status !== "running" || !entry.task.canReleaseSession?.() ||
+          entry.persistedRevision !== entry.revision) return true;
+    }
+    return false;
+  }
+
+  /** Newest first. Historical records are read on demand and never added to the live set. */
+  async history(limit = 20, before?: number): Promise<{ data: readonly BackgroundTaskInfo[]; next?: number }> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
+        (before !== undefined && (!Number.isSafeInteger(before) || before < 0))) throw new Error("Invalid task page");
+    await this.flush();
+    if (this.persistence?.history) {
+      const page = await this.persistence.history(limit, before);
+      return { ...page, data: page.data.map(publicTaskInfo) };
+    }
+    const tasks = this.list(false);
+    const start = before ?? 0;
+    return { data: tasks.slice(start, start + limit), ...(start + limit < tasks.length ? { next: start + limit } : {}) };
+  }
+
   list(activeOnly = true, limit?: number): BackgroundTaskInfo[] {
     const result: BackgroundTaskInfo[] = [];
     for (const entry of this.tasks.values()) {
@@ -931,8 +851,9 @@ export class BackgroundManager implements BackgroundSpawner {
     }
     // Ghosts are all terminal (loaded from a prior process, then reconciled), so they only
     // surface when the caller wants terminal tasks too. Skip any now driven live.
-    if (!activeOnly) {
+    if (!activeOnly || this.remoteOnly) {
       for (const [id, task] of this.ghosts) {
+        if (activeOnly && isPersistedTaskTerminal(task.status)) continue;
         if (this.tasks.has(id)) continue;
         result.push(publicTaskInfo(task));
         if (limit !== undefined && result.length >= limit) return result;
@@ -941,127 +862,58 @@ export class BackgroundManager implements BackgroundSpawner {
     return result;
   }
 
-  /**
-   * A bounded WINDOW onto a task's output, plus the truth about how much it is a window of.
-   * Never the whole thing: `sizeBytes` says how much exists, `truncated` admits the
-   * rest was dropped, and the location says where the complete record lives.
-   *
-   * Dispatch is on WHERE the output lives, not on what kind of task produced it — a file gets
-   * a byte window and a shard gets its durable record reduced to a useful preview. A question
-   * has no output location — its answer rides on the task record itself — so it is served
-   * from there: the settle notification truncates a long answer and points here for the rest.
-   */
-  async readOutput(taskId: string, maxBytes = MAX_OUTPUT_BYTES): Promise<BackgroundTaskOutputSnapshot> {
+  /** Bind once to the session and original environment. Every cursor belongs to this source. */
+  async outputSource(taskId: string): Promise<TaskOutputSource> {
     const entry = this.tasks.get(taskId);
-    // A ghost (loaded from a prior process) has no live entry but may still name a location —
-    // a log file outlives the process that wrote it, and so does a shard.
-    if (entry === undefined) return await this.ghostOutputSnapshot(taskId, maxBytes);
+    const info = this.getTask(taskId) ?? await this.persistence?.readTask(taskId);
+    const ref = info?.outputRef;
+    const track = (source: TaskOutputSource) => observable(source, () => this.getTask(taskId)?.status === "running");
+    if (ref?.kind === "file") {
+      const location = entry ? this.liveOutputLocation(entry) : this.restoredFile(ref);
+      if (location?.kind !== "file") throw new Error("Task output file is unavailable");
+      return track(fileOutput(location, () => {
+        if (ref.environmentId && outputEnvironmentId(location.environment) !== ref.environmentId) {
+          throw new Error("The original task output environment is unavailable.");
+        }
+      }));
+    }
+    if (ref?.kind === "conversation" || ref?.kind === "workflow-run" || ref?.kind === "code-run") {
+      if (!this.store) throw new Error("Task output store is unavailable");
+      return track(ref.kind === "conversation"
+        ? conversationOutput(this.store, ref.address)
+        : recordOutput(this.store, ref.address, ref.kind === "code-run"));
+    }
+    return snapshotOutput(async () => {
+      const current = this.getTask(taskId) ?? info;
+      if (!current) return;
+      if (current.kind === "question") return current.answer;
+      return this.definitions.get(current.kind)?.readOutput?.(current);
+    });
+  }
+
+  async readOutput(taskId: string, maxBytes?: number): Promise<BackgroundTaskOutputSnapshot> {
+    return (await this.outputSource(taskId)).snapshot(maxBytes);
+  }
+
+  async readOutputDelta(taskId: string, cursor?: string, maxBytes?: number): Promise<BackgroundTaskOutputDelta> {
+    return (await this.outputSource(taskId)).read(cursor, maxBytes);
+  }
+
+  private liveOutputLocation(entry: ManagedTask): TaskOutputLocation | undefined {
     const location = entry.task.outputLocation;
-    if (location?.kind === "file") return await tailFileSnapshot(location, Math.max(0, Math.trunc(maxBytes)));
-    if (location?.kind === "conversation") return await this.conversationSnapshot(location.address, Math.max(0, Math.trunc(maxBytes)));
-    if (location?.kind === "workflow-run") return await this.workflowRunSnapshot(location.address, Math.max(0, Math.trunc(maxBytes)));
-    const info = this.toInfo(entry);
-    if (info.kind === "question" && info.answer !== undefined) return textSnapshot(info.answer, maxBytes);
-    return emptyOutputSnapshot();
+    const ref = entry.outputRef;
+    // A sandbox reference can be rebound to a different instance during restore.
+    if (location?.kind === "file" && ref?.kind === "file" && ref.environmentId &&
+        outputEnvironmentId(location.environment) !== ref.environmentId) {
+      throw new Error("The original task output environment is unavailable.");
+    }
+    return location;
   }
 
-  /**
-   * A sub-agent's output, read back from its own conversation shard.
-   *
-   * The shard is the record — the same one the projection folds for a UI — so this reads it
-   * rather than keeping a copy. It works on a RUNNING agent too: its messages are appended as
-   * the run proceeds, so the latest answer is whatever it has said so far, not a blank until
-   * the run settles.
-   */
-  private async conversationSnapshot(address: string, maxBytes: number): Promise<BackgroundTaskOutputSnapshot> {
-    const store = this.store;
-    if (store === undefined) return emptyOutputSnapshot();
-    try {
-      const records: AgentRecord[] = [];
-      for await (const record of store.readRecords({ address, fromCheckpoint: true })) records.push(record);
-      const { messages } = reduceHistory(records);
-      // The agent's answer is the last thing it said. Tool calls and their results are steps
-      // toward it, already in the shard for anyone who wants the whole trace.
-      return textSnapshot(lastAssistantText(messages), maxBytes);
-    } catch {
-      return emptyOutputSnapshot();
-    }
-  }
-
-  /**
-   * A workflow run, rendered from its journal.
-   *
-   * The journal is the run's whole story in append order — inputs, each agent starting and
-   * returning, the script's own `log()` lines, failures, and the outcome — so this reads it
-   * rather than keeping a parallel copy of the progress stream. It answers for a RUNNING run
-   * too: entries land as each step completes, so "where is it up to" is just the story so far.
-   */
-  private async workflowRunSnapshot(address: string, maxBytes: number): Promise<BackgroundTaskOutputSnapshot> {
-    const store = this.store;
-    if (store === undefined) return emptyOutputSnapshot();
-    try {
-      const lines: string[] = [];
-      for await (const record of store.readRecords({ address })) {
-        if (record.type !== "custom" || record.name !== WORKFLOW_JOURNAL_ENTRY) continue;
-        const line = renderWorkflowJournalEntry(record.data);
-        if (line !== undefined) lines.push(line);
-      }
-      // Cut at the BACK: a run reads forward from its first step.
-      return textSnapshot(lines.join("\n"), maxBytes);
-    } catch {
-      return emptyOutputSnapshot();
-    }
-  }
-
-  /** A task with no live entry: its location, if any, outlived the process that ran it. */
-  private async ghostOutputSnapshot(taskId: string, maxBytes: number): Promise<BackgroundTaskOutputSnapshot> {
-    const ghost = this.ghosts.get(taskId);
-    if (ghost === undefined) return emptyOutputSnapshot();
-    const limit = Math.max(0, Math.trunc(maxBytes));
-    if (ghost.outputRef?.kind === "conversation") {
-      return await this.conversationSnapshot(ghost.outputRef.address, limit);
-    }
-    if (ghost.outputRef?.kind === "workflow-run") {
-      return await this.workflowRunSnapshot(ghost.outputRef.address, limit);
-    }
-    // A question's answer is persisted on the task record itself, so it survives the process.
-    if (ghost.kind === "question" && ghost.answer !== undefined) return textSnapshot(ghost.answer, limit);
-    // A process ghost knows its output path but not the environment it lived on — the Environment is a
-    // live handle, not a serialisable one. The tool surfaces `output_path` for a `Read`.
-    return emptyOutputSnapshot();
-  }
-
-  /**
-   * Everything appended since `cursor`, for a viewer that is following along — the shape
-   * a live panel needs, and the one that keeps a tick costing what was WRITTEN rather than
-   * what the task has produced in total.
-   *
-   * Only file-backed tasks can serve it: their output has a stable byte offset because the
-   * file keeps everything. Anything else is not followable and the caller falls back to a
-   * snapshot — for a shard-backed agent the better live view is the SessionProjection, which
-   * folds the same records the UI already subscribes to.
-   */
-  async readOutputDelta(
-    taskId: string,
-    cursor: number,
-    maxBytes = MAX_OUTPUT_BYTES,
-  ): Promise<BackgroundTaskOutputDelta> {
-    const from = Math.max(0, Math.trunc(cursor));
-    const entry = this.tasks.get(taskId);
-    if (entry === undefined) return { content: "", nextCursor: from, followable: false };
-    const location = entry.task.outputLocation;
-    if (location?.kind !== "file") return { content: "", nextCursor: from, followable: false };
-    const file = location;
-    try {
-      const bytes = await file.environment.files.read(file.path, { range: { offset: from, length: Math.max(0, Math.trunc(maxBytes)) } });
-      // Leave a trailing partial sequence behind and advance the cursor only past what was
-      // decodable: the next tick re-reads those bytes and completes the character.
-      const whole = bytes.subarray(0, utf8AlignEnd(bytes));
-      return { content: whole.toString("utf-8"), nextCursor: from + whole.byteLength, followable: true };
-    } catch {
-      // Gone after cleanup or the Environment is temporarily unreachable.
-      return { content: "", nextCursor: from, followable: true };
-    }
+  private restoredFile(ref: Extract<NonNullable<BackgroundTaskInfo["outputRef"]>, { kind: "file" }>): TaskFileLocation {
+    const environment = this.recordedEnvironment(ref);
+    if (!environment) throw new Error("The original task output environment is unavailable or ambiguous.");
+    return { kind: "file", environment, path: ref.path };
   }
 
   async suppressTerminalNotification(taskId: string): Promise<void> {
@@ -1075,8 +927,8 @@ export class BackgroundManager implements BackgroundSpawner {
     if (!entry) {
       const record = this.ghosts.get(taskId);
       if (!record || record.kind !== 'process' || !record.process || record.outputRef?.kind !== 'file') return undefined;
-      const environment = this.environmentOfSandbox(record.process.sandboxId);
-      if (!environment) return undefined;
+      const environment = this.recordedEnvironment(record.outputRef);
+      if (!environment || environment.sandbox.id !== record.process.sandboxId) return undefined;
       if (isPersistedTaskTerminal(record.status) && record.status !== 'lost') return publicTaskInfo(record);
       const processes = await environment.commands.list();
       const pid = record.process.pid;
@@ -1182,6 +1034,7 @@ export class BackgroundManager implements BackgroundSpawner {
       }
       return false;
     }
+    if (entry.task.kind === "mcp" && !this.isTerminalNotificationSuppressed(entry.taskId)) entry.notificationQueuedAt = this.now();
     entry.status = settlement.status;
     entry.endedAt = this.now();
     entry.stopReason = settlement.stopReason ?? (settlement.status === "killed" ? entry.stopReason : undefined);
@@ -1207,19 +1060,8 @@ export class BackgroundManager implements BackgroundSpawner {
   }
 
   private steerTerminal(info: BackgroundTaskInfo): void {
-    if (this.steer === undefined) return;
     if (this.isTerminalNotificationSuppressed(info.taskId)) return;
-    const summary = buildTerminalSummary(info, { answer: this.answeredQuestionOutput(info) });
-    // The rendered tag is the durable settle record (journaled next turn); the identity
-    // attrs are what the subagent/workflow folds match on.
-    this.steer.steer(summary, {
-      kind: "background_done",
-      taskId: info.taskId,
-      summary,
-      ...(settleToolCallId(info) !== undefined ? { toolCallId: settleToolCallId(info) } : {}),
-      ...settleIdentity(info),
-    });
-    this.stampNotificationQueued(info.taskId);
+    this.steerSettled(info, buildTerminalSummary(info, { answer: this.answeredQuestionOutput(info) }));
   }
 
   /**
@@ -1285,11 +1127,8 @@ export class BackgroundManager implements BackgroundSpawner {
   /** Steer a lost notification for a task reconciled on reopen, so the model learns its
    *  background work died with the previous process (the journaled tag is the settle record). */
   private steerLost(info: BackgroundTaskInfo): void {
-    if (this.steer === undefined) return;
-    const summary = `${info.description} was running when the previous process exited; marked lost.`;
-    this.steer.steer(summary, { kind: "background_done", taskId: info.taskId, summary, ...settleIdentity(info) });
     // A lost-notice can itself be lost — the ledger covers it on the same terms.
-    this.stampNotificationQueued(info.taskId);
+    this.steerSettled(info, `${info.description} was running when the previous process exited; marked lost.`);
   }
 
   /**
@@ -1301,20 +1140,17 @@ export class BackgroundManager implements BackgroundSpawner {
    * from the task record itself.
    */
   private steerUnconfirmed(task: PersistedTask): void {
-    if (this.steer === undefined) return;
     const answer = task.kind === "question" && task.status === "completed" ? task.answer : undefined;
     // The notice itself carries an answer or a result (they were persisted with the record), and
     // a log file outlives the process that wrote it. Nothing else survives to be told about.
     const readable =
       answer !== undefined ||
       task.outputRef?.kind === "file" ||
-      ((task.kind === "agent" || task.kind === "workflow") && task.result !== undefined);
+      ((task.kind === "agent" || task.kind === "workflow" || task.kind === "mcp") && task.result !== undefined);
     const note = readable
       ? "(Settled in an earlier process; its output is still available.)"
       : "(Settled in an earlier process; its output was not recorded.)";
-    const summary = `${buildTerminalSummary(task, { outputReadable: readable, answer })}\n${note}`;
-    this.steer.steer(summary, { kind: "background_done", taskId: task.taskId, summary, ...settleIdentity(task) });
-    this.stampNotificationQueued(task.taskId);
+    this.steerSettled(task, `${buildTerminalSummary(task, { outputReadable: readable, answer })}\n${note}`);
   }
 
   private emitStarted(info: BackgroundTaskInfo): void {
@@ -1326,7 +1162,7 @@ export class BackgroundManager implements BackgroundSpawner {
   }
 
   private toInfo(entry: ManagedTask): BackgroundTaskInfo {
-    const outputRef = taskOutputRef(entry.task.outputLocation);
+    const { outputRef } = entry;
     const base: BackgroundTaskInfoBase = {
       taskId: entry.taskId,
       ...(entry.task.parentAddress !== undefined ? { parentAddress: entry.task.parentAddress } : {}),
@@ -1339,17 +1175,13 @@ export class BackgroundManager implements BackgroundSpawner {
       terminalNotificationSuppressed: entry.terminalNotificationSuppressed,
       timeoutMs: entry.task.timeoutMs,
       ...(outputRef !== undefined ? { outputRef } : {}),
+      ...(entry.outputStatus?.incomplete ? { outputIncomplete: true } : {}),
     };
     return entry.task.toInfo(base);
   }
 }
 
 /** Identity + fine-grained status attrs for a settle notification, per task kind. */
-/** The tool call a task was spawned from, for the kinds that record one. */
-function settleToolCallId(info: BackgroundTaskInfo): string | undefined {
-  return info.toolCallId;
-}
-
 function settleIdentity(info: BackgroundTaskInfo): { agentId?: string; runId?: string; status?: string } {
   if (info.kind === "agent") {
     return { agentId: info.agentId, status: info.agentStatus ?? subagentStatusFromTask(info.status) };
@@ -1385,31 +1217,6 @@ interface TerminalSummaryOptions {
   readonly answer?: string;
 }
 
-/**
- * The settle notification. There is no tool to fetch a task's output afterwards — as in Claude
- * Code — so the notice carries whatever the model cannot reach on its own:
- *
- * - a command (and a code program) wrote its output to a file on the environment; the notice
- *   says how it ended and names the file, and the model `Read`s it, paging as it likes;
- * - a sub-agent's final answer and a workflow's report live in the session store, which no
- *   model tool reads, so they ride in `<result>` (a workflow's capped at 8000 characters, the
- *   rest saved to a file the cut names);
- * - a question's answer is the user's own words, held nowhere else, and rides whole.
- */
-/** The last thing the assistant said, which is a sub-agent's answer. Mirrors `finalText` in
- *  run-support, kept local so the capability does not depend on the agent layer. */
-function lastAssistantText(messages: readonly Message[]): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message?.role !== "assistant") continue;
-    return message.content
-      .filter((part): part is TextContent => part.type === "text")
-      .map((part) => part.text)
-      .join("");
-  }
-  return "";
-}
-
 function buildTerminalSummary(info: BackgroundTaskInfo, options: TerminalSummaryOptions = {}): string {
   if (isMonitorInfo(info)) return buildMonitorSummary(info);
   // Exit code is a process fact; the other kinds report their outcome through `status`.
@@ -1422,6 +1229,7 @@ function buildTerminalSummary(info: BackgroundTaskInfo, options: TerminalSummary
         : `${info.description} ${info.status}${exit}.`;
   const logPath = info.outputRef?.kind === "file" ? info.outputRef.path : undefined;
   const lines = [head];
+  if (info.outputIncomplete) lines.push("The output log is incomplete. Some output could not be saved.");
   if (logPath !== undefined) lines.push(`output_log: ${logPath}`);
 
   const answer = options.answer;
@@ -1430,7 +1238,8 @@ function buildTerminalSummary(info: BackgroundTaskInfo, options: TerminalSummary
     return lines.join("\n");
   }
 
-  const result = info.kind === "agent" || info.kind === "workflow" ? info.result : undefined;
+  if (info.outputRef?.kind === "code-run") lines.push(`Use BackgroundOutput with task_id ${info.taskId} for the full program output.`);
+  const result = info.kind === "agent" || info.kind === "workflow" || info.kind === "mcp" || info.kind === "code" ? info.result : undefined;
   if (result !== undefined) {
     // The result is the sub-agent's or the script's text, not ours: it must not be able to
     // close the tag it sits in.

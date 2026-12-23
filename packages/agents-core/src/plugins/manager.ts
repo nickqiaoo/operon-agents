@@ -215,7 +215,7 @@ export class PluginManager {
   }
 
   /**
-   * Shell hooks contributed by enabled plugins (PLUGIN_ROOT already expanded at parse time).
+   * User hooks contributed by enabled plugins (PLUGIN_ROOT already expanded at parse time).
    * Order is stable: plugins sorted by id, then hook declaration order within each plugin.
    */
   hookDefs(): readonly HookDef[] {

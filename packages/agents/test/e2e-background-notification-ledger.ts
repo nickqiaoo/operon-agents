@@ -68,7 +68,7 @@ async function confirmedSettleIsNotRedelivered(): Promise<void> {
     infrastructure: () => ({ sessionRepository: repo }),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const events: AgentEvent[] = [];
   session.onEvent((event) => events.push(event));
 
@@ -87,7 +87,7 @@ async function confirmedSettleIsNotRedelivered(): Promise<void> {
 
   await session.close();
 
-  const reopened = await harness.resumeSession(session.id);
+  const reopened = await harness.sessions.resume(session.id);
   const afterEvents: AgentEvent[] = [];
   reopened.onEvent((event) => afterEvents.push(event));
   await reopened.background?.reconcileSubagents() ?? [];
@@ -111,7 +111,7 @@ async function unconfirmedSettleIsRedelivered(): Promise<void> {
     infrastructure: () => ({ sessionRepository: repo }),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   await session.prompt("start it");
   const sessionId = session.id;
   await session.close();
@@ -138,7 +138,7 @@ async function unconfirmedSettleIsRedelivered(): Promise<void> {
     notificationQueuedAt: 3,
   } satisfies PersistedTask);
 
-  const reopened = await harness.resumeSession(sessionId);
+  const reopened = await harness.sessions.resume(sessionId);
   const events: AgentEvent[] = [];
   reopened.onEvent((event) => events.push(event));
   await reopened.background?.reconcileSubagents() ?? [];
@@ -165,7 +165,7 @@ async function unconfirmedSettleIsRedelivered(): Promise<void> {
   await reopened.close();
 
   // And it must not loop: a second reopen has nothing left to resend.
-  const twice = await harness.resumeSession(sessionId);
+  const twice = await harness.sessions.resume(sessionId);
   const againEvents: AgentEvent[] = [];
   twice.onEvent((event) => againEvents.push(event));
   await twice.background?.reconcileSubagents() ?? [];
@@ -193,7 +193,7 @@ async function unconfirmedProcessSettlePointsAtItsLog(): Promise<void> {
     infrastructure: () => ({ sessionRepository: repo }),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   await session.prompt("start it");
   const sessionId = session.id;
   await session.close();
@@ -213,7 +213,7 @@ async function unconfirmedProcessSettlePointsAtItsLog(): Promise<void> {
     notificationQueuedAt: 3,
   } satisfies PersistedTask);
 
-  const reopened = await harness.resumeSession(sessionId);
+  const reopened = await harness.sessions.resume(sessionId);
   const events: AgentEvent[] = [];
   reopened.onEvent((event) => events.push(event));
   await reopened.background?.reconcileSubagents() ?? [];
@@ -243,7 +243,7 @@ async function unstampedRecordsAreLeftAlone(): Promise<void> {
     infrastructure: () => ({ sessionRepository: repo }),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   await session.prompt("start it");
   const sessionId = session.id;
   await session.close();
@@ -263,7 +263,7 @@ async function unstampedRecordsAreLeftAlone(): Promise<void> {
     outputRef: { kind: "conversation", address: "main/agent_legacy" },
   } satisfies PersistedTask);
 
-  const reopened = await harness.resumeSession(sessionId);
+  const reopened = await harness.sessions.resume(sessionId);
   const events: AgentEvent[] = [];
   reopened.onEvent((event) => events.push(event));
   await reopened.background?.reconcileSubagents() ?? [];

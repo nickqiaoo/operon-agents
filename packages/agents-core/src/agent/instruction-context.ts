@@ -1,6 +1,10 @@
+import { NullEnvironment } from "../tool/environment-null.ts";
 import { dirname, join } from "pathe";
 import type { Environment } from "../tool/environment.ts";
 import { readTextFile } from "../tool/support/environment-ops.ts";
+
+/** A deployment may cache file contents. The frame still chooses its own paths and environment. */
+export type ProjectInstructions = boolean | ((environment: Environment, path: string, read: () => Promise<string>) => Promise<string>);
 
 const AGENTS_MD_MAX_CHARS = 32 * 1024;
 
@@ -31,6 +35,7 @@ export async function prepareSystemPromptContext(
   environment: Environment,
   now = formatSystemPromptDate(new Date()),
   cwd = environment.normpath(environment.getcwd()),
+  readProjectInstructions: ProjectInstructions = true,
 ): Promise<SystemPromptContext> {
   return {
     environmentName: environment.name,
@@ -40,7 +45,7 @@ export async function prepareSystemPromptContext(
     shell: `${environment.osInfo.shellName} (${environment.osInfo.shellPath})`,
     now,
     cwd,
-    agentsMd: await loadAgentsMd(environment, cwd),
+    agentsMd: readProjectInstructions && !(environment instanceof NullEnvironment) ? await loadAgentsMd(environment, cwd, readProjectInstructions) : "",
   };
 }
 
@@ -60,7 +65,10 @@ export class SystemPromptContextCache {
   private readonly sessionDate: string;
   private readonly entries = new Map<Environment, Map<string, CacheEntry>>();
 
-  constructor(createdAt = new Date()) {
+  private readonly readProjectInstructions: ProjectInstructions;
+
+  constructor(createdAt = new Date(), readProjectInstructions: ProjectInstructions = true) {
+    this.readProjectInstructions = readProjectInstructions;
     this.sessionDate = formatSystemPromptDate(createdAt);
   }
 
@@ -75,7 +83,7 @@ export class SystemPromptContextCache {
     const cached = byCwd.get(cwd);
     if (cached?.revision === revision) return cached.value;
 
-    const value = prepareSystemPromptContext(environment, this.sessionDate, cwd).catch((error: unknown) => {
+    const value = prepareSystemPromptContext(environment, this.sessionDate, cwd, this.readProjectInstructions).catch((error: unknown) => {
       if (byCwd?.get(cwd)?.value === value) byCwd.delete(cwd);
       throw error;
     });
@@ -91,13 +99,14 @@ export class SystemPromptContextCache {
 }
 
 /** Collect AGENTS.md from the user dir then filesystem root→cwd (nearest appended last). */
-async function loadAgentsMd(environment: Environment, cwd: string): Promise<string> {
+async function loadAgentsMd(environment: Environment, cwd: string, reader: ProjectInstructions): Promise<string> {
   const paths = agentsMdPaths(environment, cwd);
   // Reads are independent. Keep result order deterministic while avoiding a serial RPC walk on
   // remote environments.
   const files = await Promise.all(paths.map(async (path): Promise<{ path: string; text: string } | undefined> => {
     try {
-      const text = (await readTextFile(environment, path)).slice(0, AGENTS_MD_MAX_CHARS).trim();
+      const read = async () => (await readTextFile(environment, path)).slice(0, AGENTS_MD_MAX_CHARS).trim();
+      const text = await (typeof reader === "function" ? reader(environment, path, read) : read());
       return text.length > 0 ? { path, text } : undefined;
     } catch {
       return undefined;

@@ -16,12 +16,12 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHarness, LocalEnvironment, type McpServerConfig } from "operon-agents";
+import { createHarness, createServerHarness, LocalEnvironment, type McpServerConfig } from "operon-agents";
 import { createMcpServers, DiskSessionRepository, mcpServersCapability, type Capability, type HarnessInfrastructure } from "operon-agents/advanced";
 import { fauxAssistantMessage, registerFauxProvider } from "./faux.ts";
 import { SessionService } from "../src/server/session-service.ts";
 import { SessionWorker } from "../src/server/session-worker.ts";
-import { MemoryManagedSessionMetadataStore } from "../src/server/metadata.ts";
+import { MemoryManagedSessionStore } from "../src/server/metadata.ts";
 import { MemorySessionWork } from "../src/server/work-memory.ts";
 import type { ManagedAgentRegistry, ManagedEnvironmentRegistry, ManagedSessionContext } from "../src/server/registries.ts";
 
@@ -33,6 +33,7 @@ function check(label: string, ok: boolean): void {
 
 interface FixtureOptions {
   /** Return a per-session environment from the registry (the multi-tenant requirement). */
+  readonly fileless?: boolean;
   readonly perSessionEnvironment?: boolean;
   readonly parts?: Omit<HarnessInfrastructure, "sessionRepository">;
   readonly mcpServers?: Record<string, McpServerConfig>;
@@ -47,7 +48,7 @@ async function scenario(name: string, options: FixtureOptions) {
   const faux = registerFauxProvider();
   faux.setResponses([fauxAssistantMessage("hello", { stopReason: "stop" })]);
   const repository = new DiskSessionRepository(join(root, "sessions"));
-  const metadataStore = new MemoryManagedSessionMetadataStore();
+  const metadataStore = new MemoryManagedSessionStore();
   const environmentCalls: ManagedSessionContext[] = [];
   const agentCalls: ManagedSessionContext[] = [];
   const environments: ManagedEnvironmentRegistry = {
@@ -64,7 +65,10 @@ async function scenario(name: string, options: FixtureOptions) {
       return options.mcpServers !== undefined ? { config: { mcp: { servers: options.mcpServers } } } : {};
     },
   };
-  const harness = createHarness({
+  const harness = options.fileless ? await createServerHarness({
+    infrastructure: () => ({ sessionRepository: repository }),
+    ...faux.harnessModel(),
+  }) : createHarness({
     infrastructure: () => ({ sessionRepository: repository, ...(options.parts ?? {}) }),
     ...(options.session !== undefined ? { sessionCapabilities: options.session } : {}),
     ...faux.harnessModel(),
@@ -75,7 +79,6 @@ async function scenario(name: string, options: FixtureOptions) {
   const errors: string[] = [];
   const worker = new SessionWorker({
     harness,
-    repository,
     metadataStore,
     environments,
     agents,
@@ -113,13 +116,23 @@ async function main(): Promise<void> {
     check("identity: the environment registry is told on open, once", s.environmentCalls.length === 1 && tenantOf(s.environmentCalls[0], s.sessionId));
     check("identity: the agent registry is told on open", s.agentCalls.length === 1 && tenantOf(s.agentCalls[0], s.sessionId));
     // What an extension reaches for — the harness itself — opens nothing here: no lease, no tenant.
-    const before = (await s.harness.listSessions()).length;
+    const before = (await s.harness.sessions.list()).length;
     const unleased = (error: unknown): boolean => error instanceof Error && error.message.includes("without a lease");
     const environment = new LocalEnvironment(tmpdir());
-    check("lease: a session created outside the worker is refused", await s.harness.createSession({ bindings: { environment } }).then(() => false, unleased));
-    check("lease: and leaves no record behind", (await s.harness.listSessions()).length === before);
-    await s.harness.closeSession(s.sessionId);
-    check("lease: a managed session is not woken outside the worker either", await s.harness.resumeSession(s.sessionId, { bindings: { environment } }).then(() => false, unleased) && s.harness.getSession(s.sessionId) === undefined);
+    check("lease: a session created outside the worker is refused", await s.harness.sessions.create({ bindings: { environment } }).then(() => false, unleased));
+    check("lease: and leaves no record behind", (await s.harness.sessions.list()).length === before);
+    await s.harness.sessions.close(s.sessionId);
+    check("lease: cannot silently substitute a local executor on reopen",
+      await s.harness.sessions.resume(s.sessionId, { bindings: { environment } }).then(() => false,
+        error => error.name === "SessionDependencyMissingError" && error.missing.includes("subagentExecutor")));
+    check("lease: a managed session is not woken outside the worker either",
+      await s.harness.sessions.resume(s.sessionId, { bindings: { environment, subagentExecutor: false, mcpRuntime: {} } }).then(() => false, unleased) && s.harness.sessions.get(s.sessionId) === undefined);
+    await s.cleanup();
+  }
+
+  {
+    const s = await scenario("profile-fileless", { fileless: true });
+    check("fileless: a server worker can run without a filesystem", s.replied && s.errors.length === 0);
     await s.cleanup();
   }
 

@@ -1,3 +1,4 @@
+import { NullEnvironment } from "../../tool/environment-null.ts";
 import type { Capability } from "../capability.ts";
 import type { Environment } from "../../tool/environment.ts";
 import { SkillRegistry } from "./registry.ts";
@@ -113,14 +114,13 @@ export function skillsCapability(options: SkillsOptions = {}): Capability {
 
   return {
     name: "skills",
-    contract: "detachable",
     tools: [skillTool(registry, { sessionId: () => sessionId })],
     toolProviders: [flowSkillProvider(registry, options.flowExecutor)],
     injectors: [new SkillCatalogInjector(registry)],
     service,
     openSession: async (ctx) => {
       sessionId = ctx.sessionId;
-      if (options.scan !== false) await loadSkillRoots(ctx.environment, registry, options);
+      if (options.scan !== false && !(ctx.environment instanceof NullEnvironment)) await loadSkillRoots(ctx.environment, registry, options);
       service.attach({ sessionId: ctx.sessionId, events: ctx.events, steer: ctx.steer });
     },
   };

@@ -16,7 +16,7 @@
 import { strict as assert } from "node:assert";
 import { PgSessionWork } from "../src/server/work-pg.ts";
 import type { InboxEntry } from "../src/server/inbox.ts";
-import { PgManagedSessionMetadataStore } from "../src/server/metadata-pg.ts";
+import { PgManagedSessionStore } from "../src/server/metadata-pg.ts";
 
 interface WorkRow {
   session_id: string;
@@ -34,43 +34,44 @@ class FakeExecutor {
 
   async query(text: string, params: readonly unknown[] = []): Promise<{ rows: Array<Record<string, unknown>> }> {
     const sql = text.replace(/\s+/g, " ").trim();
-    const expired = (row: WorkRow): boolean => row.lease_until === null || row.lease_until < this.now;
+    const expired = (row: WorkRow): boolean => row.lease_until === null || row.lease_until <= this.now;
 
     // append (events + wake in one statement) and wake: wake the row, creating it if absent.
     // The event rows are not modelled here; e2e-pg-real.ts runs those statements for real.
-    if (sql.startsWith("WITH wake AS ( INSERT INTO session_work (session_id, woken) VALUES ($1, true)")
-      || sql.startsWith("INSERT INTO session_work (session_id, woken) VALUES ($1, true)")) {
+    if (sql.startsWith("WITH wake AS ( INSERT INTO managed_session_work (session_id, woken, execution_state)")
+      || sql.startsWith("INSERT INTO managed_session_work (session_id, woken) VALUES ($1, true)")) {
       const [id] = params as [string];
       const row = this.work.get(id);
       if (row === undefined) this.work.set(id, { session_id: id, woken: true, lease_owner: null, lease_until: null, fence: 0 });
       else row.woken = true;
-      return { rows: [] };
+      return { rows: [{ session_id: id }] };
     }
 
     // claim: one woken-or-abandoned row whose lease is free or expired.
-    if (sql.startsWith("UPDATE session_work SET lease_owner = $1, lease_until = now() + make_interval(secs => $2), fence = fence + 1, woken = false WHERE session_id = ( SELECT")) {
-      const [owner, secs] = params as [string, number];
+    if (sql.startsWith("UPDATE managed_session_work w SET lease_owner = $1, lease_until = floor(")) {
+      assert.match(sql, /ORDER BY lease_until ASC NULLS LAST/);
+      const [owner, ms] = params as [string, number];
       const row = [...this.work.values()]
         .filter((r) => (r.woken || r.lease_owner !== null) && expired(r))
-        .sort((a, b) => (a.lease_until ?? -Infinity) - (b.lease_until ?? -Infinity))[0];
+        .sort((a, b) => (a.lease_until ?? Infinity) - (b.lease_until ?? Infinity))[0];
       if (row === undefined) return { rows: [] };
       row.lease_owner = owner;
-      row.lease_until = this.now + secs * 1000;
+      row.lease_until = this.now + ms;
       row.fence += 1;
       row.woken = false;
       return { rows: [{ session_id: row.session_id, fence: row.fence }] };
     }
 
     // acquire: upsert, taking the row only if its lease is free or expired.
-    if (sql.startsWith("INSERT INTO session_work (session_id, lease_owner, lease_until, fence, woken)")) {
-      const [id, owner, secs] = params as [string, string, number];
+    if (sql.startsWith("INSERT INTO managed_session_work (session_id, lease_owner, lease_until, fence, woken)")) {
+      const [id, owner, ms] = params as [string, string, number];
       const row = this.work.get(id);
       if (row !== undefined && !expired(row)) return { rows: [] };
       const next: WorkRow = {
         session_id: id,
         woken: false,
         lease_owner: owner,
-        lease_until: this.now + secs * 1000,
+        lease_until: this.now + ms,
         fence: (row?.fence ?? 0) + 1,
       };
       this.work.set(id, next);
@@ -78,16 +79,16 @@ class FakeExecutor {
     }
 
     // renew: extend — only at this owner and fence, and only while unexpired. `woken` is untouched.
-    if (sql.startsWith("UPDATE session_work SET lease_until = now() + make_interval(secs => $3)")) {
-      const [id, owner, secs, fence] = params as [string, string, number, number];
+    if (sql.startsWith("UPDATE managed_session_work SET lease_until = floor(")) {
+      const [id, owner, ms, fence] = params as [string, string, number, number];
       const row = this.work.get(id);
       if (row === undefined || row.lease_owner !== owner || row.fence !== Number(fence) || expired(row)) return { rows: [] };
-      row.lease_until = this.now + secs * 1000;
+      row.lease_until = this.now + ms;
       return { rows: [{ "?column?": 1 }] };
     }
 
     // clearWake: the holder clears the wake before its last look.
-    if (sql.startsWith("UPDATE session_work SET woken = false WHERE session_id = $1 AND lease_owner = $2 AND fence = $3")) {
+    if (sql.startsWith("UPDATE managed_session_work SET woken = false WHERE session_id = $1 AND lease_owner = $2 AND fence = $3")) {
       const [id, owner, fence] = params as [string, string, number];
       const row = this.work.get(id);
       if (row !== undefined && row.lease_owner === owner && row.fence === Number(fence)) row.woken = false;
@@ -95,46 +96,32 @@ class FakeExecutor {
     }
 
     // release: clear the hold — only our own, at our fence. `woken` is left alone.
-    if (sql.startsWith("UPDATE session_work SET lease_owner = NULL, lease_until = NULL")) {
+    if (sql.startsWith("UPDATE managed_session_work SET settled_through =") && sql.includes("lease_owner = NULL, lease_until = NULL")) {
       const [id, owner, fence] = params as [string, string, number];
       const row = this.work.get(id);
-      if (row !== undefined && row.lease_owner === owner && row.fence === Number(fence)) {
+      if (row !== undefined && row.lease_owner === owner && row.fence === Number(fence) && !expired(row)) {
         row.lease_owner = null;
         row.lease_until = null;
+        return { rows: [{ "?column?": 1 }] };
       }
       return { rows: [] };
     }
 
-    if (sql.startsWith("SELECT 1 FROM session_work WHERE session_id = $1")) {
+    if (sql.startsWith("SELECT 1 FROM managed_session_work WHERE session_id = $1")) {
       const [id] = params as [string];
       const row = this.work.get(id);
       return { rows: row !== undefined && row.lease_until !== null && row.lease_until > this.now ? [{ "?column?": 1 }] : [] };
     }
 
-    if (sql.startsWith("SELECT document FROM managed_session_metadata")) {
-      const [id] = params as [string];
-      const doc = this.metadata.get(id);
-      return { rows: doc === undefined ? [] : [{ document: doc }] };
+    if (sql.startsWith("SELECT id, owner_key")) {
+      const row = this.metadata.get(String(params[0]));
+      return { rows: row ? [JSON.parse(row)] : [] };
     }
-    if (sql.startsWith("SELECT session_id, document FROM managed_session_metadata")) {
-      const [ids] = params as [string[]];
-      return {
-        rows: ids.flatMap((id) => {
-          const doc = this.metadata.get(id);
-          return doc === undefined ? [] : [{ session_id: id, document: doc }];
-        }),
-      };
-    }
-    if (sql.startsWith("INSERT INTO managed_session_metadata")) {
-      const [id, doc] = params as [string, string];
-      if (this.metadata.has(id)) return { rows: [] };
-      this.metadata.set(id, doc);
-      return { rows: [{ session_id: id }] };
-    }
-    if (sql.startsWith("DELETE FROM managed_session_metadata")) {
-      const [id] = params as [string];
-      this.metadata.delete(id);
-      return { rows: [] };
+    if (sql.startsWith("INSERT INTO managed_sessions")) {
+      const [id, owner_key, agent_id, agent_version, environment_id, title, metadata, created_at, updated_at] = params;
+      if (this.metadata.has(String(id))) return { rows: [] };
+      this.metadata.set(String(id), JSON.stringify({ id, owner_key, agent_id, agent_version, environment_id, title, metadata, created_at, updated_at }));
+      return { rows: [{ id }] };
     }
     throw new Error(`unhandled statement: ${sql.slice(0, 80)}`);
   }
@@ -213,9 +200,8 @@ async function main(): Promise<void> {
   check("claim: nothing is offered twice", (await alpha.claim()) === undefined);
 
   // ── metadata ──────────────────────────────────────────────────────────────────
-  const store = new PgManagedSessionMetadataStore({ pool });
+  const store = new PgManagedSessionStore({ pool });
   const doc = {
-    version: 1 as const,
     sessionId: "m1",
     agent: { id: "default" },
     environment: { id: "workspace" },
@@ -225,11 +211,6 @@ async function main(): Promise<void> {
   check("metadata: create claims the id", (await store.create(doc)) === true);
   check("metadata: a second claim on the same id fails", (await store.create(doc)) === false);
   check("metadata: round-trips", (await store.get("m1"))?.sessionId === "m1");
-  const many = await store.getMany(["m1", "missing"]);
-  check("metadata: getMany skips ids that are not there", many.size === 1 && many.has("m1"));
-  await store.delete("m1");
-  check("metadata: delete removes it", (await store.get("m1")) === undefined);
-
   const passed = checks.filter(([, ok]) => ok).length;
   console.log(`\n${passed}/${checks.length} checks passed`);
   assert.equal(passed, checks.length);

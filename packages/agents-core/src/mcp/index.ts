@@ -1,3 +1,5 @@
+export type * from "./client.ts";
+export type { McpSessionService, McpRuntimeOptions } from "./session-service.ts";
 export type { MCPServer, MCPServerWithResources, MCPServerOptions, MCPToolErrorFunction } from "./server.ts";
 export { TransportMCPServer, hasResources, withTimeout, DEFAULT_MCP_STARTUP_TIMEOUT_MS } from "./server.ts";
 
@@ -19,14 +21,14 @@ export type {
 export type { MCPToolFilter, MCPToolFilterStatic, MCPToolFilterCallable, MCPToolFilterContext } from "./filter.ts";
 export { applyMcpToolFilter, createMCPToolStaticFilter } from "./filter.ts";
 
-export { qualifyMcpToolName, sanitizeMcpNamePart, isMcpToolName } from "./tool-naming.ts";
-export { convertMcpContentBlock, mcpResultToContent, MCP_MAX_OUTPUT_CHARS, MCP_MAX_IMAGE_PART_BYTES } from "./output.ts";
+export { qualifyMcpToolName, sanitizeMcpNamePart, isMcpToolName } from "../tool/mcp-naming.ts";
+export { convertMcpContentBlock, mcpResultToContent, MCP_MAX_IMAGE_PART_BYTES } from "./output.ts";
 
 export { mcpToolProvider, wrapMcpTool, type McpToolCallOptions } from "./provider.ts";
 export { mcpCapability } from "./capability.ts";
 export type { MCPCapabilityOptions } from "./capability.ts";
 
-export { serverFromConfig, mcpOAuthSettings, mcpServersCapability, createMcpServers, assertMcpTransportsPermitted, DEFAULT_RECONNECT_POLICY, McpTransportNotPermittedError } from "./manager.ts";
+export { serverFromConfig, mcpOAuthSettings, mcpServersCapability, createMcpServers, composeMcpServers, mcpConfigFingerprint, assertMcpTransportsPermitted, DEFAULT_RECONNECT_POLICY, McpTransportNotPermittedError } from "./manager.ts";
 export type { McpCredential, McpCredentialProvider, McpCredentialRequest } from "./credentials.ts";
 export type {
   McpServerStatus,

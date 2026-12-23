@@ -2,21 +2,23 @@
  * Runtime-frame support: the free functions every engine collaborator (the turn loop,
  * the handoff executor, the durable pause, the toolset, the hook builder) shares. They
  * take the frame (`RunState`) or plain messages as input and hold no state of their own,
- * so collaborators import THESE instead of reaching back into the Engine. Only TYPES are
+ * so collaborators import THESE instead of reaching back into the run loop. Only TYPES are
  * imported from `runner.ts`, so there is no value-level import cycle.
  */
+import { answerText } from "../loop/output-limit.ts";
 import type { AssistantMessage, Message } from "../protocol/index.ts";
 import type { ModelSettings, ThinkingLevel } from "../llm/model.ts";
 import type { AgentEventBody, AgentEventInput, EventSink } from "../events/index.ts";
-import { emptyUsage } from "../loop/usage.ts";
-import { newInterruptionId } from "../loop/interruption.ts";
-import type { ConversationContext, HistoryChangeListener } from "../loop/context.ts";
+import { ExecutionBudget } from "../conversation/turn.ts";
+import { newInterruptionId } from "../conversation/interruption.ts";
+import type { ConversationContext, HistoryChangeListener } from "../conversation/context.ts";
 import { customMessage, DEFAULT_ADDRESS } from "../store/store.ts";
 import { systemReminder } from "../capabilities/injection.ts";
-import { estimateTokens } from "../capabilities/compaction/tokens.ts";
+import { estimateTokens } from "../llm/tokens.ts";
 import type { Agent, AgentRunContext } from "./agent.ts";
-import type { DeriveOptions, RunState, RunStatus } from "./runner.ts";
-import type { TurnStopReason } from "../loop/types.ts";
+import { SteerBus, type SteerMessage } from "../conversation/steer.ts";
+import type { DeriveOptions, RunState } from "./runner.ts";
+import type { TurnStopReason } from "../conversation/types.ts";
 import { frameEnvironmentsOf, renderEnvironmentSection, type FrameEnvironments } from "../tool/environment-table.ts";
 
 /**
@@ -28,13 +30,13 @@ import { frameEnvironmentsOf, renderEnvironmentSection, type FrameEnvironments }
  * keep in sync across derive/resume, and no magic `"root"` string comparison.
  */
 export function selfAgentId<TContext>(state: RunState<TContext>): string {
-  return state.parentFrameId === undefined ? state.sessionId : state.agentInstanceId;
+  return state.parentFrameId === undefined ? state.run.sessionId : state.agentInstanceId;
 }
 
 /** Stamp the frame envelope (address/sessionId) onto an event body and emit it. */
 export function emitRunEvent<TContext>(state: RunState<TContext>, body: AgentEventBody): void | Promise<void> {
-  const event = { ...body, address: state.address, sessionId: state.sessionId } as AgentEventInput;
-  return state.events.emit(event);
+  const event = { ...body, address: state.address, sessionId: state.run.sessionId } as AgentEventInput;
+  return state.run.events.emit(event);
 }
 
 /**
@@ -75,6 +77,7 @@ export function historyChangeEmitter(events: EventSink, sessionId: string): Hist
           cutoff: record.compactedCount,
           summary: record.summary,
           summaryTimestamp: record.summaryTimestamp,
+          ...(record.retained !== undefined ? { retained: record.retained } : {}),
           ...(record.loadedTools !== undefined ? { loadedTools: record.loadedTools } : {}),
           address,
           sessionId,
@@ -92,41 +95,42 @@ export function historyChangeEmitter(events: EventSink, sessionId: string): Hist
  * Fold the agent profile's static `modelSettings` and the session's runtime overrides into the
  * params one request carries.
  *
- * Precedence, lowest to highest: `ModelSpec.requestOptions` (model instance defaults, applied
- * down in `toOptions`) < `agent.modelSettings` < session runtime (`setThinkingLevel()`) <
- * `LlmRequest.providerOptions` (the extension escape hatch). The session tier outranks the
- * profile because it is a live user decision: a level picked mid-session must not be overruled
- * by static config.
+ * The session's live thinking level wins over the agent's common reasoning setting.
+ * ChatModel translates the result for the active API, then applies explicit native
+ * fields and the request's flat extension overrides.
  *
  * Returns `undefined` when nothing is set, so requests from agents with no `modelSettings`
  * stay exactly as they were.
  */
 export function resolveModelParams(
   settings: ModelSettings | undefined,
-  sessionThinking: ThinkingLevel | undefined,
+  sessionThinking: ThinkingLevel | "off" | undefined,
 ): ModelSettings | undefined {
-  const reasoning = sessionThinking ?? settings?.reasoning;
-  const params: ModelSettings = { ...settings, ...(reasoning !== undefined ? { reasoning } : {}) };
+  // Session configuration uses "off" to clear the agent's preference. pi represents
+  // this with an absent reasoning field, especially on budget-based providers.
+  const { reasoning: configured, ...rest } = settings ?? {};
+  const reasoning = sessionThinking ?? configured;
+  const params = reasoning === undefined || reasoning === "off" ? rest : { ...rest, reasoning };
   return Object.keys(params).length > 0 ? params : undefined;
 }
 
 /** The run context handed to agent-facing callbacks (instructions/guardrails/onHandoff). */
 export function runCtxFor<TContext>(state: RunState<TContext>): AgentRunContext<TContext> {
   return {
-    sessionId: state.sessionId,
+    sessionId: state.run.sessionId,
     address: state.address,
     signal: state.signal,
-    context: state.context,
+    context: state.run.context,
     environment: state.environment,
-    resolveSystemPromptContext: () => state.session.resolveSystemPromptContext(state.environment),
+    resolveSystemPromptContext: () => state.run.session.resolveSystemPromptContext(state.environment),
   };
 }
 
 /**
- * Fork a child runtime for a spawned sub-agent: fresh usage/turns ledger and a new
- * `address` shard, inheriting the parent's shared environment (session/store/permission/…)
- * unless an override is given. This is the single place child frames are minted — the
- * subagent, Agent, and Workflow tools all go through it.
+ * Fork a child frame for a spawned sub-agent. It shares its parent's `run` and starts from the
+ * parent's signal and environment unless overridden; address, budget, inbox and answers are its
+ * own. This is the single place child frames are minted — the subagent, Agent, and Workflow tools
+ * all go through it.
  */
 export function deriveChild<TContext>(
   parent: RunState<TContext>,
@@ -134,26 +138,26 @@ export function deriveChild<TContext>(
   spawner: Pick<Agent<TContext>, "model">,
 ): RunState<TContext> {
   const frame = opts.resumeFrame;
-  const inheritedModel = spawner.model ?? parent.inheritedModel;
   return {
-    ...parent,
-    ...(inheritedModel !== undefined ? { inheritedModel } : {}),
+    run: parent.run,
     frameId: frame?.frameId ?? newInterruptionId("frame"),
     agentInstanceId: frame?.agentInstanceId ?? opts.agentInstanceId ?? addressTail(opts.address),
     parentFrameId: parent.frameId,
-    usage: frame?.execution.usage ?? emptyUsage(),
-    turns: frame?.execution.turns ?? 0,
-    maxTurns: frame?.execution.maxTurns ?? parent.maxTurns,
+    address: frame?.address ?? opts.address,
+    parentToolCallId: opts.parentToolCallId,
+    inheritedModel: spawner.model ?? parent.inheritedModel,
+    signal: opts.signal ?? parent.signal,
+    budget: new ExecutionBudget(frame?.execution.maxTurns ?? parent.budget.maxTurns, frame?.execution),
+    // Its own inbox: two frames draining one queue take each other's messages, and a bus tracks a
+    // single active turn. `runChildFrame` makes it reachable while the frame runs.
+    steer: new SteerBus(),
+    environment: opts.environment ?? parent.environment,
+    homeEnvironment: opts.homeEnvironment ?? parent.homeEnvironment,
+    reachableEnvironments: opts.reachableEnvironments ?? parent.reachableEnvironments,
     answers: frame ? { ...frame.decisions } : undefined,
     inputAnswers: frame?.inputAnswers,
-    address: frame?.address ?? opts.address,
-    currentTurnId: frame?.turnId,
-    parentToolCallId: opts.parentToolCallId,
-    ...(opts.signal ? { signal: opts.signal } : {}),
-    ...(opts.environment ? { environment: opts.environment } : {}),
-    ...(opts.homeEnvironment !== undefined ? { homeEnvironment: opts.homeEnvironment } : {}),
-    ...(opts.reachableEnvironments !== undefined ? { reachableEnvironments: opts.reachableEnvironments } : {}),
-    ...(opts.steer ? { steer: opts.steer } : {}),
+    // The whole paused tree: this frame looks up its own children in it.
+    interruption: parent.interruption,
   };
 }
 
@@ -161,7 +165,7 @@ export function deriveChild<TContext>(
  * The environments this frame can address, including the home of a single-environment session.
  */
 export function frameEnvironmentsFor<TContext>(state: RunState<TContext>): FrameEnvironments | undefined {
-  const table = state.environments;
+  const table = state.run.environments;
   if (table === undefined) return undefined;
   return frameEnvironmentsOf(table, state.homeEnvironment ?? table.rootName, state.environment, state.reachableEnvironments);
 }
@@ -177,10 +181,10 @@ export function withEnvironmentSection(system: string | undefined, frame: FrameE
  *  injector's token estimate so the context breakdown can break the framing out of `messages`. */
 export function injectAtTurnBoundary<TContext>(state: RunState<TContext>, context: ConversationContext): Map<string, number> {
   const injectionTokens = new Map<string, number>();
-  state.capabilities.injection.runAtTurnBoundary(
+  state.run.capabilities.injection.runAtTurnBoundary(
     {
       history: context.messages,
-      sessionId: state.sessionId,
+      sessionId: state.run.sessionId,
       address: state.address,
       originOf: (message) => context.originOf(message),
     },
@@ -213,57 +217,39 @@ export function lastAssistant(messages: readonly Message[]): AssistantMessage | 
 }
 
 export function finalText(messages: readonly Message[]): string {
-  const assistant = lastAssistant(messages);
-  if (!assistant) return "";
-  return assistant.content
-    .filter((p): p is import("../protocol/index.ts").TextContent => p.type === "text")
-    .map((p) => p.text)
-    .join("");
+  return answerText(messages);
 }
 
 export function mapTerminalStatus(stop: TurnStopReason): "completed" | "aborted" | "error" {
   switch (stop) {
     case "end_turn":
-    case "max_tokens":
       return "completed";
     case "aborted":
       return "aborted";
     case "error":
       return "error";
+    case "max_tokens":
     case "handoff":
     case "interrupt":
-      // Unreachable: handled before this maps; kept exhaustive.
+      // Unreachable: the turn or the Runner handles these before this maps; kept exhaustive.
       return "error";
   }
-}
-
-export interface ParsedOutput {
-  /** The parsed value; absent when the schema rejected the text (see `error`). */
-  readonly value?: unknown;
-  /** Set when an outputType schema was present and rejected the final text. Distinguishes
-   *  "parse failed" from "no schema configured" — both used to surface as a bare
-   *  `outputParsed: undefined`, with the schema's rejection reason swallowed. */
-  readonly error?: string;
-}
-
-export function tryParseOutput(schema: unknown, text: string): ParsedOutput {
-  let value: unknown = text;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    /* not JSON — pass the raw text to the schema */
-  }
-  if (schema && typeof schema === "object" && "parse" in schema && typeof (schema as { parse: unknown }).parse === "function") {
-    try {
-      return { value: (schema as { parse: (v: unknown) => unknown }).parse(value) };
-    } catch (error) {
-      return { error: error instanceof Error ? error.message : String(error) };
-    }
-  }
-  return { value };
 }
 
 export function addressTail(address: string): string {
   const parts = address.split("/").filter(Boolean);
   return parts[parts.length - 1] ?? "agent";
+}
+
+/** What a hook adds to the conversation, as an injected message. */
+export function hookContext(variant: string, text: string): Pick<SteerMessage, "message" | "origin"> {
+  return {
+    message: { role: "user", content: [{ type: "text", text: `<system-reminder>\n${text}\n</system-reminder>` }], timestamp: Date.now() },
+    origin: { kind: "injection", injectorId: "hooks", variant },
+  };
+}
+
+export function appendHookContext(context: ConversationContext, variant: string, text: string): void {
+  const { message, origin } = hookContext(variant, text);
+  context.appendMessage(message, origin);
 }

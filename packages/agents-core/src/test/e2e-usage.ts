@@ -1,5 +1,5 @@
 /**
- * Unit-style coverage for loop/usage.ts (addUsage / subtractUsage / emptyUsage) —
+ * Unit-style coverage for llm/usage.ts (addUsage / subtractUsage / emptyUsage) —
  * previously zero test coverage despite being the token/cost accounting primitive used
  * for every subagent usage-folding and interruption-resume delta calculation.
  */
@@ -71,7 +71,7 @@ function main(): void {
     console.log("❌ FAILED:", failed.map(([label]) => label).join(", "));
     process.exit(1);
   }
-  console.log("✅ E2E PASS — loop/usage.ts addUsage/subtractUsage");
+  console.log("✅ E2E PASS — llm/usage.ts addUsage/subtractUsage");
 }
 
 main();

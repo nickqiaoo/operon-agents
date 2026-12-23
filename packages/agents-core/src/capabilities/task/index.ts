@@ -34,7 +34,6 @@ export {
 export function taskCapability(store: TaskStore = new TaskStore()): Capability {
   return {
     name: "task",
-    contract: "detachable",
     tools: [taskCreateTool(store), taskUpdateTool(store), taskListTool(store), taskGetTool(store)],
     injectors: [new TaskListInjector(store)],
     service: store,

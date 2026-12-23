@@ -5,7 +5,7 @@
  */
 import { z } from "zod";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "./faux.ts";
-import { defineAgent, type Logger } from "operon-agents-core";
+import { defineAgent, MemorySessionRepository, type Logger } from "operon-agents-core";
 import { createHarness, defineTool, SessionAlreadyLoadingError } from "../src/index.ts";
 import { defaultCapabilities } from "../src/advanced.ts";
 import { setHarnessCloseTimeoutsForTest } from "../src/internal.ts";
@@ -56,7 +56,7 @@ async function cancelCoversQueuedRuns(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession({
+  const session = await harness.sessions.create({
     bindings: { agent: defineAgent({ name: "holder", model, instructions: "x", tools: [hold.tool] }) }
   });
   let started = 0;
@@ -96,7 +96,7 @@ async function closedChecksOnEveryEntry(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   await session.close();
   let promptThrew = false;
   await session.prompt("x").catch(() => { promptThrew = true; });
@@ -124,7 +124,7 @@ async function closeWaitsForRuns(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession({
+  const session = await harness.sessions.create({
     bindings: { agent: defineAgent({ name: "holder", model, instructions: "x", tools: [hold.tool] }) }
   });
   let started = 0;
@@ -171,7 +171,7 @@ async function closeGivesUpOnStuckRun(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession({
+  const session = await harness.sessions.create({
     bindings: { agent: defineAgent({ name: "holder", model, instructions: "x", tools: [hold.tool] }) }
   });
   faux.setResponses([
@@ -203,7 +203,7 @@ async function barrierWaitersFailOnClose(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   faux.setResponses([fauxAssistantMessage("never", { stopReason: "stop" }), fauxAssistantMessage("never", { stopReason: "stop" })]);
   const hold = session.holdAtBoundary();
   const parkedPrompt = session.prompt("parked");
@@ -239,7 +239,7 @@ async function idleCloseIsQuiet(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   await session.close();
   await harness.close();
   await sleep(20);
@@ -254,25 +254,78 @@ async function openFailureRollsBack(): Promise<void> {
   let closed = 0;
   const harness = createHarness({
     ...faux.harnessModel(),
-    sessionCapabilities: () => {
+    sessionCapabilities: (ctx) => {
       if (failNext) {
         failNext = false;
         throw new Error("session hook boom");
       }
-      return [...defaultCapabilities(), { name: "probe", contract: "detachable" as const, service: {}, closeSession: () => void (closed += 1) }];
+      return [...defaultCapabilities(ctx), { name: "probe", service: {}, closeSession: () => void (closed += 1) }];
     },
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
   let error: unknown;
-  await harness.createSession({ id: "rollback-1" }).catch((e) => { error = e; });
+  await harness.sessions.create({ id: "rollback-1" }).catch((e) => { error = e; });
   check("rollback: the open rejects with the hook's own error", error instanceof Error && error.message === "session hook boom");
-  check("rollback: no active session was registered", harness.getSession("rollback-1") === undefined);
-  const ok = await harness.createSession();
+  check("rollback: no active session was registered", harness.sessions.get("rollback-1") === undefined);
+  const ok = await harness.sessions.create();
   check("rollback: a later open succeeds", ok.status.state === "idle");
   await ok.close();
   check("rollback: closing that session closed its capabilities", closed === 1);
   await harness.close();
   faux.unregister();
+}
+
+async function failedOpenDrainsBeforeShutdown(): Promise<void> {
+  const faux = registerFauxProvider();
+  const repository = new MemorySessionRepository();
+  const entered = Promise.withResolvers<void>();
+  const fail = Promise.withResolvers<void>();
+  const releasing = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const order: string[] = [];
+  repository.create = async () => {
+    entered.resolve();
+    await fail.promise;
+    throw new Error("storage unavailable");
+  };
+  const harness = createHarness({
+    ...faux.harnessModel(),
+    infrastructure: () => ({ sessionRepository: repository, close() { order.push("shared"); } }),
+  });
+  const opening = harness.sessions.create({ bindings: { async release() {
+    releasing.resolve();
+    await finish.promise;
+    order.push("bindings");
+  } } }).catch((error: Error) => error.message);
+  await entered.promise;
+  const closing = harness.close();
+  fail.resolve();
+  await releasing.promise;
+  try {
+    check("open failure: shutdown waits for caller bindings even before assembly", await pendingAfter(closing, 20));
+  } finally { finish.resolve(); await closing; faux.unregister(); }
+  check("open failure: release once, then close shared resources", order.join() === "bindings,shared");
+  check("open failure: preserve the repository error", await opening === "storage unavailable");
+}
+
+async function listenerClosesDuringOpen(): Promise<void> {
+  const faux = registerFauxProvider();
+  const harness = createHarness(faux.harnessModel());
+  const order: string[] = [];
+  harness.sessions.onOpened(() => () => { order.push("first"); });
+  harness.sessions.onOpened(async session => {
+    await session.close();
+    return () => { order.push("second"); };
+  });
+  harness.sessions.onOpened(() => { order.push("late"); });
+  try {
+    const refused = await harness.sessions.create({
+      id: "closed-by-listener", bindings: { release() { order.push("bindings"); } },
+    }).then(() => false, error => error.name === "SessionClosedError");
+    check("listener close: aborts publication and rolls back the new record",
+      refused && !harness.sessions.get("closed-by-listener") && !await harness.sessions.summary("closed-by-listener"));
+  } finally { await harness.close(); faux.unregister(); }
+  check("listener close: every returned disposer runs before the binding release", order.join() === "second,first,bindings");
 }
 
 async function concurrentResumeRejectsDuplicate(): Promise<void> {
@@ -281,32 +334,32 @@ async function concurrentResumeRejectsDuplicate(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const created = await harness.createSession();
+  const created = await harness.sessions.create();
   const id = created.id;
   await created.close();
-  const first = harness.resumeSession(id);
-  const duplicate = await harness.resumeSession(id).then(() => undefined, (error: unknown) => error);
-  check("concurrent resume: duplicate construction is rejected", duplicate instanceof SessionAlreadyLoadingError);
+  const first = harness.sessions.resume(id);
+  const duplicate = harness.sessions.resume(id, {});
+  check("concurrent resume: empty options join", await duplicate === await first);
   const a = await first;
-  check("concurrent resume: that instance is the registered one", harness.getSession(id) === a);
+  check("concurrent resume: that instance is the registered one", harness.sessions.get(id) === a);
   await a.close();
-  check("concurrent resume: closing it unregisters it", harness.getSession(id) === undefined);
+  check("concurrent resume: closing it unregisters it", harness.sessions.get(id) === undefined);
 
   // Resume while the previous instance is closing: wait for the close, then open a fresh one.
-  const again = await harness.resumeSession(id);
+  const again = await harness.sessions.resume(id);
   let closeSettled = false;
   const closing = again.close().then(() => { closeSettled = true; });
-  const reopenedP = harness.resumeSession(id);
+  const reopenedP = harness.sessions.resume(id);
   let sawCloseFirst = false;
   const reopened = await reopenedP.then((session) => { sawCloseFirst = closeSettled; return session; });
   await closing;
   check("resume during close: a fresh instance is returned, not the closing one", reopened !== again);
   check("resume during close: the reopen waited for the old close to finish", sawCloseFirst);
-  check("resume during close: the fresh instance is the registered one", harness.getSession(id) === reopened);
+  check("resume during close: the fresh instance is the registered one", harness.sessions.get(id) === reopened);
   await again.close(); // a repeat close of the OLD instance must not touch the new registration
-  check("resume during close: re-closing the old instance leaves the new registration alone", harness.getSession(id) === reopened);
+  check("resume during close: re-closing the old instance leaves the new registration alone", harness.sessions.get(id) === reopened);
   await reopened.close();
-  check("resume during close: closing the new instance unregisters it", harness.getSession(id) === undefined);
+  check("resume during close: closing the new instance unregisters it", harness.sessions.get(id) === undefined);
   await harness.close();
   faux.unregister();
 }
@@ -323,23 +376,26 @@ async function harnessCloseDuringOpen(): Promise<void> {
     ...faux.harnessModel(),
     sessionCapabilities: async (ctx) => {
       if (slow) await hookGate;
-      return defaultCapabilities({ session: ctx });
+      return defaultCapabilities(ctx);
     },
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const created = await harness.createSession();
+  const created = await harness.sessions.create();
   const id = created.id;
   await created.close();
+  const sibling = await harness.sessions.create();
   slow = true;
-  const reopening = harness.resumeSession(id);
+  const reopening = harness.sessions.resume(id);
   await sleep(20);
   const closing = harness.close();
+  const refused = await sibling.prompt("too late").then(() => false, error => error.name === "SessionClosedError");
+  check("harness close during open: an existing handle stops accepting work immediately", refused);
   check("harness close during open: close() waits for the in-flight open", await pendingAfter(closing, 40));
   releaseHook();
   const outcome = await reopening.then((session) => ({ ok: true, state: session.status.state }), (error: Error) => ({ ok: false, message: error.message }));
   await closing;
   check("harness close during open: the open completed (its scope was not closed under it)", outcome.ok);
-  check("harness close during open: the reopened session ends up closed by the harness", outcome.ok && harness.getSession(id) === undefined);
+  check("harness close during open: the reopened session ends up closed by the harness", outcome.ok && harness.sessions.get(id) === undefined);
   await sleep(20);
   process.off("unhandledRejection", onUnhandled);
   check("harness close during open: no unhandled rejection", unhandled.length === 0);
@@ -353,7 +409,7 @@ async function cancelRightAfterPrompt(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   let started = 0;
   session.onEvent((event) => { if (event.type === "agent.started") started += 1; });
   faux.setResponses([fauxAssistantMessage("should not run", { stopReason: "stop" }), fauxAssistantMessage("should not run", { stopReason: "stop" })]);
@@ -386,17 +442,19 @@ async function createRacesResume(): Promise<void> {
     ...faux.harnessModel(),
     sessionCapabilities: async (ctx) => {
       if (slow) { slow = false; await hookGate; }
-      return defaultCapabilities({ session: ctx });
+      return defaultCapabilities(ctx);
     },
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const creating = harness.createSession({ id: "race-create" });
+  const creating = harness.sessions.create({ id: "race-create" });
   await sleep(20);
-  const error = await harness.resumeSession("race-create").then(() => undefined, (error: unknown) => error);
+  const joining = harness.sessions.resume("race-create");
+  const error = await harness.sessions.resume("race-create", { replaceConfig: {} }).then(() => undefined, (error: unknown) => error);
   check("create vs resume: duplicate construction is rejected", error instanceof SessionAlreadyLoadingError);
   releaseHook();
   const created = await creating;
-  check("create vs resume: it is the registered one", harness.getSession("race-create") === created);
+  check("create vs resume: no options joins the in-flight create", await joining === created);
+  check("create vs resume: it is the registered one", harness.sessions.get("race-create") === created);
   await harness.close();
   faux.unregister();
 }
@@ -407,7 +465,7 @@ async function streamSettlesQueuedInput(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   let started = 0;
   session.onEvent((event) => {
     if (event.type === "agent.started") started += 1;
@@ -434,7 +492,7 @@ async function concurrentStreamsStayApart(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   faux.setResponses([fauxAssistantMessage("answer one", { stopReason: "stop" }), fauxAssistantMessage("answer two", { stopReason: "stop" })]);
   const first = session.promptStream("prompt one");
   const second = session.promptStream("prompt two");
@@ -470,17 +528,16 @@ async function scopeDisposeHasADeadline(): Promise<void> {
   // A capability whose closeSession never settles — a hung MCP shutdown, say.
   const hang = {
     name: "lifecycle-test-hang",
-    contract: "detachable" as const,
     service: {},
     closeSession: () => new Promise<void>(() => undefined),
   };
   const harness = createHarness({
     ...faux.harnessModel(),
     infrastructure: () => ({ logger }),
-    sessionCapabilities: () => [...defaultCapabilities(), hang],
+    sessionCapabilities: (ctx) => [...defaultCapabilities(ctx), hang],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   setSessionCloseTimeoutsForTest({ close: 80 });
   try {
     const startedAt = Date.now();
@@ -503,18 +560,18 @@ async function closingHarnessRefusesOpens(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const id = session.id;
   const closing = harness.close();
   check("harness close: every close() call returns the identical promise", harness.close() === closing);
   const outcomes = await Promise.all([
-    harness.createSession().then(() => "opened", (error: Error) => error.message),
-    harness.resumeSession(id).then(() => "opened", (error: Error) => error.message),
-    harness.forkSession(id).then(() => "opened", (error: Error) => error.message),
+    harness.sessions.create().then(() => "opened", (error: Error) => error.message),
+    harness.sessions.resume(id).then(() => "opened", (error: Error) => error.message),
+    harness.sessions.fork(id).then(() => "opened", (error: Error) => error.message),
   ]);
   check("harness close: createSession/resumeSession/forkSession during close are refused", outcomes.every((o) => /harness is closed/.test(o)));
   await closing;
-  check("harness close: no session survives", harness.getSession(id) === undefined);
+  check("harness close: no session survives", harness.sessions.get(id) === undefined);
   faux.unregister();
 }
 
@@ -526,6 +583,8 @@ async function main(): Promise<void> {
   await streamSettlesQueuedInput();
   await concurrentStreamsStayApart();
   await openFailureRollsBack();
+  await listenerClosesDuringOpen();
+  await failedOpenDrainsBeforeShutdown();
   await concurrentResumeRejectsDuplicate();
   await harnessCloseDuringOpen();
   await cancelCoversQueuedRuns();
@@ -539,7 +598,7 @@ async function main(): Promise<void> {
   if (passed !== checks.length) process.exit(1);
 }
 
-main().catch((error) => {
+await main().catch((error) => {
   console.error(error);
   process.exit(1);
 });

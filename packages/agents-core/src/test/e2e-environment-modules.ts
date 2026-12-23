@@ -1,6 +1,6 @@
-import { BackgroundManager, StoreBackgroundTaskPersistence } from '../capabilities/background/index.ts';
+import { BackgroundManager, StoreBackgroundTaskPersistence, taskOutputRef } from '../capabilities/background/index.ts';
 import { MemoryStore } from '../store/index.ts';
-import { SteerBus } from '../loop/steer.ts';
+import { SteerBus } from '../conversation/steer.ts';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -42,6 +42,17 @@ try {
   assert.equal((await handle.wait()).exitCode, 3);
   assert.equal(log, 'outerr');
   assert.equal((await env.files.read('task.log.exit')).toString(), '3');
+  const otherCwd = await env.commands.start("printf stdout; printf stderr >&2", {
+    cwd: join(root, "new"), outputFile: "relative.log", stderrFile: "relative.err",
+  });
+  assert.equal((await otherCwd.wait()).stdout, "stdout");
+  assert.equal((await env.files.read("relative.err")).toString(), "stderr");
+  assert.equal(await env.files.exists("new/relative.log"), false);
+  await env.files.write("collision.log.exit/keep", "unrelated");
+  const collision = await env.commands.start("touch should-not-run", { outputFile: "collision.log" });
+  assert.notEqual((await collision.wait()).exitCode, 0);
+  assert.equal((await env.files.read("collision.log.exit/keep")).toString(), "unrelated");
+  assert.equal(await env.files.exists("should-not-run"), false);
   const capped = await env.commands.run("printf 'abcdef'; sleep 0.02; printf 'done' > completed", { maxOutputBytes: 2 });
   assert.equal(capped.stdout, 'ab'); assert.equal(capped.truncated, true); assert.equal(capped.exitCode, 0);
   assert.equal(await env.files.exists('completed'), true);
@@ -70,7 +81,7 @@ try {
   const bus = new SteerBus();
   // Persist only a running record, then recover from a durable exit sidecar (no live owner).
   const natural = await env.commands.start('sleep 0.05; exit 3', { outputFile: join(root, 'recover.log'), retainOutput: false });
-  const record = { schemaVersion: 2 as const, revision: 1, taskId: 'bash-recover', kind: 'process' as const, command: 'exit 3', description: 'recover', status: 'running' as const, startedAt: Date.now(), endedAt: null, exitCode: null, outputRef: { kind: 'file' as const, path: join(root, 'recover.log') }, process: { pid: natural.pid, sandboxId: env.sandbox.id } };
+  const record = { schemaVersion: 2 as const, revision: 1, taskId: 'bash-recover', kind: 'process' as const, command: 'exit 3', description: 'recover', status: 'running' as const, startedAt: Date.now(), endedAt: null, exitCode: null, outputRef: taskOutputRef({ kind: 'file', path: join(root, 'recover.log'), environment: env }), process: { pid: natural.pid, sandboxId: env.sandbox.id } };
   await persistence.writeTask(record);
   await natural.wait();
   const manager = new BackgroundManager();
@@ -82,7 +93,7 @@ try {
   assert.ok(bus.drainSteering().length > 0);
   // Reconnect an active command, preserving identity, then kill it via the new owner.
   const ongoing = await env.commands.start('sleep 20', { outputFile: join(root, 'active.log'), retainOutput: false });
-  const active = { ...record, taskId: 'bash-active', outputRef: { kind: 'file' as const, path: join(root, 'active.log') }, process: { pid: ongoing.pid, sandboxId: env.sandbox.id } };
+  const active = { ...record, taskId: 'bash-active', outputRef: taskOutputRef({ kind: 'file', path: join(root, 'active.log'), environment: env }), process: { pid: ongoing.pid, sandboxId: env.sandbox.id } };
   await persistence.writeTask(active);
   const owner = new BackgroundManager(); owner.attach({ environment: env, persistence });
   await owner.loadFromDisk(); await owner.reconcile();

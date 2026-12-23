@@ -1,5 +1,6 @@
 import type { ImageContent, Message, TextContent, Usage } from "../protocol/index.ts";
 import type { CompactionSummaryOrigin, LoadedToolSchema, PromptOrigin } from "./origin.ts";
+import type { PersistedLifecycleEvent } from "../events/events.ts";
 
 /**
  * A record in a session's append log. The log is a FLAT, linear, append-only stream
@@ -44,13 +45,15 @@ export type AgentRecordBody =
       readonly checkpoint?: CheckpointState;
     }
   // Compaction: the history becomes `[summary, ...kept]`. `kept` is the tail the summary did not
-  // replace — journaled in full so the record does not depend on the messages before it.
+  // replace, preceded by any retained prompts. Replay only needs this record.
   // `compactedCount` is how many leading messages the summary replaced (the live splice).
   | {
       readonly type: "context.apply_compaction";
       readonly summary: string;
       /** Timestamp of the live summary message, so cold replay rebuilds it byte-for-byte. */
       readonly summaryTimestamp: number;
+      /** Positions in the replaced prefix copied immediately after the summary. */
+      readonly retained?: readonly number[];
       readonly kept: readonly Message[];
       /** Parallel to `kept`. */
       readonly keptOrigins?: readonly (PromptOrigin | null)[];
@@ -76,6 +79,10 @@ export type AgentRecordBody =
   // state (`session:usage`), not part of this record.
   | {
       readonly type: "usage.record";
+      readonly source?: "review";
+      readonly stage?: "fast" | "thinking" | "decision";
+      readonly requestId?: string;
+      readonly responseId?: string;
       readonly model?: string;
       /** Per-turn usage retained for audit/cost aggregation. */
       readonly usage: Usage;
@@ -133,7 +140,7 @@ export type AgentRecordBody =
   /** Low-frequency lifecycle needed to reconstruct current UI state from events.list().
    *  Token deltas and tool progress remain live-only; message/tool payloads continue to live
    *  in their canonical context records instead of being duplicated here. */
-  | { readonly type: "event.lifecycle"; readonly event: import("../events/events.ts").PersistedLifecycleEvent }
+  | { readonly type: "event.lifecycle"; readonly event: PersistedLifecycleEvent }
   | { readonly type: "custom"; readonly name: string; readonly data: unknown };
 
 /**
@@ -282,6 +289,8 @@ export interface WatchRecordsOptions {
 }
 
 export interface SessionStore {
+  /** Optional read sharing while assembling one session. Release before accepting runs. */
+  beginStateSnapshot?(): () => void;
   // ① append log (linear, immutable). `appendRecord` appends to the shard named by
   // `record.address` (defaulting to `main`); when the shard is empty, the store first prepends
   // a `metadata` record stamping the current wire version.
@@ -290,6 +299,9 @@ export interface SessionStore {
   readRecordPage(options: ReadRecordPageOptions): Promise<RecordPage>;
   // ② KV current-state (mutable, overwritten).
   putState(key: StateKey, value: unknown): Promise<void>;
+  /** Atomically persist an open's changed configuration and runtime settings together.
+   * Restricted to setup keys, never interrupt, usage or repository metadata. */
+  putSessionSettings?(values: Readonly<Record<string, unknown>>): Promise<void>;
   getState(key: StateKey): Promise<unknown | null>;
   deleteState(key: StateKey): Promise<void>;
   /** Every key currently present in ② (optional; all in-repo backends implement it). Lets a
@@ -380,10 +392,12 @@ export function foldCompaction(
   summary: string,
   summaryTimestamp?: number,
   loadedTools?: readonly LoadedToolSchema[],
+  retained: readonly number[] = [],
 ): void {
   const clamped = Math.min(cutoff, state.messages.length);
-  state.messages.splice(0, clamped, summaryMessage(summary, summaryTimestamp));
-  state.origins.splice(0, clamped, compactionSummaryOrigin(loadedTools));
+  const indices = retained.filter((index) => index >= 0 && index < clamped);
+  state.messages.splice(0, clamped, summaryMessage(summary, summaryTimestamp), ...indices.map((i) => state.messages[i]!));
+  state.origins.splice(0, clamped, compactionSummaryOrigin(loadedTools), ...indices.map((i) => state.origins[i]));
 }
 
 /** Reset to `[summary, ...kept]` — a compaction record replayed on its own. */

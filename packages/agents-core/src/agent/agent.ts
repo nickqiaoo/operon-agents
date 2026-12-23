@@ -1,6 +1,5 @@
 import type { ChatModel } from "../llm/define-model.ts";
 import type { ModelSettings } from "../llm/model.ts";
-import type { Message } from "../protocol/index.ts";
 import type { Tool } from "../tool/types.ts";
 import type { Environment } from "../tool/environment.ts";
 import type { Handoff } from "./handoff.ts";
@@ -25,15 +24,7 @@ export interface AgentGuardrails<TContext = unknown> {
   readonly toolOutput?: readonly ToolOutputGuardrail<TContext>[];
 }
 
-/**
- * What `outputType` needs from a schema: a `parse` that returns the value or throws. A zod schema
- * satisfies it, and is how `RunResult.outputParsed` gets its type.
- */
-export interface OutputSchema<TOutput = unknown> {
-  parse(value: unknown): TOutput;
-}
-
-export interface AgentConfig<TContext = unknown, TOutput = unknown> {
+export interface AgentConfig<TContext = unknown> {
   readonly name: string;
   readonly instructions?: string | ((ctx: AgentRunContext<TContext>) => string | Promise<string>);
   readonly handoffDescription?: string;
@@ -47,7 +38,6 @@ export interface AgentConfig<TContext = unknown, TOutput = unknown> {
   readonly handoffs?: readonly Handoff<TContext>[];
   readonly subagents?: readonly Agent<TContext>[];
   readonly guardrails?: AgentGuardrails<TContext>;
-  readonly outputType?: OutputSchema<TOutput>;
   readonly maxStepsPerTurn?: number;
   /**
    * Capability/MCP tools are discovered on demand through SearchTool; only loaded ones are
@@ -59,7 +49,7 @@ export interface AgentConfig<TContext = unknown, TOutput = unknown> {
   readonly deferTools?: boolean;
 }
 
-export class Agent<TContext = unknown, TOutput = unknown> {
+export class Agent<TContext = unknown> {
   readonly name: string;
   readonly instructions?: AgentConfig<TContext>["instructions"];
   readonly handoffDescription?: string;
@@ -69,11 +59,10 @@ export class Agent<TContext = unknown, TOutput = unknown> {
   readonly handoffs: readonly Handoff<TContext>[];
   readonly subagents: readonly Agent<TContext>[];
   readonly guardrails: AgentGuardrails<TContext>;
-  readonly outputType?: OutputSchema<TOutput>;
   readonly maxStepsPerTurn?: number;
   readonly deferTools?: boolean;
 
-  constructor(config: AgentConfig<TContext, TOutput>) {
+  constructor(config: AgentConfig<TContext>) {
     if (!config.name) throw new Error("Agent requires a non-empty `name`.");
     this.name = config.name;
     this.instructions = config.instructions;
@@ -84,7 +73,6 @@ export class Agent<TContext = unknown, TOutput = unknown> {
     this.handoffs = config.handoffs ?? [];
     this.subagents = config.subagents ?? [];
     this.guardrails = config.guardrails ?? {};
-    this.outputType = config.outputType;
     this.maxStepsPerTurn = config.maxStepsPerTurn;
     this.deferTools = config.deferTools;
   }
@@ -95,14 +83,6 @@ export class Agent<TContext = unknown, TOutput = unknown> {
   }
 }
 
-/**
- * Build an agent. `outputType` types `RunResult.outputParsed` — unless the agent has handoffs:
- * another agent may then give the final answer, under its own schema, so the output is `unknown`.
- */
-export function defineAgent<TContext = unknown, TOutput = unknown>(
-  config: AgentConfig<TContext, TOutput> & { readonly handoffs?: undefined | readonly [] },
-): Agent<TContext, TOutput>;
-export function defineAgent<TContext = unknown>(config: AgentConfig<TContext>): Agent<TContext>;
 export function defineAgent<TContext = unknown>(config: AgentConfig<TContext>): Agent<TContext> {
   return new Agent(config);
 }

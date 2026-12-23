@@ -11,7 +11,6 @@ export { TodoListInjector } from "./injector.ts";
 export function todoCapability(store: TodoStore = new TodoStore()): Capability {
   return {
     name: "todo",
-    contract: "detachable",
     tools: [todoListTool(store)],
     injectors: [new TodoListInjector(store)],
     service: store,

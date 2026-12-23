@@ -16,14 +16,11 @@ import { DiskSessionRepository } from "operon-agents/advanced";
 import { fauxAssistantMessage, registerFauxProvider, type FauxResponseStep } from "./faux.ts";
 import { ManagedAgentsClient, ManagedApiClientError, run } from "../src/client/index.ts";
 import {
-  createManagedHttpServer,
-  DiskManagedSessionMetadataStore,
+  createManagedServer,
+  DiskManagedSessionStore,
   ManagedForbiddenError,
   ManagedUnauthorizedError,
-  MemoryEventBroadcaster,
   MemorySessionWork,
-  SessionService,
-  SessionWorker,
   StaticEnvironmentRegistry,
   type ManagedAuthorizationContext,
 } from "../src/server/index.ts";
@@ -40,40 +37,30 @@ async function start(root: string, work: MemorySessionWork, faux: ReturnType<typ
   const workDir = join(root, "work");
   mkdirSync(workDir, { recursive: true });
   const repository = new DiskSessionRepository(join(root, "sessions"));
-  const metadataStore = new DiskManagedSessionMetadataStore(join(root, "managed"));
-  const broadcaster = new MemoryEventBroadcaster();
+  const metadataStore = new DiskManagedSessionStore(join(root, "managed"));
   const harness = createHarness({
     infrastructure: () => ({ sessionRepository: repository, environment: new LocalEnvironment(workDir) }),
     ...faux.harnessModel(),
     config: { eventPublication: "committed", defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const service = new SessionService({ work, metadataStore, broadcaster });
-  const worker = new SessionWorker({
-    profile: "single-tenant", harness, repository, metadataStore, work, broadcaster,
+  const managed = createManagedServer({
+    profile: "single-tenant", harness, metadataStore, work,
     environments: new StaticEnvironmentRegistry({ workspace: { workDir } }),
-    claimIntervalMs: 20, inputPollIntervalMs: 20,
-  });
-  worker.start();
-  const http = createManagedHttpServer({
-    service,
-    heartbeatMs: 50,
+    claimIntervalMs: 20, inputPollIntervalMs: 20, heartbeatMs: 50,
     authorize: (request, context) => {
       authorized.push(context);
       if (request.headers.authorization === undefined) throw new ManagedUnauthorizedError();
       if (request.headers.authorization !== "Bearer managed-test-key") throw new ManagedForbiddenError();
     },
   });
-  await http.listen(0, "127.0.0.1");
-  const address = http.server.address();
+  await managed.listen(0, "127.0.0.1");
+  const address = managed.http.server.address();
   if (address === null || typeof address === "string") throw new Error("expected TCP address");
   const baseUrl = `http://127.0.0.1:${String(address.port)}/v1`;
   return {
     baseUrl,
     client: new ManagedAgentsClient({ baseUrl, apiKey: "managed-test-key" }),
-    async stop(): Promise<void> {
-      await http.close();
-      await worker.stop();
-    },
+    stop: () => managed.close(),
   };
 }
 
@@ -87,6 +74,13 @@ async function failure(fn: () => Promise<unknown>): Promise<ManagedApiClientErro
 }
 
 async function main(): Promise<void> {
+  // An in-memory broadcaster would silently lose what other nodes publish.
+  let refused = "";
+  try {
+    createManagedServer({ deployment: "distributed" } as Parameters<typeof createManagedServer>[0]);
+  } catch (error) { refused = String(error); }
+  check("factory: a distributed server without a cross-process broadcaster is refused", refused.includes("RedisEventBroadcaster"));
+
   const root = mkdtempSync(join(tmpdir(), "managed-http-"));
   const faux = registerFauxProvider();
   const seen: string[] = [];

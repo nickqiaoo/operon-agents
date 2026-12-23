@@ -1,5 +1,5 @@
 import type { Message } from "../../protocol/index.ts";
-import { estimateTokensForMessage } from "./tokens.ts";
+import { estimateTokensForMessage } from "../../llm/tokens.ts";
 
 export interface CompactionConfig {
   /** Room the compaction summary's own LLM call needs for its output. Applied as

@@ -86,7 +86,7 @@ function testHooksParsing(): void {
   check(
     "hooks nested: SessionStart + PreToolUse with matcher",
     nested.hooks.length === 2 &&
-      nested.hooks.some((h) => h.event === "SessionStart" && h.command.includes("${PLUGIN_ROOT}")) &&
+      nested.hooks.some((h) => h.event === "SessionStart" && "command" in h && h.command.includes("${PLUGIN_ROOT}")) &&
       nested.hooks.some((h) => h.event === "PreToolUse" && h.matcher === "Write|Edit"),
   );
   check("hooks nested: timeout seconds → ms", nested.hooks.find((h) => h.event === "SessionStart")?.timeout === 5000);
@@ -188,6 +188,7 @@ async function main(): Promise<void> {
       (parsed.manifest?.hooks?.length ?? 0) === 1 &&
         parsed.manifest?.hooks?.[0]?.event === "PreToolUse" &&
         parsed.manifest?.hooks?.[0]?.matcher === "Write" &&
+        "command" in parsed.manifest.hooks[0] &&
         (parsed.manifest?.hooks?.[0]?.command.includes(goodRoot) ?? false) &&
         !(parsed.manifest?.hooks?.[0]?.command.includes("${PLUGIN_ROOT}") ?? true),
     );

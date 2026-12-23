@@ -11,7 +11,7 @@
  * The assertion throughout is the same one: fold the EVENTS, fold the RECORDS, demand they
  * match. Anything that mutates history without broadcasting fails it.
  */
-import { ConversationContext } from "../loop/context.ts";
+import { ConversationContext } from "../conversation/context.ts";
 import { historyChangeEmitter } from "../agent/run-support.ts";
 import { ListenerSink } from "../events/events.ts";
 import { SessionEventPublisher } from "../events/publisher.ts";
@@ -180,7 +180,7 @@ async function replayDoesNotRebroadcast(): Promise<void> {
   const events = new ListenerSink();
   const seen: AgentEvent[] = [];
   events.subscribe((event) => seen.push(event));
-  const { replayContext } = await import("../loop/context.ts");
+  const { replayContext } = await import("../conversation/context.ts");
   const restored = await replayContext(store, "main", historyChangeEmitter(events, "s5"));
 
   check("replay: history was restored", textsOf(restored.messages) === "persisted");

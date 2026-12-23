@@ -664,7 +664,7 @@ export class ToolCallComponent extends Container {
   // ── Live progress lines ──────────────────────────────────────────
   //
   // Populated by `appendProgress` whenever the tool emits an
-  // `onUpdate({kind:'status', text})` while still running. Used by
+  // `output.progress({kind:'status', text})` while still running. Used by
   // long-blocking tools (e.g. the MCP `authenticate` synthetic tool
   // whose 15-minute browser wait would otherwise display only a
   // spinner). Cleared when the result lands — the result is the
@@ -973,7 +973,7 @@ export class ToolCallComponent extends Container {
 
   /**
    * Append a live progress line emitted by the tool via
-   * `onUpdate({kind:'status', text})`. Splits on newlines so multi-line
+   * `output.progress({kind:'status', text})`. Splits on newlines so multi-line
    * status payloads render row-by-row. With `options.replace`, the previous
    * replaceable status block is swapped out first — periodic "still
    * waiting" updates would otherwise pile up to the cap with stale rows.

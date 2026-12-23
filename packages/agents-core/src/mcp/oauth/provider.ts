@@ -1,12 +1,12 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
-import type { OAuthClientProvider, OAuthDiscoveryState } from "@modelcontextprotocol/sdk/client/auth.js";
+import type { OAuthClientProvider, OAuthDiscoveryState } from "@modelcontextprotocol/client";
 import type {
   OAuthClientInformationFull,
   OAuthClientInformationMixed,
   OAuthClientMetadata,
   OAuthTokens,
-} from "@modelcontextprotocol/sdk/shared/auth.js";
+} from "@modelcontextprotocol/client";
 
 import type { McpOAuthClientConfig } from "../../config/schema.ts";
 import { type McpCredentialStore, canonicalMcpOAuthResource, mcpOAuthStoreKey } from "./store.ts";
@@ -98,6 +98,7 @@ export class McpOAuthClientProvider implements OAuthClientProvider {
 
   get clientMetadata(): OAuthClientMetadata {
     return {
+      application_type: "native",
       redirect_uris: [this.effectiveRedirectUri()],
       token_endpoint_auth_method: "none",
       grant_types: ["authorization_code", "refresh_token"],
@@ -112,28 +113,42 @@ export class McpOAuthClientProvider implements OAuthClientProvider {
     return this._state;
   }
 
-  clientInformation(): OAuthClientInformationMixed | undefined {
+  private key(suffix: string, ctx?: { issuer: string }): string {
+    const issuer = ctx?.issuer ?? this.authorizationServerUrl();
+    const partition = issuer ? "-" + createHash("sha256").update(issuer).digest("hex") : "";
+    return this.storeKey + partition + suffix;
+  }
+
+  authorizationServerUrl(): string | undefined {
+    return this.store.read<string>(this.storeKey + "-issuer.json");
+  }
+
+  saveAuthorizationServerUrl(url: string): void {
+    this.store.write(this.storeKey + "-issuer.json", url);
+  }
+
+  clientInformation(ctx?: { issuer: string }): OAuthClientInformationMixed | undefined {
     if (this._client !== undefined) {
       return {
         client_id: this._client.clientId,
         ...(this._client.clientSecret !== undefined ? { client_secret: this._client.clientSecret } : {}),
       };
     }
-    return this.store.read<OAuthClientInformationFull>(`${this.storeKey}${CLIENT_SUFFIX}`);
+    return this.store.read<OAuthClientInformationFull>(this.key(CLIENT_SUFFIX, ctx));
   }
 
-  saveClientInformation(info: OAuthClientInformationMixed): void {
+  saveClientInformation(info: OAuthClientInformationMixed, ctx?: { issuer: string }): void {
     // A pre-registered client is never persisted — the server config stays the source of truth.
     if (this._client !== undefined) return;
-    this.store.write(`${this.storeKey}${CLIENT_SUFFIX}`, info);
+    this.store.write(this.key(CLIENT_SUFFIX, ctx), info);
   }
 
-  tokens(): OAuthTokens | undefined {
-    return this.store.read<OAuthTokens>(`${this.storeKey}${TOKENS_SUFFIX}`);
+  tokens(ctx?: { issuer: string }): OAuthTokens | undefined {
+    return this.store.read<OAuthTokens>(this.key(TOKENS_SUFFIX, ctx));
   }
 
-  saveTokens(tokens: OAuthTokens): void {
-    this.store.write(`${this.storeKey}${TOKENS_SUFFIX}`, tokens);
+  saveTokens(tokens: OAuthTokens, ctx?: { issuer: string }): void {
+    this.store.write(this.key(TOKENS_SUFFIX, ctx), tokens);
   }
 
   redirectToAuthorization(url: URL): void {
@@ -161,16 +176,16 @@ export class McpOAuthClientProvider implements OAuthClientProvider {
     return this.store.read<OAuthDiscoveryState>(`${this.storeKey}${DISCOVERY_SUFFIX}`);
   }
 
-  invalidateCredentials(scope: "all" | "client" | "tokens" | "verifier" | "discovery"): void {
+  invalidateCredentials(scope: "all" | "client" | "tokens" | "verifier" | "discovery", ctx?: { issuer: string }): void {
     if (scope === "verifier") {
       this._codeVerifier = undefined;
       return;
     }
     if (scope === "tokens" || scope === "all") {
-      this.store.remove(`${this.storeKey}${TOKENS_SUFFIX}`);
+      this.store.remove(this.key(TOKENS_SUFFIX, ctx));
     }
     if (scope === "client" || scope === "all") {
-      this.store.remove(`${this.storeKey}${CLIENT_SUFFIX}`);
+      this.store.remove(this.key(CLIENT_SUFFIX, ctx));
     }
     if (scope === "discovery" || scope === "all") {
       this.store.remove(`${this.storeKey}${DISCOVERY_SUFFIX}`);

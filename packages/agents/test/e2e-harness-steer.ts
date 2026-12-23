@@ -45,7 +45,7 @@ async function skillReceiptsTrackConsumption(): Promise<void> {
     config: { defaults: { ...faux.harnessModel().config.defaults } }
   });
   try {
-    const session = await harness.createSession();
+    const session = await harness.sessions.create();
     const events: AgentEvent[] = [];
     session.onEvent((event) => { events.push(event); });
     const assertConsumed = (label: string, activation: SkillActivationResult): void => {
@@ -107,7 +107,7 @@ async function main(): Promise<void> {
     }],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const events: AgentEvent[] = [];
   session.onEvent((event) => { events.push(event); });
 

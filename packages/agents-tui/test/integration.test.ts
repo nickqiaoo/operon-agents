@@ -25,7 +25,7 @@ async function withSession(run: (harness: Harness, session: HarnessSession, work
     workDir,
   });
   try {
-    const session = await harness.createSession({ workDir });
+    const session = await harness.sessions.create({ workDir });
     await run(harness, session, workDir);
   } finally {
     await harness.close();
@@ -75,11 +75,11 @@ test('getTodos starts empty and stays a list', async () => {
 
 test('renameSession sets the title the picker and the terminal tab read', async () => {
   await withSession(async (harness, session) => {
-    await harness.renameSession(session.id, 'Ported the TUI');
-    assert.equal((await harness.getSessionSummary(session.id))?.title, 'Ported the TUI');
+    await harness.sessions.rename(session.id, 'Ported the TUI');
+    assert.equal((await harness.sessions.summary(session.id))?.title, 'Ported the TUI');
     // An empty title clears it rather than storing a blank one.
-    await harness.renameSession(session.id, '');
-    assert.equal((await harness.getSessionSummary(session.id))?.title, undefined);
+    await harness.sessions.rename(session.id, '');
+    assert.equal((await harness.sessions.summary(session.id))?.title, undefined);
   });
 });
 
@@ -150,18 +150,18 @@ test('a goal is created, paused, resumed and cancelled through the snapshots the
 
 test('a fork copies the session and can be opened on its own', async () => {
   await withSession(async (harness, session) => {
-    const forked = await harness.forkSession(session.id, { title: 'A copy' });
+    const forked = await harness.sessions.fork(session.id, { title: 'A copy' });
     assert.notEqual(forked.id, session.id);
-    assert.equal((await harness.getSessionSummary(forked.id))?.title, 'A copy');
-    await harness.closeSession(forked.id);
+    assert.equal((await harness.sessions.summary(forked.id))?.title, 'A copy');
+    await harness.sessions.close(forked.id);
   });
 });
 
 test('sessions list by workspace, which is what the picker filters on', async () => {
   await withSession(async (harness, session, workDir) => {
-    const listed = await harness.listSessions({ workDir });
+    const listed = await harness.sessions.list({ workDir });
     assert.ok(listed.some((summary) => summary.id === session.id));
-    assert.deepEqual(await harness.listSessions({ workDir: join(workDir, 'elsewhere') }), []);
+    assert.deepEqual(await harness.sessions.list({ workDir: join(workDir, 'elsewhere') }), []);
   });
 });
 

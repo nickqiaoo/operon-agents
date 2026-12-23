@@ -109,7 +109,7 @@ async function main(): Promise<void> {
       writeFileSync(join(dir, "AGENTS.md"), "initial project instruction");
       const environment = new CountingLocalEnvironment(dir);
       const compaction = new CompactionService();
-      const session = await openTestSession({ environment, capabilities: [{ name: "compaction", contract: "invariant" as const, service: compaction }] });
+      const session = await openTestSession({ environment, capabilities: [{ name: "compaction", service: compaction }] });
       const unknown: string[] = [];
       const agent = await buildAgentFromProfile(DEFAULT_AGENT_PROFILES["coder"]!, {
         tools: { Read: readTool, Write: writeTool }, // only these resolve; the rest are skipped

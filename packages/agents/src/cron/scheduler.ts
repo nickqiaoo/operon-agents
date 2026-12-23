@@ -7,7 +7,7 @@ import type { CronTask } from "./types.ts";
 export interface CronSchedulerOptions {
   readonly clocks: ClockSources;
   readonly source: () => readonly CronTask[];
-  readonly onFire: (task: CronTask, ctx: { readonly coalescedCount: number }) => void;
+  readonly onFire: (task: CronTask, ctx: { readonly coalescedCount: number; readonly through: number }) => void | boolean | Promise<boolean>;
   readonly isIdle: () => boolean;
   readonly isKilled?: () => boolean;
   readonly removeOneShot?: (id: string) => void;
@@ -20,6 +20,7 @@ export interface CronScheduler {
   start(): void;
   stop(): Promise<void>;
   tick(): void;
+  forget(id: string): void;
   getNextFireTime(): number | null;
   getNextFireForTask(taskId: string): number | null;
 }
@@ -34,13 +35,15 @@ export function createCronScheduler(opts: CronSchedulerOptions): CronScheduler {
   const parsedCache = new Map<string, ParsedCronExpression>();
   const lastSeenAt = new Map<string, number>();
   const seededFromDisk = new Set<string>();
-  const inFlight = new Set<string>();
+  const inFlight = new Map<string, Promise<void>>();
   let timerHandle: ReturnType<typeof setInterval> | null = null;
 
   function getParsed(expr: string): ParsedCronExpression {
     const cached = parsedCache.get(expr);
     if (cached !== undefined) return cached;
     const parsed = parseCronExpression(expr);
+    // The scheduler lives for the harness lifetime, including jobs since deleted.
+    if (parsedCache.size >= 256) parsedCache.delete(parsedCache.keys().next().value!);
     parsedCache.set(expr, parsed);
     return parsed;
   }
@@ -87,74 +90,67 @@ export function createCronScheduler(opts: CronSchedulerOptions): CronScheduler {
     if (tasks.length === 0) return;
 
     const now = clocks.wallNow();
-    try {
-      for (const task of tasks) {
-        try {
-          if (inFlight.has(task.id)) continue;
-          const parsed = getParsed(task.cron);
+    for (const task of tasks) {
+      try {
+        if (inFlight.has(task.id)) continue;
+        const parsed = getParsed(task.cron);
 
-          // Seed `lastSeenAt` from persisted `lastFiredAt` once per task (resume no-replay).
-          if (
-            !seededFromDisk.has(task.id) &&
-            task.lastFiredAt !== undefined &&
-            Number.isFinite(task.lastFiredAt) &&
-            task.lastFiredAt <= now &&
-            !lastSeenAt.has(task.id)
-          ) {
-            lastSeenAt.set(task.id, task.lastFiredAt);
-          }
-          seededFromDisk.add(task.id);
+        // Seed `lastSeenAt` from persisted `lastFiredAt` once per task (resume no-replay).
+        if (
+          !seededFromDisk.has(task.id) &&
+          task.lastFiredAt !== undefined &&
+          Number.isFinite(task.lastFiredAt) &&
+          task.lastFiredAt <= now &&
+          !lastSeenAt.has(task.id)
+        ) {
+          lastSeenAt.set(task.id, task.lastFiredAt);
+        }
+        seededFromDisk.add(task.id);
 
-          const seen = lastSeenAt.get(task.id);
-          const baseFromMs = seen !== undefined && seen > task.createdAt ? seen : task.createdAt;
+        const seen = lastSeenAt.get(task.id);
+        const baseFromMs = seen !== undefined && seen > task.createdAt ? seen : task.createdAt;
 
-          const nextFireAt = computeJitteredNext(task, parsed, baseFromMs);
-          if (nextFireAt === null) continue;
-          if (now < nextFireAt) continue;
+        const nextFireAt = computeJitteredNext(task, parsed, baseFromMs);
+        if (nextFireAt === null) continue;
+        if (now < nextFireAt) continue;
 
-          const ideal = computeNextCronRun(parsed, baseFromMs);
-          let coalescedCount = 1;
-          let lastDueMs: number | null = null;
-          if (task.recurring !== false && ideal !== null) {
-            const result = countCoalesced(task, parsed, ideal, now);
-            coalescedCount = Math.max(1, result.count);
-            lastDueMs = result.lastDueMs;
-          }
+        const ideal = computeNextCronRun(parsed, baseFromMs);
+        let coalescedCount = 1;
+        let lastDueMs: number | null = null;
+        if (task.recurring !== false && ideal !== null) {
+          const result = countCoalesced(task, parsed, ideal, now);
+          coalescedCount = Math.max(1, result.count);
+          lastDueMs = result.lastDueMs;
+        }
 
-          inFlight.add(task.id);
-          let delivered = false;
-          try {
-            onFire(task, { coalescedCount });
-            delivered = true;
-          } catch (error) {
-            debugLog(`onFire threw for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
-          }
-          if (!delivered) continue;
-
+        // Advance only after delivery was acknowledged. A busy session leaves its cursor
+        // untouched and never prevents another session from running in this tick.
+        const commit = () => {
           if (task.recurring === false) {
-            try {
-              removeOneShot?.(task.id);
-            } catch (error) {
-              debugLog(`removeOneShot threw for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
-            }
-            lastSeenAt.delete(task.id);
-            seededFromDisk.delete(task.id);
+            removeOneShot?.(task.id);
+            forget(task.id);
           } else {
             const advancedTo = lastDueMs ?? now;
             lastSeenAt.set(task.id, advancedTo);
-            try {
-              onAdvanceCursor?.(task.id, advancedTo);
-            } catch (error) {
-              debugLog(`onAdvanceCursor threw for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
-            }
+            onAdvanceCursor?.(task.id, advancedTo);
           }
-        } catch (error) {
-          debugLog(`tick failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
-        }
+        };
+        const result = onFire(task, { coalescedCount, through: lastDueMs ?? now });
+        if (result instanceof Promise) {
+          const delivery = result.then(ok => { if (ok) commit(); })
+            .catch(error => debugLog(`delivery failed for ${task.id}: ${error}`))
+            .finally(() => { inFlight.delete(task.id); });
+          inFlight.set(task.id, delivery);
+        } else if (result !== false) commit();
+      } catch (error) {
+        debugLog(`tick failed for task ${task.id}: ${error}`);
       }
-    } finally {
-      inFlight.clear();
     }
+  }
+
+  function forget(id: string): void {
+    lastSeenAt.delete(id);
+    seededFromDisk.delete(id);
   }
 
   function start(): void {
@@ -173,7 +169,7 @@ export function createCronScheduler(opts: CronSchedulerOptions): CronScheduler {
       clearInterval(timerHandle);
       timerHandle = null;
     }
-    inFlight.clear();
+    await Promise.allSettled(inFlight.values());
     lastSeenAt.clear();
     seededFromDisk.clear();
     parsedCache.clear();
@@ -214,5 +210,5 @@ export function createCronScheduler(opts: CronSchedulerOptions): CronScheduler {
     return nextFireFor(task);
   }
 
-  return { start, stop, tick, getNextFireTime, getNextFireForTask };
+  return { start, stop, tick, forget, getNextFireTime, getNextFireForTask };
 }

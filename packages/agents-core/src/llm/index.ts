@@ -3,6 +3,7 @@ export type {
   LlmRequest,
   CallOptions,
   HttpExchange,
+  ModelProviderOptions,
   ModelSettings,
   ThinkingBudgets,
   ThinkingLevel,
@@ -50,5 +51,6 @@ export {
   isContextOverflowStatusError,
   isContextOverflowErrorCode,
   isContextOverflowMessage,
+  isContextOverflowResponse,
   normalizeAPIStatusError,
 } from "./errors.ts";

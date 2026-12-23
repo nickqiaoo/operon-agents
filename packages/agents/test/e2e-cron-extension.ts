@@ -154,7 +154,7 @@ async function testExtensionSeams(): Promise<void> {
     extensions: [cronDef()],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
 
   const events: AgentEvent[] = [];
   session.onEvent((event) => events.push(event));
@@ -193,12 +193,12 @@ async function testExtensionSeams(): Promise<void> {
   const extEvents = events.filter((e) => e.type === "extension" && (e as { name?: string }).name === "cron.fired");
   check("seams: emitEvent surfaced a generic extension event named cron.fired", extEvents.length === 1);
 
-  // State: tasks survive close + resume (the extension reloads its registry from api.state).
+  // The harness retains jobs while the session is unloaded.
   const sessionId = session.id;
   await session.close();
-  const resumed = await harness.resumeSession(sessionId);
+  const resumed = await harness.sessions.resume(sessionId);
   const resumedHandle = resumed.extensionHandle<CronHandle>("cron");
-  check("seams: the registry survived resume through extension state", resumedHandle !== undefined && resumedHandle.listTasks().length === 2);
+  check("seams: the harness registry survived session resume", resumedHandle !== undefined && resumedHandle.listTasks().length === 2);
 
   await harness.close();
   faux.unregister();
@@ -209,10 +209,12 @@ async function testExtensionSeams(): Promise<void> {
 async function testSeamTeardown(): Promise<void> {
   const faux = registerFauxProvider();
   const harness = createHarness({
+    extensions: [cronExtension({ pollIntervalMs: null, jitter: NO_JITTER })],
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
+  await session.detachExtension("cron");
   await session.attachExtension(cronExtension({ pollIntervalMs: null, jitter: NO_JITTER }));
   check("teardown: while attached, /cron resolves and the handle exists",
     (await session.runCommand("/cron list")).ok && session.extensionHandle("cron") !== undefined);

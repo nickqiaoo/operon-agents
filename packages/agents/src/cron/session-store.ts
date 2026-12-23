@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { CronTask } from "./types.ts";
 
-export type SessionCronTaskInit = Omit<CronTask, "id" | "createdAt">;
+export type SessionCronTaskInit = Omit<CronTask, "id" | "createdAt" | "pending">;
 
 const ID_REGEX = /^[0-9a-f]{8}$/;
 const MAX_ID_ATTEMPTS = 8;
@@ -23,7 +23,8 @@ export class SessionCronStore {
   markFired(id: string, lastFiredAt: number): CronTask | undefined {
     const existing = this.tasks.get(id);
     if (existing === undefined) return undefined;
-    const updated: CronTask = { ...existing, lastFiredAt };
+    const { pending: _, ...task } = existing;
+    const updated: CronTask = { ...task, lastFiredAt };
     this.tasks.set(id, updated);
     return updated;
   }

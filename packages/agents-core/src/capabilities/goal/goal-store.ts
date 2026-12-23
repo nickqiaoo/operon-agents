@@ -32,6 +32,7 @@ export interface GoalSnapshot {
   readonly status: Exclude<GoalStatus, "complete">;
   readonly turnsUsed: number;
   readonly tokensUsed: number;
+  /** Time agents ran for this goal. Not the time it was paused, blocked, idle or closed. */
   readonly wallClockMs: number;
   readonly terminalReason?: string;
   readonly budget: GoalBudget & {
@@ -49,6 +50,8 @@ interface GoalRecord {
   turnsUsed: number;
   tokensUsed: number;
   startedAtMs: number;
+  /** Time spent on it: runs of the root agent while the goal was active. */
+  activeMs: number;
   terminalReason?: string;
 }
 
@@ -92,6 +95,8 @@ function normalizeBudget(input: GoalBudgetInput): GoalBudgetInput {
 
 export class GoalStore {
   private goal: GoalRecord | null = null;
+  /** Up to where the current run's time is in `activeMs`. Undefined between runs. */
+  private countedUntil: number | undefined;
   /** Set by the capability's provision; absent in a bare store (tests, replay). */
   private announce: ((snapshot: GoalSnapshot | null) => Promise<void>) | undefined;
   /** Persists the whole state after each change. Absent in a bare store (tests). */
@@ -104,6 +109,25 @@ export class GoalStore {
    */
   attachPersistence(persist: () => void): void {
     this.persist = persist;
+  }
+
+  /** The root agent starts or stops running. Only this time counts against the time budget. */
+  runStarted(): void {
+    this.countedUntil = Date.now();
+  }
+
+  runEnded(): void {
+    this.countTime();
+    this.countedUntil = undefined;
+    if (this.isActive()) this.changed();
+  }
+
+  /** Before anything that reads the time or changes whether it counts. */
+  private countTime(): void {
+    if (this.countedUntil === undefined) return;
+    const now = Date.now();
+    if (this.goal?.status === "active") this.goal.activeMs += Math.max(0, now - this.countedUntil);
+    this.countedUntil = now;
   }
 
   private changed(): void {
@@ -185,6 +209,7 @@ export class GoalStore {
   }
 
   update(input: UpdateGoalInput): GoalSnapshot | null {
+    this.countTime();
     if (input.status === "complete") {
       const had = this.goal !== null;
       this.goal = null;
@@ -203,6 +228,7 @@ export class GoalStore {
         turnsUsed: 0,
         tokensUsed: 0,
         startedAtMs: Date.now(),
+        activeMs: 0,
         terminalReason: input.reason,
       };
       this.changed();
@@ -227,14 +253,31 @@ export class GoalStore {
   }
 
   /**
-   * Account one finished turn of the ROOT agent, then auto-block if a budget is reached — one
-   * change, journaled once. Returns true when the budget blocked the goal. A subagent's turns
-   * are not the goal's: the goal driver never calls this for them.
+   * Count tokens as the ROOT agent spends them, whatever becomes of the turn. A subagent's are not
+   * the goal's. Not persisted by itself: the end of the turn, or of the run, does that.
    */
-  accountTurn(usage: Usage): boolean {
+  accountUsage(usage: Usage): void {
+    if (this.goal?.status === "active") this.goal.tokensUsed += usage.totalTokens;
+  }
+
+  /**
+   * Whether the turn under way has to stop. Only says so: `accountTurn` blocks the goal once that
+   * turn has ended. A turn budget counts whole turns, so it never cuts one short.
+   */
+  mustStopTurn(): boolean {
+    if (!this.isActive()) return false;
+    const reached = this.reachedBudget();
+    return reached !== undefined && reached !== "turn";
+  }
+
+  /**
+   * The ROOT agent's turn ended: block the goal if a budget is reached — one change, journaled
+   * once. Returns true when it was. A turn that was cancelled, failed or handed off is not
+   * `completed` and does not count as one, but what it spent does.
+   */
+  accountTurn(completed = true): boolean {
     if (this.goal === null) return false;
-    this.goal.turnsUsed += 1;
-    this.goal.tokensUsed += usage.totalTokens;
+    if (completed) this.goal.turnsUsed += 1;
     const blocked = this.applyBudget();
     this.changed();
     return blocked;
@@ -248,20 +291,20 @@ export class GoalStore {
 
   private applyBudget(): boolean {
     if (this.goal === null || this.goal.status !== "active") return false;
-    const { budget } = this.goal;
-    const overTurns = budget.turnBudget !== null && this.goal.turnsUsed >= budget.turnBudget;
-    const overTokens = budget.tokenBudget !== null && this.goal.tokensUsed >= budget.tokenBudget;
-    const overTime = budget.wallClockBudgetMs !== null && this.wallClockMs() >= budget.wallClockBudgetMs;
-    if (overTurns || overTokens || overTime) {
-      this.goal.status = "blocked";
-      this.goal.terminalReason = overTurns
-        ? "turn budget reached"
-        : overTokens
-          ? "token budget reached"
-          : "time budget reached";
-      return true;
-    }
-    return false;
+    const reached = this.reachedBudget();
+    if (reached === undefined) return false;
+    this.goal.status = "blocked";
+    this.goal.terminalReason = `${reached} budget reached`;
+    return true;
+  }
+
+  private reachedBudget(): "turn" | "token" | "time" | undefined {
+    if (this.goal === null) return undefined;
+    const { budget, turnsUsed, tokensUsed } = this.goal;
+    if (budget.tokenBudget !== null && tokensUsed >= budget.tokenBudget) return "token";
+    if (budget.wallClockBudgetMs !== null && this.wallClockMs() >= budget.wallClockBudgetMs) return "time";
+    if (budget.turnBudget !== null && turnsUsed >= budget.turnBudget) return "turn";
+    return undefined;
   }
 
   snapshot(): GoalSnapshot | null {
@@ -303,6 +346,7 @@ export class GoalStore {
   /** The whole durable state — see {@link GoalDurable}. */
   durable(): GoalDurable | null {
     if (this.goal === null) return null;
+    this.countTime();
     return { ...this.goal, budget: { ...this.goal.budget } };
   }
 
@@ -312,7 +356,8 @@ export class GoalStore {
   }
 
   private wallClockMs(): number {
-    return this.goal === null ? 0 : Math.max(0, Date.now() - this.goal.startedAtMs);
+    this.countTime();
+    return this.goal?.activeMs ?? 0;
   }
 }
 
@@ -326,6 +371,7 @@ function isGoalDurable(value: unknown): value is GoalDurable {
     typeof v["turnsUsed"] === "number" &&
     typeof v["tokensUsed"] === "number" &&
     typeof v["startedAtMs"] === "number" &&
+    typeof v["activeMs"] === "number" &&
     typeof budget === "object" &&
     budget !== null
   );

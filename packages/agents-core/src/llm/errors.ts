@@ -1,3 +1,6 @@
+import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
+import type { AssistantMessage } from "../protocol/index.ts";
+
 export class ChatProviderError extends Error {
   constructor(message: string) {
     super(message);
@@ -45,29 +48,32 @@ export class APIEmptyResponseError extends ChatProviderError {
   }
 }
 
-const CONTEXT_OVERFLOW_MESSAGE_PATTERNS: readonly RegExp[] = [
-  /context[ _-]?length/,
-  /(?:context[ _-]?window.*exceed|exceed.*context[ _-]?window)/,
-  /maximum context/,
-  /exceed(?:ed|s|ing)?\s+(?:the\s+)?max(?:imum)?\s+tokens?/,
-  /(?:too many tokens.*(?:prompt|input|context)|(?:prompt|input|context).*too many tokens)/,
-  /prompt is too long.*maximum/,
-  /input token count.*exceeds?.*maximum number of tokens/,
-  /request.*exceed(?:ed|s|ing)?.*model token limit/,
+/** Overflow wordings pi's list does not have yet. */
+const EXTRA_OVERFLOW_PATTERNS: readonly RegExp[] = [
+  // Anthropic, input plus max_tokens: "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000"
+  /exceeds? (?:the )?context limit/i,
 ];
+
+/**
+ * Whether the provider rejected (or silently truncated) this request for being larger than the
+ * window. Recognising the wording of each provider is pi's job: it talks to them. `contextWindow`
+ * adds the providers that cut the input to fit and answer `length` with no output at all.
+ */
+export function isContextOverflowResponse(message: AssistantMessage, contextWindow?: number): boolean {
+  // A `stop` that reports more input than the window is a real answer, so pi's check for that
+  // case is left out: discarding it would throw away work that was done and paid for.
+  if (message.stopReason === "length") return isContextOverflow(message, contextWindow);
+  if (message.stopReason !== "error") return false;
+  return isContextOverflow(message) || EXTRA_OVERFLOW_PATTERNS.some((pattern) => pattern.test(message.errorMessage ?? ""));
+}
 
 export function isContextOverflowErrorCode(code: string | null | undefined): boolean {
   return code === "context_length_exceeded";
 }
 
-/**
- * Message-text-only overflow detection, for the paths where the transport has already reduced
- * the error to a string (model adapters fold thrown errors into `stopReason: "error"` messages,
- * so class and status code are gone by the time the loop sees them).
- */
+/** `isContextOverflowResponse` for a caller that only has the error text. */
 export function isContextOverflowMessage(message: string): boolean {
-  const lowerMessage = message.toLowerCase();
-  return CONTEXT_OVERFLOW_MESSAGE_PATTERNS.some((pattern) => pattern.test(lowerMessage));
+  return isContextOverflowResponse({ stopReason: "error", errorMessage: message } as AssistantMessage);
 }
 
 export function isContextOverflowStatusError(statusCode: number, message: string): boolean {

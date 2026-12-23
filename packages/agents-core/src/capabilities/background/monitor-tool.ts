@@ -101,7 +101,7 @@ const MonitorInput = z.object({
  * allow running the same text as a one-off command, nor the other way round.
  */
 export function monitorTool(): Tool {
-  return defineTool({
+  const tool = defineTool({
     name: "Monitor",
     environmentScoped: true,
     description: MONITOR_DESCRIPTION,
@@ -154,6 +154,7 @@ export function monitorTool(): Tool {
       };
     },
   });
+  return { ...tool, forExecution: policy => policy.localTasks ? tool : undefined };
 }
 
 function errorResult(text: string): ToolResult {

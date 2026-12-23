@@ -94,11 +94,13 @@ async function main(): Promise<void> {
 
   let providerMessages: readonly Message[] = [];
   let providerSystem = "";
+  let reminder = "";
   const faux = registerFauxProvider();
   faux.setResponses([
     (context) => {
       providerMessages = context.messages;
       providerSystem = getCurrentSystemPrompt(context.messages);
+      reminder = JSON.stringify(context.messages.at(-1));
       return fauxAssistantMessage("continued", { stopReason: "stop" });
     },
   ]);
@@ -109,10 +111,11 @@ async function main(): Promise<void> {
   const result = await runner.run(agent, "continue", { session });
   faux.unregister();
 
-  check("recovery: background task recovered from origin", providerSystem.includes("recovered_task_id: bash-real"));
-  check("recovery: foreground agent id recovered from its shard meta", providerSystem.includes("recovered_agent_id: coder-real"));
-  check("recovery: foreground workflow id recovered from its journal", providerSystem.includes("recovered_run_id: wf-real"));
-  check("recovery: already-paired sibling omitted", !providerSystem.includes("tool_call_id: call-done"));
+  check("recovery: background task recovered from origin", reminder.includes("recovered_task_id: bash-real"));
+  check("recovery: foreground agent id recovered from its shard meta", reminder.includes("recovered_agent_id: coder-real"));
+  check("recovery: foreground workflow id recovered from its journal", reminder.includes("recovered_run_id: wf-real"));
+  check("recovery: the system prompt stays as it was, so the provider's cache still applies", !providerSystem.includes("recovered_"));
+  check("recovery: already-paired sibling omitted", !reminder.includes("tool_call_id: call-done"));
   check(
     "recovery: Core leaves protocol synthesis to Pi",
     !providerMessages.some((message) => message.role === "toolResult" && message.isError === true),

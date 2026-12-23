@@ -1,6 +1,5 @@
 export { Agent, defineAgent } from "./agent.ts";
 export { SessionClosedError, SessionInterruptedError, SessionNotInterruptedError, SteerTargetNotFoundError } from "./errors.ts";
-export type { OutputSchema } from "./agent.ts";
 export type { AgentConfig, AgentGuardrails, AgentRunContext } from "./agent.ts";
 
 export { Handoff, handoff, getTransferMessage, toFunctionToolName } from "./handoff.ts";
@@ -32,11 +31,11 @@ export type {
   ToolOutputGuardrailData,
 } from "./guardrail.ts";
 
-export { composeLoopHooks } from "./compose-hooks.ts";
+export { composeLoopHooks, composeProviderHooks } from "./compose-hooks.ts";
 
 
-/** Agent profile + session runtime → the params one request carries. Exported so embedders
- *  that drive `runTurn` directly resolve precedence the same way the Runner does. */
+/** Agent profile + session runtime → the params one request carries. Exported so a
+ *  host that calls the model itself resolves precedence the same way the Runner does. */
 export { resolveModelParams } from "./run-support.ts";
 
 export { Session, newSessionId } from "./session.ts";
@@ -52,9 +51,11 @@ export type {
   SessionOpenOptions,
   SessionEnvironmentInput,
   EnvironmentChange,
-  SessionPort,
+  RunSession,
 } from "./session.ts";
 
+export * from "./subagent-executor.ts";
+export { findAgentByName } from "./graph.ts";
 export { newAgentId } from "./subagent.ts";
 export type { SubagentRecord, SubagentStatus, AgentSpawnDetails } from "./subagent.ts";
 export {

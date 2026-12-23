@@ -119,7 +119,7 @@ async function until(condition: () => boolean, ms = 5_000): Promise<boolean> {
   return condition();
 }
 await managed.listen(0, "127.0.0.1");
-const address = managed.server.address();
+const address = managed.http.server.address();
 if (address === null || typeof address === "string") throw new Error("expected a TCP address");
 
 // The bot reads its configuration at import time, so point it at the server first. The default
@@ -182,8 +182,8 @@ try {
     promptContext: "# ENG-7 Add a hello file\nCreate hello.txt with a greeting.",
     author: { name: "Ada" },
   });
-  const sessionId = sessionIdForLinear(AGENT_SESSION);
-  check("created: the session is the Linear session", sessionId === `lin-${AGENT_SESSION}`);
+  const sessionId = (await sessionIdForLinear(AGENT_SESSION))!;
+  check("created: Linear resolves a server-issued id", sessionId.startsWith("sesn_"));
   check("created: ack came first", first.calls[0]?.kind === "ack", first.calls);
   check("created: the session took the issue as its title", (await client.sessions.retrieve(sessionId)).title === "ENG-7 Add a hello file");
   check("created: the environment is the default repository (no repo label)", (await client.sessions.retrieve(sessionId)).environment_id === "acme/demo", await client.sessions.retrieve(sessionId));
@@ -304,9 +304,9 @@ try {
     promptContext: "# ENG-8 Say hi",
     author: { name: "Ada" },
   });
-  check("repo: a labelled issue's session lives in that repository", outcomeOther.status === "completed" && (await client.sessions.retrieve(sessionIdForLinear(OTHER_SESSION))).environment_id === "acme/web", outcomeOther);
+  check("repo: a labelled issue's session lives in that repository", outcomeOther.status === "completed" && (await client.sessions.retrieve((await sessionIdForLinear(OTHER_SESSION))!)).environment_id === "acme/web", outcomeOther);
   check("repo: and cloned it", reposAsked.clone.at(-1) === "acme/web", reposAsked.clone);
-  const firstPrompt = (await client.sessions.events.list(sessionIdForLinear(OTHER_SESSION), { limit: 50 })).data.find((e) => e.type === "user.message");
+  const firstPrompt = (await client.sessions.events.list((await sessionIdForLinear(OTHER_SESSION))!, { limit: 50 })).data.find((e) => e.type === "user.message");
   check("repo: the model is told which repository it is in", JSON.stringify(firstPrompt).includes("Repository: acme/web"), firstPrompt);
   const unresolved = recorder();
   const outcomeUnresolved = await onLinearSession(unresolved.surface, {
@@ -318,7 +318,7 @@ try {
     text: "",
     author: { name: "Ada" },
   });
-  check("repo: a label that names no repository is refused with an explanation, and no session", outcomeUnresolved.status === "refused" && unresolved.of("error")[0]?.includes('"not a repo"') === true && (await client.sessions.retrieve(sessionIdForLinear("9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a")).catch(() => null)) === null, unresolved.calls);
+  check("repo: a label that names no repository is refused with an explanation, and no session", outcomeUnresolved.status === "refused" && unresolved.of("error")[0]?.includes('"not a repo"') === true && (await sessionIdForLinear("9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a")) === undefined, unresolved.calls);
 
   // ── 5. Answers, in isolation ───────────────────────────────────────────────────────────
   const approval = { type: "agent.tool_use", id: "sevt_a1", processed_at: null, name: "Bash", input: { detail: "rm -rf build" }, evaluated_permission: "ask" } as const;

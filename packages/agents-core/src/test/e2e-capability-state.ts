@@ -36,8 +36,10 @@ async function main(): Promise<void> {
   {
     const { goal, stored } = persistedGoal();
     goal.update({ objective: "ship", status: "active" });
-    goal.accountTurn(mkUsage(100));
-    goal.accountTurn(mkUsage(50));
+    for (const tokens of [100, 50]) {
+      goal.accountUsage(mkUsage(tokens));
+      goal.accountTurn();
+    }
     check("goal: one persist per change (create + 2 turns)", stored.length === 3);
     const restored = new GoalStore();
     restored.restore(stored.at(-1));
@@ -60,8 +62,8 @@ async function main(): Promise<void> {
     const { goal, stored } = persistedGoal();
     goal.update({ objective: "bounded", status: "active" });
     goal.setBudget({ turns: 2 });
-    goal.accountTurn(mkUsage(10));
-    const blocked = goal.accountTurn(mkUsage(10));
+    goal.accountTurn();
+    const blocked = goal.accountTurn();
     check("goal budget: second turn blocks the goal", blocked && goal.snapshot()?.status === "blocked");
     const restored = new GoalStore();
     restored.restore(stored.at(-1));

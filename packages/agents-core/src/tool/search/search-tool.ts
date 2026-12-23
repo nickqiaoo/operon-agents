@@ -1,13 +1,14 @@
 /**
  * The SearchTool builtin — the model-facing half of deferred tool loading.
  *
- * Built per turn over a snapshot of the deferred catalog (in `buildRunTools`),
+ * Built per request over a snapshot of the deferred catalog (in `prepareToolCatalog`),
  * so it can search names/descriptions without needing the live tool registry
  * at call time. Its result records the matched definitions in
  * `details.deferredToolSchemas`; the request projection (`withToolLoads`)
  * declares them to pi as a `toolsAdded` system message right after the load.
  */
 import { z } from "zod";
+import { describeContract } from "../identity.ts";
 import { defineTool } from "../define.ts";
 import { ToolAccesses } from "../access.ts";
 import type { Tool } from "../types.ts";
@@ -44,7 +45,7 @@ export function buildSearchTool(
   sourceNames: ReadonlyMap<string, string> = new Map(),
 ): Tool {
   // Neither later catalog mutations nor tool execution may rewrite a recorded definition.
-  const catalog = structuredClone(deferred);
+  const catalog = deferred.map(schema => describeContract(schema).schema);
   return defineTool({
     name: SEARCH_TOOL_NAME,
     description: DESCRIPTION,
@@ -63,7 +64,7 @@ export function buildSearchTool(
         details: {
           deferredToolSchemas: matches.map((name) => ({
             sourceName: sourceNames.get(name) ?? name,
-            schema: catalog.find((schema) => schema.name === name)!,
+            schema: structuredClone(catalog.find((schema) => schema.name === name)!),
           })),
         },
       };

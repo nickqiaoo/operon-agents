@@ -45,8 +45,6 @@ function toolResultText(messages: readonly Message[], name: string): { text: str
   return { text: m.content.map((c) => (c.type === "text" ? c.text : "")).join(""), isError: m.isError ?? false };
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-
 async function testPreToolUseBlock(dir: string, environment: LocalEnvironment): Promise<void> {
   const target = join(dir, "hook-denied.txt");
   const faux = registerFauxProvider();
@@ -140,13 +138,8 @@ async function testPostToolUseObserve(dir: string, environment: LocalEnvironment
   await runner.run(agent, "write then observe");
   faux.unregister();
 
-  // PostToolUse is fire-and-forget; poll briefly for its side effect.
-  let appeared = false;
-  for (let i = 0; i < 40 && !appeared; i++) {
-    if (existsSync(marker)) appeared = true;
-    else await sleep(25);
-  }
-  check("PostToolUse: fire-and-forget hook observed (side effect appeared)", appeared);
+  // A synchronous post hook has finished by the time the model sees the result.
+  check("PostToolUse: hook completed before the next step", existsSync(marker));
 }
 
 async function main(): Promise<void> {

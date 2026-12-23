@@ -45,7 +45,7 @@ async function stringIdRunsOnTheManager(): Promise<void> {
     modelManager: faux.runtime,
     config: { workDir: process.cwd(), defaults: { model: id, permission: permission } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const result = await session.prompt("hi");
   check("a string id runs on the harness manager", result.status === "completed" && result.output.includes("from manager"));
   check("the harness exposes the manager it was given", harness.modelManager === faux.runtime);
@@ -60,7 +60,7 @@ async function providersAreAddedInPlace(): Promise<void> {
   });
   check("a harness gets its own manager by default", harness.modelManager !== faux.runtime);
   harness.modelManager.models.setProvider(faux.provider);
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   session.setModel(`${faux.provider.id}/${faux.getModel().id}`);
   const result = await session.prompt("hi");
   check("a provider added in place is reachable by id", result.status === "completed" && result.output.includes("added later"));
@@ -136,7 +136,7 @@ async function harnessModelSettingsReachTheRequest(): Promise<void> {
     modelManager,
     config: { workDir: process.cwd(), defaults: { model: "corp/qwen", modelSettings: { temperature: 0.2, maxTokens: 123 }, permission: permission } }
   });
-    const session = await harness.createSession();
+    const session = await harness.sessions.create();
     await session.prompt("hi").catch(() => undefined);
     await harness.close();
   } finally {
@@ -151,7 +151,7 @@ async function badIdsFailClearly(): Promise<void> {
   const harness = createHarness({
     config: { workDir: process.cwd(), defaults: { model: "no-slash", permission: permission } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const message = await session.prompt("hi").then(() => "", (error: unknown) => String(error));
   check("a malformed id reports the expected form", message.includes("provider/model"));
   await harness.close();

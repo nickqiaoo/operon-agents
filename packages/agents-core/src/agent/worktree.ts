@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { errorMessage } from "../loop/errors.ts";
+import { errorMessage } from "../conversation/errors.ts";
 import type { Environment } from "../tool/environment.ts";
 
 /**

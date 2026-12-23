@@ -13,15 +13,15 @@
  * (f) A host that finds teammates in `onSessionOpened`: it sees the whole first turn; and when it
  *     throws, the spawn fails, nothing of the session is left (not even its record), and the name
  *     is free for a retry in the same team.
- * (g) A host whose `resolveSession` lays its own setup over every open (a workspace's limits,
- *     say): a teammate keeps its identity, prompt, model and mode across a park and a wake.
+ * (g) A host that resolves bindings on every open sees the workspace limits and the
+ *     teammate's own settings across a park and wake.
  */
 import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "../../agents/test/faux.ts";
-import { createHarness, resolveSessionConfig, type Harness } from "operon-agents";
+import { createHarness, type Harness } from "operon-agents";
 import type { AgentEvent } from "operon-agents-core";
 import {
   DEFAULT_MEMBER_INSTRUCTIONS,
@@ -73,7 +73,7 @@ async function spawnFrom(lead: { prompt(input: string): Promise<{ messages: unkn
 
 /** A lead that forms a team and spawns one teammate of `type`. */
 async function spawnOne(harness: Harness, faux: Faux, type: string, name: string): Promise<{ lead: { id: string }; spawned: string }> {
-  const lead = await harness.createSession();
+  const lead = await harness.sessions.create();
   return { lead, spawned: await spawnFrom(lead, faux, type, name, `t-${name}`) };
 }
 
@@ -129,11 +129,11 @@ function harnessWith(faux: Faux, options: Partial<PeerOptions>): Harness {
 /** The session of the roster member called `name`. */
 async function memberSession(harness: Harness, name: string) {
   const ref = (await harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE).list()).find((row) => row.name === name);
-  return ref === undefined ? undefined : harness.getSession(ref.sessionId);
+  return ref === undefined ? undefined : harness.sessions.get(ref.sessionId);
 }
 
 async function titleOf(harness: Harness, sessionId: string | undefined): Promise<string | undefined> {
-  return (await harness.listSessions()).find((summary) => summary.id === sessionId)?.title;
+  return (await harness.sessions.list()).find((summary) => summary.id === sessionId)?.title;
 }
 
 async function teammateDefaults(faux: Faux): Promise<void> {
@@ -145,7 +145,7 @@ async function teammateDefaults(faux: Faux): Promise<void> {
       pinned: { title: "Pinned one", config: { model: "faux/third" } },
     },
   });
-  const lead = await harness.createSession();
+  const lead = await harness.sessions.create();
   // The lead switched models at runtime: that is what an inheriting teammate takes.
   lead.setModel("faux/other");
   await spawnFrom(lead, faux, "coder", "c1", "crew");
@@ -173,7 +173,7 @@ async function teammateDefaults(faux: Faux): Promise<void> {
   check("teammateOf: a teammate's identity", identity?.name === "c1" && identity.type === "coder" && identity.team === `team:${lead.id}:crew` && identity.agentId === `team:${lead.id}:crew/c1`);
   check("teammateOf: the session it was spawned from", identity?.creatorSessionId === lead.id);
   check("teammateOf: an ordinary session is not a teammate", teammateOf(lead) === undefined);
-  const fork = coder === undefined ? undefined : await harness.forkSession(coder.id);
+  const fork = coder === undefined ? undefined : await harness.sessions.fork(coder.id);
   check("teammateOf: a fork of a teammate is not one", fork !== undefined && teammateOf(fork) === undefined);
   await harness.close();
 
@@ -183,13 +183,13 @@ async function teammateDefaults(faux: Faux): Promise<void> {
     [false, "CODER_ORDERS", "false drops the protocol, the type's instructions stay"],
   ] as const) {
     const other = harnessWith(faux, { memberInstructions, teammates: { coder: { instructions: "CODER_ORDERS" } } });
-    const otherLead = await other.createSession();
+    const otherLead = await other.sessions.create();
     await spawnFrom(otherLead, faux, "coder", "c2", "crew");
     check(`prompt: ${label}`, (await memberSession(other, "c2"))?.config.appendSystemPrompt === expected);
     await other.close();
   }
   const bare = harnessWith(faux, { memberInstructions: false, teammates: { plain: {} } });
-  await spawnFrom(await bare.createSession(), faux, "plain", "p2", "crew");
+  await spawnFrom(await bare.sessions.create(), faux, "plain", "p2", "crew");
   check("prompt: nothing to append appends nothing", (await memberSession(bare, "p2"))?.config.appendSystemPrompt === undefined);
   await bare.close();
 }
@@ -200,7 +200,7 @@ async function hostFindsTeammates(faux: Faux): Promise<void> {
   const firstTurn: AgentEvent[] = [];
   let failNext = false;
   let failedId: string | undefined;
-  harness.onSessionOpened((session, info) => {
+  harness.sessions.onOpened((session, info) => {
     const member = teammateOf(session);
     if (member === undefined || info.operation !== "create") return;
     if (failNext) {
@@ -214,7 +214,7 @@ async function hostFindsTeammates(faux: Faux): Promise<void> {
     });
   });
 
-  const lead = await harness.createSession();
+  const lead = await harness.sessions.create();
   await spawnFrom(lead, faux, "member", "dba", "ops");
   const types = firstTurn.map((event) => event.type);
   check("observe: the host sees the teammate's turn start", types.includes("agent.started"));
@@ -226,7 +226,7 @@ async function hostFindsTeammates(faux: Faux): Promise<void> {
   const broken = await spawnFrom(lead, faux, "member", "ops");
   check("failure: the lead is told why", broken.includes("Could not create teammate") && broken.includes("HOST_RECORD_BROKE"));
   check("failure: the name is not on the roster", !(await net.list()).some((ref) => ref.name === "ops"));
-  check("failure: the session is not open", failedId !== undefined && harness.getSession(failedId) === undefined);
+  check("failure: the session is not open", failedId !== undefined && harness.sessions.get(failedId) === undefined);
   check("failure: and its record is gone too", failedId !== undefined && (await harness.inspectSession(failedId, { includeDeleted: true })) === undefined);
 
   // Same lead, same team: the name is free again.
@@ -240,21 +240,19 @@ async function hostResolvesEveryOpen(faux: Faux): Promise<void> {
   const harness = createHarness({
     ...faux.harnessModel(),
     extensions: [peers({ visibility: sharedLabelVisibility, teammates: { coder: { instructions: "CODER_ORDERS", config: { permission: { mode: "auto" } } } } })],
-    // The final config, both on create (over what was asked) and on restore (over what was stored).
-    resolveSession: (request) => {
-      if (request.operation === "create" && request.origin.kind === "extension") return { config: resolveSessionConfig(workspace, request.requested.config ?? {}) };
-      if (request.operation === "restore") return { config: resolveSessionConfig(request.stored ?? {}, workspace) };
-      return undefined;
-    },
-    config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } },
+    resolveBindings: ({ operation, config }) => ({
+      context: [operation, config.limits?.maxTurns, config.permission?.mode].join("/"),
+    }),
+    config: { defaults: { ...faux.harnessModel().config.defaults, ...workspace, permission: { mode: "yolo" } } },
   });
-  const lead = await harness.createSession();
+  const lead = await harness.sessions.create();
   lead.setModel("faux/other");
   await spawnFrom(lead, faux, "coder", "c9", "crew");
   const born = await memberSession(harness, "c9");
   check("host config: a new teammate runs on the host's setup and keeps its own", born?.config.limits?.maxTurns === 7 && born.config.appendSystemPrompt?.endsWith("CODER_ORDERS") === true && teammateOf(born) !== undefined);
+  check("host bindings: a new teammate gets its own context", born?.context === "create/7/auto");
   const id = born!.id;
-  await harness.closeSession(id);
+  await harness.sessions.close(id);
 
   // A message to the parked teammate wakes it.
   faux.setResponses([
@@ -264,12 +262,12 @@ async function hostResolvesEveryOpen(faux: Faux): Promise<void> {
   ]);
   await lead.prompt("nudge");
   await settle();
-  const woken = harness.getSession(id);
+  const woken = harness.sessions.get(id);
   check("wake: the teammate was restored", woken !== undefined && woken !== born);
   check("wake: still a teammate (its seat survived)", woken !== undefined && teammateOf(woken)?.name === "c9");
   check("wake: its prompt survived", woken?.config.appendSystemPrompt === `${DEFAULT_MEMBER_INSTRUCTIONS}\n\nCODER_ORDERS`);
   check("wake: its model and mode survived", woken?.modelSetting === "faux/other" && woken.permissionMode === "auto");
-  check("wake: and the host's setup applies again", woken?.config.limits?.maxTurns === 7);
+  check("wake: the host rebuilds context from the effective setup", woken?.config.limits?.maxTurns === 7 && woken.context === "restore/7/auto");
   await harness.close();
 }
 

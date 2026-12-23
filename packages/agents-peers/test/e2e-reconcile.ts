@@ -51,8 +51,8 @@ async function main(): Promise<void> {
     const dir = await mkdtemp(join(tmpdir(), "peers-repo-"));
     const repo = createFilePeerRepo(dir);
     const { harness } = boot(repo);
-    const alice = await harness.createSession(asMember({ name: "alice", team: "t", type: "lead" }));
-    const bob = await harness.createSession(asMember({ name: "bob", team: "t", type: "dba", description: "Postgres tuning" }));
+    const alice = await harness.sessions.create(asMember({ name: "alice", team: "t", type: "lead" }));
+    const bob = await harness.sessions.create(asMember({ name: "bob", team: "t", type: "dba", description: "Postgres tuning" }));
 
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("Hub", { op: "send", to: "bob", message: "HELLO_BOB" }), { stopReason: "toolUse" }),
@@ -72,7 +72,7 @@ async function main(): Promise<void> {
     // The network is a HARNESS half: it exists as soon as the harness is built, before any
     // session. An ordinary session (no member param, no team formed) composes the extension
     // without touching the roster.
-    await restarted.harness.createSession();
+    await restarted.harness.sessions.create();
     // Through `list()`, the public entry point — it is what awaits seeding.
     const bobRef = (await restarted.net.list()).find((ref) => ref.name === "bob");
     check("seed: a parked teammate is back on the roster with no live event", bobRef?.status === "parked" && bobRef.kind === "session");
@@ -86,7 +86,7 @@ async function main(): Promise<void> {
     const dir = await mkdtemp(join(tmpdir(), "peers-repo-"));
     const repo = createFilePeerRepo(dir);
     const { harness, net } = boot(repo);
-    await harness.createSession(asMember({ name: "alice", team: "t" }));
+    await harness.sessions.create(asMember({ name: "alice", team: "t" }));
 
     // Planted directly: a live crash cannot be reproduced deterministically here, and the ledger's
     // contract is what matters — an entry survives, and reconcile decides what to do with it.
@@ -104,8 +104,8 @@ async function main(): Promise<void> {
     const dir = await mkdtemp(join(tmpdir(), "peers-repo-"));
     const repo = createFilePeerRepo(dir);
     const { harness, net } = boot(repo);
-    await harness.createSession(asMember({ name: "alice", team: "t" }));
-    const bob = await harness.createSession(asMember({ name: "bob", team: "t" }));
+    await harness.sessions.create(asMember({ name: "alice", team: "t" }));
+    const bob = await harness.sessions.create(asMember({ name: "bob", team: "t" }));
 
     // Plant a ledger entry as if a previous process had died mid-delivery.
     await repo.mailbox.enqueue({ messageId: "pm_lost", from: "t/alice", to: "t/bob", content: "SURVIVED_THE_CRASH", queuedAt: Date.now() });

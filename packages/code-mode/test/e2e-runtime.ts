@@ -183,6 +183,21 @@ async function main(): Promise<void> {
     check("a return value past the cap is cut and flagged", r.truncated && typeof r.value === "string" && r.value.length <= 1_001);
   }
   {
+    const r = await run('console.log("中🎯尾")', {}, { maxOutputBytes: 7 });
+    check("a partial console line ends on a full character", r.truncated && r.logs.join("") === "中");
+    const shared = await run('console.log("中🎯尾"); return 1', {}, { maxOutputBytes: 7 });
+    check("unused bytes at a character boundary still fit the answer",
+      shared.truncated && shared.logs.join("") === "中" && shared.value === 1);
+    const big = await run('return "中🎯尾".repeat(4)', {}, { maxOutputBytes: 11 });
+    check("a clipped return value budgets for the ellipsis and JSON quotes",
+      big.truncated && big.value === "中…" && Buffer.byteLength(JSON.stringify(big.value)) <= 11);
+    const escaped = await run('return { notes: "\\n".repeat(15) }', {}, { maxOutputBytes: 16 });
+    check("a clipped object preview also budgets for JSON escaping",
+      escaped.truncated && typeof escaped.value === "string" && Buffer.byteLength(JSON.stringify(escaped.value)) <= 16);
+    const tiny = await run('return "🎯"', {}, { maxOutputBytes: 1 });
+    check("a cap too small for a JSON string still holds", tiny.truncated && tiny.value === undefined);
+  }
+  {
     const r = await run("return () => 1");
     const big = await run("return 1n");
     check("a value that is not plain data is an invalid-output failure", r.error?.kind === "invalid-output" && big.error?.kind === "invalid-output");

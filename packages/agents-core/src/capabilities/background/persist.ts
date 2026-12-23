@@ -1,5 +1,6 @@
+import { CODE_ADDRESS } from "../../tool/execution/code-output.ts";
 import type { SessionStore, StateKey } from "../../store/index.ts";
-import { TERMINAL_STATUSES, type BackgroundTaskInfo, type BackgroundTaskStatus, type TaskOutputRef } from "./task.ts";
+import { TERMINAL_STATUSES, type BackgroundTaskInfo, type BackgroundTaskStatus, type TaskOutputRef } from "../../tool/background-task.ts";
 
 /**
  * Background-task persistence — the durable, per-task STATUS record that survives a process
@@ -10,9 +11,8 @@ import { TERMINAL_STATUSES, type BackgroundTaskInfo, type BackgroundTaskStatus, 
  * from the "append log is the only record" rule, documented in `store.ts`.
  *
  * A `PersistedTask` is the task's serializable status projection plus one stable `outputRef`.
- * Result bytes never live here: Bash points at a file, Agent at its conversation shard, and
- * Workflow at its journal. `schemaVersion: 2` is an intentional clean cut; older shapes are not
- * accepted or migrated.
+ * Bash points at a file, Agent at its conversation shard, Workflow at its journal and
+ * RunCode at its own output records. The task may also hold a small terminal preview.
  */
 export type PersistedTask = BackgroundTaskInfo & {
   readonly schemaVersion: 2;
@@ -45,6 +45,8 @@ export interface BackgroundTaskPersistence {
   readTask(taskId: string): Promise<PersistedTask | undefined>;
   /** Every persisted task, in unspecified order. */
   listTasks(): Promise<readonly PersistedTask[]>;
+  listPending?(): Promise<readonly PersistedTask[]>;
+  history?(limit: number, before?: number): Promise<{ data: readonly PersistedTask[]; next?: number }>;
   deleteTask(taskId: string): Promise<void>;
 }
 
@@ -53,7 +55,7 @@ export function isPersistedTaskTerminal(status: BackgroundTaskStatus): boolean {
   return TERMINAL_STATUSES.has(status);
 }
 
-const TASK_KINDS: ReadonlySet<string> = new Set(["process", "agent", "question", "workflow", "code"]);
+const TASK_KINDS: ReadonlySet<string> = new Set(["process", "agent", "question", "workflow", "code", "mcp"]);
 const STATUSES: ReadonlySet<string> = new Set([
   "running",
   "completed",
@@ -79,10 +81,31 @@ export function isValidPersistedTask(value: unknown): value is PersistedTask {
   if (typeof o["startedAt"] !== "number") return false;
   if (o["endedAt"] !== null && typeof o["endedAt"] !== "number") return false;
   if (!isValidOutputRef(o["outputRef"])) return false;
+  if (o.outputIncomplete !== undefined && typeof o.outputIncomplete !== "boolean") return false;
   if (o["kind"] === "process" && (o["outputRef"] as TaskOutputRef | undefined)?.kind !== "file") return false;
-  if (o["kind"] === "code" && (o["outputRef"] as TaskOutputRef | undefined)?.kind !== "file") return false;
+  if (o.kind === "code") {
+    const kind = (o.outputRef as TaskOutputRef | undefined)?.kind;
+    if (kind !== "code-run") return false;
+    if (o.result !== undefined && typeof o.result !== "string") return false;
+  }
   if (o["kind"] === "agent" && (o["outputRef"] as TaskOutputRef | undefined)?.kind !== "conversation") return false;
   if (o["kind"] === "workflow" && (o["outputRef"] as TaskOutputRef | undefined)?.kind !== "workflow-run") return false;
+  if (o["kind"] === "mcp") {
+    if (typeof o.sessionId !== "string" || !o.sessionId) return false;
+    if (o.pollIntervalMs !== undefined && (typeof o.pollIntervalMs !== "number" || !Number.isFinite(o.pollIntervalMs))) return false;
+    if (typeof o.serverName !== "string" || typeof o.serverFingerprint !== "string" || typeof o.toolName !== "string") return false;
+    if (o.ownerKey !== undefined && typeof o.ownerKey !== "string") return false;
+    if (o.remoteTaskId !== undefined && typeof o.remoteTaskId !== "string") return false;
+    if (o.result !== undefined && typeof o.result !== "string") return false;
+    const ref = o.outputRef as TaskOutputRef | undefined;
+    if (ref && (ref.kind !== "store" || !/^bg:mcp:[a-f0-9-]+$/.test(ref.address))) return false;
+    if (o.subscription !== undefined) {
+      const sub = o.subscription as Record<string, unknown>;
+      if (!sub || typeof sub.name !== "string" || !sub.arguments || typeof sub.arguments !== "object" || Array.isArray(sub.arguments) ||
+          !Array.isArray(sub.recentIds) || !sub.recentIds.every(id => typeof id === "string") ||
+          (sub.cursor !== null && typeof sub.cursor !== "string") || o.remoteTaskId !== undefined) return false;
+    }
+  }
   if (o["kind"] === "question" && o["outputRef"] !== undefined) return false;
   if (o["notificationQueuedAt"] !== undefined && typeof o["notificationQueuedAt"] !== "number") return false;
   if (o["notifiedAt"] !== undefined && typeof o["notifiedAt"] !== "number") return false;
@@ -93,8 +116,12 @@ function isValidOutputRef(value: unknown): value is TaskOutputRef | undefined {
   if (value === undefined) return true;
   if (typeof value !== "object" || value === null) return false;
   const ref = value as Record<string, unknown>;
-  if (ref["kind"] === "file") return typeof ref["path"] === "string" && ref["path"].length > 0;
-  if (ref["kind"] === "conversation" || ref["kind"] === "workflow-run") {
+  if (ref.kind === "code-run") return typeof ref.address === "string" && CODE_ADDRESS.test(ref.address);
+  if (ref["kind"] === "file") {
+    return typeof ref.path === "string" && ref.path.length > 0 &&
+      (ref.environmentId === undefined || (typeof ref.environmentId === "string" && /^[a-f0-9]{64}$/.test(ref.environmentId)));
+  }
+  if (ref["kind"] === "store" || ref["kind"] === "conversation" || ref["kind"] === "workflow-run") {
     return typeof ref["address"] === "string" && ref["address"].length > 0;
   }
   return false;
@@ -109,6 +136,11 @@ function isValidOutputRef(value: unknown): value is TaskOutputRef | undefined {
 // (tasks carry a large output tail elsewhere, so unlike cron they are not one whole blob).
 
 const INDEX_KEY: StateKey = "bg:index";
+const ACTIVE_KEY: StateKey = "bg:pending";
+function pending(task: PersistedTask) {
+  return !isPersistedTaskTerminal(task.status) ||
+    (task.notificationQueuedAt !== undefined && task.notifiedAt === undefined);
+}
 const taskKey = (taskId: string): StateKey => `bg:task:${taskId}`;
 
 export class StoreBackgroundTaskPersistence implements BackgroundTaskPersistence {
@@ -119,7 +151,14 @@ export class StoreBackgroundTaskPersistence implements BackgroundTaskPersistence
   }
 
   async writeTask(task: PersistedTask): Promise<void> {
+    // A crash may leave a redundant pointer. Never leave a persisted notice unindexed.
+    const active = await this.activeIds();
+    if (pending(task) && !active.includes(task.taskId)) await this.store.putState(ACTIVE_KEY, [...active, task.taskId]);
     await this.store.putState(taskKey(task.taskId), task);
+    if (!pending(task) && active.includes(task.taskId)) {
+      await this.store.putState(ACTIVE_KEY, active.filter(id => id !== task.taskId));
+    }
+    if (task.revision > 1 && active.includes(task.taskId)) return;
     const index = await this.readIndex();
     if (!index.includes(task.taskId)) {
       await this.store.putState(INDEX_KEY, [...index, task.taskId]);
@@ -141,7 +180,30 @@ export class StoreBackgroundTaskPersistence implements BackgroundTaskPersistence
     return out;
   }
 
+  private async activeIds(): Promise<string[]> {
+    const value = await this.store.getState(ACTIVE_KEY);
+    if (Array.isArray(value)) return value.filter((id): id is string => typeof id === "string");
+    const ids = (await this.listTasks()).filter(pending).map(task => task.taskId);
+    if (ids.length) await this.store.putState(ACTIVE_KEY, ids);
+    return ids;
+  }
+
+  async listPending() {
+    const tasks = await Promise.all((await this.activeIds()).map(id => this.readTask(id)));
+    return tasks.filter((t): t is PersistedTask => !!t && pending(t));
+  }
+
+  async history(limit: number, before?: number) {
+    const ids = await this.readIndex();
+    const end = Math.min(before ?? ids.length, ids.length);
+    const next = Math.max(0, end - limit);
+    const tasks = await Promise.all(ids.slice(next, end).reverse().map(id => this.readTask(id)));
+    return { data: tasks.filter((t): t is PersistedTask => !!t), ...(next ? { next } : {}) };
+  }
+
   async deleteTask(taskId: string): Promise<void> {
+    const active = await this.activeIds();
+    if (active.includes(taskId)) await this.store.putState(ACTIVE_KEY, active.filter(id => id !== taskId));
     await this.store.deleteState(taskKey(taskId));
     const index = await this.readIndex();
     if (index.includes(taskId)) {

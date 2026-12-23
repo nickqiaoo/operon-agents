@@ -95,7 +95,7 @@ export interface ToolCallBlockData {
    *  streaming. Renderer flips the header verb to "Truncated". */
   truncated?: boolean;
   /** The call entered its detachable window (`tool.detachable`): Ctrl+B may move it to the background. */
-  detachable?: boolean;
+  executionId?: string;
 }
 
 export interface ToolResultBlockData {

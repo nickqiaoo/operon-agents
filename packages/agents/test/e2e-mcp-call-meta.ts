@@ -1,5 +1,5 @@
 /**
- * `defaultCapabilities({ mcpCallMeta })`: every MCP tool call a session makes carries the host's
+ * `defaultCapabilities(ctx, { mcpCallMeta })`: every MCP tool call a session makes carries the host's
  * `_meta`, including calls over a connection the session borrows from a directory pool. Two
  * sessions in one directory share one connection and still say who is calling.
  */
@@ -40,9 +40,8 @@ async function main(): Promise<void> {
       ...faux.harnessModel(),
       infrastructure: () => ({ close: () => pool.close() }),
       sessionCapabilities: (ctx) =>
-        defaultCapabilities({
-          session: ctx,
-          workspaceMcp: { pool, workDir: ctx.workDir, servers },
+        defaultCapabilities(ctx, {
+          workspaceMcp: { pool, servers },
           mcpCallMeta: { "host/session": ctx.sessionId },
         }),
       config: { workDir: dir, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } },
@@ -53,8 +52,8 @@ async function main(): Promise<void> {
         fauxAssistantMessage(fauxToolCall("mcp__ws__who", {}), { stopReason: "toolUse" }),
         fauxAssistantMessage("done", { stopReason: "stop" }),
       ]);
-    const a = await harness.createSession({ workDir: dir });
-    const b = await harness.createSession({ workDir: dir });
+    const a = await harness.sessions.create({ workDir: dir });
+    const b = await harness.sessions.create({ workDir: dir });
     callOnce();
     await a.prompt("call it");
     callOnce();

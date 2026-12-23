@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 /**
  * What a capability can reach beyond hooks and tools — the surface extensions used to get only
  * through their own runtime:
@@ -6,7 +7,7 @@
  *  - `ctx.records()` / `ctx.record()`: named records, earlier processes first, never doubled;
  *  - `commands`: slash commands a capability adds to the session;
  *  - `provider`: header/payload/response hooks, composed across capabilities (and after any
- *    callback already on the request), isolated when the capability is detachable.
+ *    callback already on the request).
  */
 import { CommandRegistry, MemoryStore, readAudit, readLog, type Capability, type SessionContext } from "../index.ts";
 import { assembleCapabilities, openTestSession, testRunContext, withProviderHooks } from "../internal.ts";
@@ -26,7 +27,6 @@ function delay(ms: number): Promise<void> {
 function capturing(name: string, into: Map<string, SessionContext>, extra: Partial<Capability> = {}): Capability {
   return {
     name,
-    contract: "detachable",
     openSession: (ctx) => {
       into.set(name, ctx);
     },
@@ -107,7 +107,6 @@ async function main(): Promise<void> {
   {
     const hello: Capability = {
       name: "greeter",
-      contract: "detachable",
       commands: [{ name: "hello", description: "say hello", run: () => ({ ok: true, message: "hi" }) }],
     };
     const session = await openTestSession({ capabilities: [hello] });
@@ -122,7 +121,6 @@ async function main(): Promise<void> {
     const seen: string[] = [];
     const a: Capability = {
       name: "a",
-      contract: "detachable",
       provider: {
         headers: (headers) => ({ ...headers, "x-a": "1", "x-order": `${headers["x-order"] ?? ""}a` }),
         payload: (payload) => ({ payload: { ...(payload as object), a: true } }),
@@ -133,7 +131,6 @@ async function main(): Promise<void> {
     };
     const b: Capability = {
       name: "b",
-      contract: "detachable",
       provider: {
         headers: (headers) => ({ ...headers, "x-order": `${headers["x-order"] ?? ""}b` }),
         // No change: the previous payload must survive.
@@ -156,29 +153,16 @@ async function main(): Promise<void> {
     check("provider: every response observer runs", seen.join() === "a:200,b:200");
   }
 
-  // ── provider hooks of a detachable capability are isolated ──
   {
-    const diagnostics: string[] = [];
     const broken: Capability = {
       name: "broken",
-      contract: "detachable",
-      hookTimeoutMs: 40,
-      provider: {
-        headers: () => {
-          throw new Error("header boom");
-        },
-        response: () => new Promise(() => undefined),
-      },
+      provider: { headers: () => { throw new Error("header boom"); } },
     };
-    const assembled = await assembleCapabilities([broken], testRunContext(), { report: (d) => diagnostics.push(`${d.capability}/${d.phase}: ${d.message}`) });
+    const assembled = await assembleCapabilities([broken], testRunContext());
     const request = withProviderHooks({ messages: [] } as unknown as LlmRequest, assembled.providerHooks, { turnId: "t", stepNumber: 1 });
     const options = request.providerOptions as Record<string, (...args: unknown[]) => Promise<unknown>>;
-    const headers = (await options.transformHeaders!({ keep: "me" })) as Record<string, string>;
-    check("provider isolation: a throwing header hook leaves the headers unchanged", headers.keep === "me");
-    const startedAt = Date.now();
-    await options.onResponse!({ status: 200, headers: {} });
-    check("provider isolation: a stalled response observer is abandoned at its budget", Date.now() - startedAt < 1_000);
-    check("provider isolation: both failures are reported as hook warnings", diagnostics.some((d) => d.includes("provider.headers")) && diagnostics.some((d) => d.includes("provider.response")));
+    await assert.rejects(async () => options.transformHeaders!({}), /header boom/);
+    await assembled.stop();
   }
 
   const failed = checks.filter(([, passed]) => !passed);

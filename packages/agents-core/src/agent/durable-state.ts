@@ -17,6 +17,7 @@ interface Slot {
  */
 export class DurableStateWriter {
   private readonly slots = new Map<string, Slot>();
+  private readonly deferred = new Map<StateKey, { readonly read: () => unknown; readonly timer: ReturnType<typeof setTimeout> }>();
   private readonly store: SessionStore | undefined;
   private readonly logger: Logger;
 
@@ -29,6 +30,8 @@ export class DurableStateWriter {
   write(key: StateKey, read: () => unknown): Promise<void> {
     const store = this.store;
     if (store === undefined) return Promise.resolve();
+    clearTimeout(this.deferred.get(key)?.timer);
+    this.deferred.delete(key);
     let slot = this.slots.get(key);
     if (slot === undefined) {
       slot = { tail: Promise.resolve(), waiting: undefined };
@@ -51,6 +54,15 @@ export class DurableStateWriter {
     return write;
   }
 
+  /** Like `write`, for a value that moves often and may lag: everything asked for within `delayMs`
+   *  of the first request shares one write. `write` and `flush` carry it out at once. */
+  writeWithin(delayMs: number, key: StateKey, read: () => unknown): void {
+    if (this.store === undefined || this.deferred.has(key)) return;
+    const timer = setTimeout(() => { void this.write(key, read).catch(() => undefined); }, delayMs);
+    timer.unref?.();
+    this.deferred.set(key, { read, timer });
+  }
+
   /** Settles once every write asked for `key` so far has finished (succeeded or failed). */
   settled(key: StateKey): Promise<void> {
     return this.slots.get(key)?.tail ?? Promise.resolve();
@@ -58,6 +70,7 @@ export class DurableStateWriter {
 
   /** Settles once every write asked for so far has finished (succeeded or failed). */
   async flush(): Promise<void> {
+    for (const [key, { read }] of [...this.deferred]) void this.write(key, read).catch(() => undefined);
     await Promise.all([...this.slots.values()].map((slot) => slot.tail));
   }
 }

@@ -164,7 +164,8 @@ export function matchWildcardPattern(pattern: string, command: string): boolean 
   return new RegExp(`^${regexPattern}$`, "s").test(command);
 }
 
-const SAFE_ENV_VARS = new Set([
+/** Variables that change how a command prints, never what it runs. */
+export const SAFE_ENV_VARS: ReadonlySet<string> = new Set([
   "GOEXPERIMENT", "GOOS", "GOARCH", "CGO_ENABLED", "GO111MODULE",
   "RUST_BACKTRACE", "RUST_LOG",
   "NODE_ENV",

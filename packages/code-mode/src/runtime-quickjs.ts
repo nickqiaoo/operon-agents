@@ -492,6 +492,19 @@ function waitForLimit(signal: AbortSignal | undefined, deadline: number, halt: (
 /** Sentinel for a return value that cannot cross the boundary at all. */
 const INVALID_VALUE: unique symbol = Symbol("invalid-value");
 
+/** Only the first overflowing line/value needs a prefix. Count whole code
+ * points and, for a returned string, the bytes its escapes occupy in JSON. */
+function outputPrefix(text: string, bytes: number, serialized: boolean): string {
+  let end = 0;
+  for (const char of text) {
+    const size = serialized ? Buffer.byteLength(JSON.stringify(char)) - 2 : Buffer.byteLength(char);
+    if (size > bytes) break;
+    bytes -= size;
+    end += char.length;
+  }
+  return text.slice(0, end);
+}
+
 /**
  * Captured output under one byte cap shared by the logs and the return value. The return value
  * has priority: when it fits the cap on its own, logs are dropped from the end to make room,
@@ -513,8 +526,11 @@ class OutputLedger {
     const bytes = Buffer.byteLength(line, "utf8") + 1;
     if (this.used + bytes > this.capBytes) {
       const room = Math.max(0, this.capBytes - this.used - 1);
-      if (room > 0) this.logs.push(Buffer.from(line, "utf8").subarray(0, room).toString("utf8"));
-      this.used = this.capBytes;
+      const prefix = outputPrefix(line, room, false);
+      if (prefix) {
+        this.logs.push(prefix);
+        this.used += Buffer.byteLength(prefix) + 1;
+      }
       this.truncated = true;
       return;
     }
@@ -537,8 +553,11 @@ class OutputLedger {
     }
     const valueBytes = Buffer.byteLength(json, "utf8");
     if (valueBytes > this.capBytes) {
-      const cut = Buffer.from(json, "utf8").subarray(0, Math.max(0, this.capBytes - 1)).toString("utf8");
-      return { logs: [], truncated: true, value: `${cut}…` };
+      if (this.capBytes < 2) return { logs: [], truncated: true };
+      const suffix = this.capBytes >= 5 ? "…" : "";
+      const room = this.capBytes - 2 - Buffer.byteLength(suffix);
+      const prefix = outputPrefix(typeof value === "string" ? value : json, room, true);
+      return { logs: [], truncated: true, value: prefix + suffix };
     }
     while (this.used + valueBytes > this.capBytes && this.logs.length > 0) {
       const dropped = this.logs.pop() ?? "";

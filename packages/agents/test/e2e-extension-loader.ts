@@ -75,7 +75,7 @@ const harness = createHarness({
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-const session = await harness.createSession();
+const session = await harness.sessions.create();
 {
   const definition = await loader.load("echo-plugin");
   await session.attachExtension(definition);

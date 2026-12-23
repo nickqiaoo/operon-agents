@@ -39,8 +39,11 @@ export class CheckpointingSessionStore implements SessionStore {
   readonly rewrite?: (address?: string) => Promise<void>;
   readonly storageDir?: () => string | undefined;
 
+  readonly putSessionSettings?: SessionStore["putSessionSettings"];
+
   constructor(inner: SessionStore, sessionId: string) {
     this.inner = inner;
+    if (inner.putSessionSettings) this.putSessionSettings = inner.putSessionSettings.bind(inner);
     this.frames = new SessionProjection(sessionId, { history: false });
     if (inner.listStateKeys !== undefined) this.listStateKeys = () => inner.listStateKeys!();
     if (inner.watch !== undefined) this.watch = (options) => inner.watch!(options);
@@ -60,6 +63,16 @@ export class CheckpointingSessionStore implements SessionStore {
     for (const record of records) {
       if ((record.address ?? DEFAULT_ADDRESS) === address) this.frames.applyRecord(record);
     }
+  }
+
+  /** @internal Restore the remaining shards in one pass. A shard already in memory may
+   * have received new records (including queued input) since the snapshot. */
+  restoreFrames(records: readonly AgentRecord[]): SessionProjection {
+    const loaded = new Set(this.frames.directory().map(frame => frame.address));
+    for (const record of records) {
+      if (!loaded.has(record.address ?? DEFAULT_ADDRESS)) this.frames.applyRecord(record);
+    }
+    return this.frames;
   }
 
   /** How many turns have started at `address`, in what was restored and what was written since. */
@@ -90,6 +103,10 @@ export class CheckpointingSessionStore implements SessionStore {
 
   putState(key: StateKey, value: unknown): Promise<void> {
     return this.inner.putState(key, value);
+  }
+
+  beginStateSnapshot(): () => void {
+    return this.inner.beginStateSnapshot?.() ?? (() => {});
   }
 
   getState(key: StateKey): Promise<unknown | null> {

@@ -3,44 +3,39 @@
  * bundled in one place: disk sessions under `<homeDir>/sessions`, the local environment, a rotating
  * file log, file-backed MCP credentials, disk-discovered agent profiles, and the cron extension.
  *
- * It is a PRESET: pure data in (`LocalDeploymentOptions`), the three composition hooks out.
- * The `harness` hook registers the process-lived objects on the harness scope; the `sessionCapabilities`
- * hook builds each session's capability set. A hosted deployment writes its own preset the same
- * way (see `examples/managed-agents`) — there is still no "mode" inside the engine
- * (Architecture Invariant 7): this file only picks backends, and returns plain `HarnessOptions`
- * nothing downstream can distinguish.
+ * The paired server preset lives in server.ts. Both assemble a standard Harness.
  */
+import { createClaudeHookSettings } from "./claude-hooks.ts";
 import { homedir } from "node:os";
+import { localCronPersistence } from "./cron/persist.ts";
 import { cronExtension } from "./cron/index.ts";
 import { createModelManagerFromConfig } from "./providers.ts";
 import type { ModelManager } from "operon-agents-core";
+import { LocalInstructions, LocalSkills } from "./local-cache.ts";
+import { WorkspaceMcpPool } from "./workspace-mcp.ts";
 import { join, resolve } from "node:path";
 import {
   type HarnessConfig,
   type HookDef,
+  type HookRuntime,
   type Logger,
   type McpServerConfig,
   type PluginManager,
   DiskSessionRepository,
-  LocalEnvironment,
   McpOAuthService,
   RotatingFileSink,
-  SkillRegistry,
-  createMcpServers,
-  hookDefsFromConfig,
-  loadSkillRoots,
   loadHarnessConfig,
   loadAgentProfiles,
   resolveGlobalLogPath,
   sinkLogger,
 } from "operon-agents-core";
-import type { McpServersHandle } from "operon-agents-core";
 import {
   createHarness,
   defaultCapabilities,
-  type Harness,
+  isolatedFromProcess,
+  Harness,
+  HarnessConfigError,
   type HarnessOptions,
-  type HarnessInfrastructure,
 } from "./harness.ts";
 
 export interface LocalDeploymentOptions<TContext = unknown> extends Omit<HarnessOptions<TContext>, "config"> {
@@ -50,22 +45,30 @@ export interface LocalDeploymentOptions<TContext = unknown> extends Omit<Harness
    * the harness itself only knows `HarnessInfrastructure.sessionRepository`.)
    */
   readonly homeDir?: string;
+  /** Evict quiet sessions with reproducible bindings. Per-open caller bindings pin the
+   * instance. Use resolveBindings to reconstruct resources on each open. */
+  readonly sessionIdleTimeoutMs?: number;
   readonly config?: HarnessConfig;
   /**
    * MCP servers every session sees unless its own configuration says otherwise — the same thing as
-   * `config.defaults.mcp.servers`, which these are laid over. Connected once for the process.
+   * `config.defaults.mcp.servers`, which these are laid over. Borrowed per work directory as sessions open.
    */
   readonly mcpServers?: Record<string, McpServerConfig>;
   /** Installed-plugin manager, if any. Loaded once here, then handed out as `HarnessInfrastructure.pluginManager`. */
   readonly pluginManager?: PluginManager;
-  /** Shell hooks already built as HookDefs, run for every session ahead of the ones its
+  /** User hooks already built as HookDefs, run for every session ahead of the ones its
    *  configuration names (`config.defaults.hooks`, or a session's own). */
   readonly hooks?: readonly HookDef[];
+  /** Trusted settings files to import, in order. Applies to every session on this harness. */
+  readonly claudeHookSettings?: readonly string[];
+  /** Watch only the explicit Claude hook settings paths. Off by default. */
+  readonly watchSettings?: boolean;
+  readonly hookRuntime?: HookRuntime;
   /** Discover agent profiles from disk (`<homeDir>/agents` + `<cwd>/.agents/agents`). Default true. */
   readonly loadDiskProfiles?: boolean;
   /** Diagnostics logger. Defaults to a rotating file under `<homeDir>/logs`. */
   readonly logger?: Logger;
-  /** Context budget for the default compaction capability. */
+  /** Compact as if the window were no larger than this. Defaults to the model's own window. */
   readonly maxContextTokens?: number;
   /** {@link HarnessOptions.modelManager}. Omitted, it is built from `<homeDir>/providers.toml`. */
   readonly modelManager?: ModelManager;
@@ -79,20 +82,23 @@ export interface LocalDeploymentOptions<TContext = unknown> extends Omit<Harness
  * Configuration is whatever the caller passes as `config`. Without one the preset reads the
  * `config.toml` files itself — `loadHarnessConfig({ homeDir, cwd })`, user < project < local. A host
  * that wants the files plus its own adjustments loads them, edits the result, and passes it.
+ *
+ * The options are for ONE harness: its session capabilities use what its `infrastructure` opened.
  */
 export async function localHarnessOptions<TContext>(
-  options: LocalDeploymentOptions<TContext>,
+  options: Omit<LocalDeploymentOptions<TContext>, "sessionIdleTimeoutMs">,
 ): Promise<HarnessOptions<TContext>> {
-  const { homeDir: home, mcpServers, pluginManager, hooks, loadDiskProfiles, logger, maxContextTokens, modelManager, loadConfiguredProviders, infrastructure, sessionCapabilities, extensions, ...engine } = options;
-  // Filled by the `infrastructure` half below, read by the `sessionCapabilities` half — one process, one set.
-  let sharedParts: HarnessInfrastructure = {};
-  // Set when the shared skill scan ran through a LocalEnvironment at the default workDir (the host
-  // named no environment): that catalog only describes sessions rooted there.
-  let sharedSkillsWorkDir: string | undefined;
+  if ("sessionIdleTimeoutMs" in options) throw new HarnessConfigError("sessionIdleTimeoutMs needs the harness itself; pass it to createLocalHarness");
+  const { homeDir: home, mcpServers, pluginManager, hooks, claudeHookSettings, watchSettings, hookRuntime, loadDiskProfiles, logger, maxContextTokens, modelManager, loadConfiguredProviders, infrastructure, sessionCapabilities, extensions, ...engine } = options;
+  const skills = new LocalSkills();
+  const instructions = new LocalInstructions();
+  /** Built with the rest of the infrastructure, which is up before any session opens. */
+  let workspaceMcp: WorkspaceMcpPool | undefined;
   const homeDir = home ?? join(homedir(), ".agents");
   // The servers every session sees by default are one set, however they were named: in the
   // configuration, or through this preset's own option. A session that names its servers replaces it.
   const loadedConfig = options.config ?? await loadHarnessConfig({ homeDir, cwd: process.cwd() });
+  const imported = claudeHookSettings?.length ? await createClaudeHookSettings(claudeHookSettings, watchSettings === true, logger) : undefined;
   const configured = loadedConfig.defaults.mcp;
   const defaultServers = configured === false ? undefined : { ...(configured?.servers ?? {}), ...(mcpServers ?? {}) };
   const config: HarnessConfig = {
@@ -128,89 +134,72 @@ export async function localHarnessOptions<TContext>(
     ...(extraSubagentProfiles !== undefined ? { extraSubagentProfiles } : {}),
     ...(runtime !== undefined ? { modelManager: runtime } : {}),
     infrastructure: async () => {
-      // Disk sessions under <homeDir>/sessions; diagnostics roll on disk under <homeDir>/logs.
-      // The MCP connections, the skill scan and the OAuth store are process-wide: one set for
-      // every session this harness opens, built once, here.
-      const oauthService = new McpOAuthService({ homeDir });
-      const configs = { ...(defaultServers ?? {}), ...(pluginManager?.mcpServerConfigs() ?? {}) };
-      let servers: McpServersHandle | undefined;
-      if (Object.keys(configs).length > 0) {
-        servers = createMcpServers(configs, { oauthService });
-        // The set has no session and no event sink of its own: failures surface through
-        // `onStatusChange`, which each session subscribes to when it views it.
-        await servers.connect({ sessionId: "" });
-      }
       const fromHost = await infrastructure?.();
-      // Skills follow the EXECUTION environment, not the host's disk: the catalog the model sees
-      // must be the one whose scripts its Bash can reach. A host that named an environment above
-      // is scanned through it; an environment FACTORY (one per session) has no single filesystem
-      // to scan, so there is no shared registry then and each session scans through its own.
-      //
-      // A host that named none gets NO harness-wide environment: each session runs in a
-      // LocalEnvironment at its own workDir (the harness's fallback). The shared scan then goes
-      // through the default workDir and is reused only by sessions rooted there.
-      const hostEnvironment = fromHost?.environment;
-      const defaultWorkDir = resolve(config.workDir ?? process.cwd());
-      const scanEnvironment = hostEnvironment ?? new LocalEnvironment(defaultWorkDir);
-      let skillRegistry = fromHost?.skillRegistry;
-      if (skillRegistry === undefined && typeof scanEnvironment !== "function") {
-        skillRegistry = new SkillRegistry();
-        await loadSkillRoots(scanEnvironment, skillRegistry, {
-          ...(pluginManager !== undefined ? { roots: pluginManager.skillRoots(), includeDefaultRoots: true } : {}),
-        });
-        if (hostEnvironment === undefined) sharedSkillsWorkDir = defaultWorkDir;
-      }
-      sharedParts = {
+      const oauthService = fromHost?.oauthService ?? new McpOAuthService({ homeDir });
+      const pool = workspaceMcp = new WorkspaceMcpPool({ oauthService });
+      const localLogger = logger ?? sinkLogger(new RotatingFileSink({ path: resolveGlobalLogPath({ homeDir }) }));
+      const stopWatching = imported?.watch?.(fromHost?.logger ?? localLogger);
+      return {
+        readLocalInstruction: (path, read) => instructions.read(path, read),
         sessionRepository: new DiskSessionRepository(homeDir),
-        logger: logger ?? sinkLogger(new RotatingFileSink({ path: resolveGlobalLogPath({ homeDir }) })),
+        logger: localLogger,
         oauthService,
-        ...(hostEnvironment !== undefined ? { environment: hostEnvironment } : {}),
-        // With the configurations beside the connections, a session whose own setup names one of
-        // these very servers views the shared connection instead of opening a second one.
-        ...(servers !== undefined ? { mcpServers: servers, mcpServerConfigs: configs } : {}),
-        ...(skillRegistry !== undefined ? { skillRegistry } : {}),
         ...(pluginManager !== undefined ? { pluginManager } : {}),
         ...fromHost,
         close: async () => {
-          await fromHost?.close?.();
-          await servers?.shutdown();
+          stopWatching?.();
+          try { await pool.close(); } finally { await fromHost?.close?.(); }
         },
       };
-      return sharedParts;
     },
     sessionCapabilities:
       sessionCapabilities ??
-      ((ctx) =>
-        defaultCapabilities({
-          // What the session sees is its configuration's to say — isolation and credentials
-          // included; where a connection comes from (the process's shared set, or the session's
-          // own) follows from that.
-          session: ctx,
-          shared: sessionSharedParts(sharedParts, sharedSkillsWorkDir, ctx.workDir),
-          ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
-          ...(pluginManager !== undefined ? { pluginManager } : {}),
-          hooks: [...(hooks ?? []), ...hookDefsFromConfig(ctx.config.hooks ?? [])],
-        })),
-    // Cron rides the extension channel now: LOCAL deployments attach it, the server profile
-    // simply doesn't — Invariant 7 ("cron is local-only") is structural, not an option to pass.
-    extensions: [cronExtension(), ...(extensions ?? [])],
+      (async (ctx) => {
+        // The shared caches describe this machine, so only a session running on it reads them.
+        const local = !isolatedFromProcess(ctx) && ctx.shared.environment === undefined;
+        const wanted = ctx.config.skills;
+        const standardSkills = wanted !== false && wanted?.roots === undefined && wanted?.includeDefaultRoots === undefined;
+        const skillRegistry = ctx.shared.skillRegistry ??
+          (local && standardSkills ? await skills.get(resolve(ctx.workDir), pluginManager?.skillRoots() ?? []) : undefined);
+        return defaultCapabilities({ ...ctx, shared: { ...ctx.shared, skillRegistry } }, {
+          workspaceMcp: local && workspaceMcp !== undefined ? { pool: workspaceMcp, servers: defaultServers } : undefined,
+          maxContextTokens,
+          pluginManager,
+          hookRuntime,
+          hostHooks: hooks,
+          connectHookSettings: imported?.connect,
+        });
+      }),
+    // One local scheduler can wake a job even when its session is unloaded.
+    extensions: [cronExtension({ persistence: localCronPersistence(join(homeDir, "cron.json")) }), ...(extensions ?? [])],
   };
 }
 
 /**
- * The local entry point: one harness per process, one `createSession()` per conversation on it.
+ * A local process owns one harness and calls `sessions.create()` for each conversation.
  * Its `close()` closes those sessions and then the harness scope — the cron timer, the workspace
  * MCP connections and the rotating log handle all live there, so nothing else tears them down.
  */
-export async function createLocalHarness<TContext = unknown, TOutput = unknown>(
-  options: LocalDeploymentOptions<TContext>,
-): Promise<Harness<TContext, TOutput>> {
-  return createHarness<TContext>(await localHarnessOptions(options)) as Harness<TContext, TOutput>;
-}
-
-/** The shared parts a session may reuse: all of them, less a skill catalog scanned for another workDir. */
-function sessionSharedParts(parts: HarnessInfrastructure, skillsWorkDir: string | undefined, workDir: string): HarnessInfrastructure {
-  if (skillsWorkDir === undefined || resolve(workDir) === skillsWorkDir) return parts;
-  const { skillRegistry: _skillRegistry, ...rest } = parts;
-  return rest;
+export async function createLocalHarness<TContext = unknown>(
+  options: LocalDeploymentOptions<TContext> = {},
+): Promise<Harness<TContext>> {
+  const { sessionIdleTimeoutMs: timeout, ...deployment } = options;
+  if (timeout !== undefined && (!Number.isFinite(timeout) || timeout < 0)) throw new RangeError("Invalid sessionIdleTimeoutMs");
+  const assembled = await localHarnessOptions(deployment);
+  if (!timeout) return createHarness<TContext>(assembled) as Harness<TContext>;
+  const harness: Harness<TContext> = new Harness<TContext>({
+    ...assembled,
+    infrastructure: async () => {
+      const parts = await assembled.infrastructure!();
+      const timer = setInterval(() => {
+        for (const session of harness.sessions.loaded.values()) {
+          if (session.hasCallerBindings) continue;
+          void session.tryUnload(timeout).catch(error => parts.logger?.log("warn", "idle unload failed", { sessionId: session.id, error: String(error) }));
+        }
+      }, Math.min(timeout, 30_000));
+      timer.unref();
+      return { ...parts, close: async () => { clearInterval(timer); await parts.close?.(); } };
+    },
+  });
+  return harness;
 }

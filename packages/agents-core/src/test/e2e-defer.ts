@@ -278,7 +278,7 @@ const SLACK_PI: PiTool = {
   parameters: slackTool.schema.parameters as PiTool["parameters"],
 };
 
-/** The transcript `executeStep` sends after a SearchTool load, as pi receives it. */
+/** The transcript `AgentStep` sends after a SearchTool load, as pi receives it. */
 function wireContext(api: Api, provider: string, model: string): TranscriptContext {
   return {
     messages: [

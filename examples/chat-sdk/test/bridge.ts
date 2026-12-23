@@ -27,7 +27,7 @@ import { createHarness, createModelManager, defineAgent, defineModel } from "ope
 import {
   allowAllRequests,
   createManagedHttpServer,
-  DiskManagedSessionMetadataStore,
+  DiskManagedSessionStore,
   MemoryEventBroadcaster,
   MemorySessionWork,
   SessionService,
@@ -68,11 +68,11 @@ const repository = new DiskSessionRepository(home);
 const harness = createHarness({
     modelManager: runtime,
     infrastructure: () => ({ sessionRepository: repository }),
-    sessionCapabilities: () => [compactionCapability({ maxContextTokens: 200_000 })],
+    sessionCapabilities: () => [compactionCapability()],
     config: { workDir: work, defaults: { model: `${descriptor.provider}/${descriptor.id}`, agent: "default", subagents: false, permission: { mode: "workspace" } } },
     registry: { agents: { default: defineAgent({ name: "analyst", model, instructions: "You are a research analyst.", tools }) } }
   });
-const metadataStore = new DiskManagedSessionMetadataStore(join(home, "managed"));
+const metadataStore = new DiskManagedSessionStore(join(home, "managed"));
 const environments = new StaticEnvironmentRegistry({ research: { workDir: work } });
 // The in-process broadcaster, with a hook for pass 5: events published right after a given one,
 // as if the worker had emitted them there.
@@ -86,8 +86,8 @@ class InjectingBroadcaster extends MemoryEventBroadcaster {
 const broadcaster = new InjectingBroadcaster();
 const sessionWork = new MemorySessionWork();
 // One tenant, one shared workspace: the test runs the worker single-tenant on purpose.
-const worker = new SessionWorker({ profile: "single-tenant", harness, repository, metadataStore, environments, broadcaster, work: sessionWork, defaultAgentId: "analyst" });
-worker.start();
+const worker = new SessionWorker({ profile: "single-tenant", harness, metadataStore, environments, broadcaster, work: sessionWork, defaultAgentId: "analyst" });
+await worker.start();
 const service = new SessionService({ work: sessionWork, metadataStore, broadcaster });
 const managed = createManagedHttpServer({ service, authorize: allowAllRequests, heartbeatMs: 50 });
 await managed.listen(0, "127.0.0.1");

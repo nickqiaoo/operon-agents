@@ -256,6 +256,22 @@ async function testDefaultRootsMerge(environment: LocalEnvironment, dir: string)
   }
 }
 
+/** The catalog stays in the context for the whole session, so its size has a ceiling. */
+function testListingBudget(): void {
+  const listing = (count: number): string => {
+    const registry = new SkillRegistry();
+    for (let i = 0; i < count; i++) {
+      registry.register({ name: `skill-${i}`, description: "d".repeat(900), path: "", dir: "", content: "", source: "user",
+        metadata: { whenToUse: "w".repeat(5_000) } });
+    }
+    return registry.getModelSkillListing();
+  };
+  check("listing: when-to-use is shortened like the description", listing(1).length < 600 && listing(1).includes("When to use: www"));
+  check("listing: many skills share one budget, and each keeps a description", listing(60).length <= 16_000 && listing(60).split("ddd").length > 60);
+  const crowded = listing(700);
+  check("listing: past that every skill is still named", crowded.includes("- skill-699") && !crowded.includes("ddd") && crowded.length <= 16_000);
+}
+
 async function main(): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "agent-fw-skills-e2e-"));
   const environment = new LocalEnvironment(dir);
@@ -268,6 +284,7 @@ async function main(): Promise<void> {
     await testFlowSkillSubRunner(environment, roots);
     await testSessionSkillService(environment, roots);
     await testDefaultRootsMerge(environment, dir);
+    testListingBudget();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1,15 +1,17 @@
-import { cp, mkdir, readdir, rm, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { CatalogSessionStore, type DurableSessionState, type SessionCatalogObserver } from "./catalog-store.ts";
 import { DiskSessionStore } from "./disk-store.ts";
+import { assertSessionLease, type SessionLease } from "./lock.ts";
 import { MemoryStore } from "./log-store.ts";
 import {
-  appendSessionCatalogRecord,
-  readSessionCatalog,
+  appendSessionCatalogRecord, applyCatalogRecord, beginCatalogUpdate, loadSessionCatalog,
+  pendingCatalogUpdates, replaceSessionCatalog, withCatalogWrite, withSessionWrite,
+  type CatalogSnapshot,
   type DiskSessionCatalogEntry,
   type DiskSessionCatalogRecord,
 } from "./session-catalog.ts";
-import { AUDIT_ADDRESS, type SessionStore } from "./store.ts";
+import { AUDIT_ADDRESS, SESSION_USAGE_KEY, type SessionStore } from "./store.ts";
 import type { Usage } from "../protocol/index.ts";
 import { encodeWorkdirKey, normalizeWorkDir } from "./workdir-key.ts";
 
@@ -48,6 +50,8 @@ export interface SessionSummary {
 }
 
 export interface SessionHandle {
+  /** Identity read by open(). Missing on older adapters, where the host falls back to get(). */
+  readonly metadata?: Pick<SessionMeta, "ownerKey" | "title">;
   readonly id: string;
   readonly workDir: string;
   readonly createdAt: number;
@@ -55,6 +59,7 @@ export interface SessionHandle {
 }
 
 export interface CreateSessionInput {
+  readonly lease?: SessionLease;
   readonly id?: string;
   readonly workDir: string;
   /**
@@ -63,14 +68,15 @@ export interface CreateSessionInput {
    * `workDir` partitions a local deployment by project directory. A server serving many users
    * passes one key per user, so `list()` structurally cannot return another user's sessions.
    *
-   * NOT access control: `open()`/`get()` still resolve any id regardless of key. Enforcing who
-   * may touch a session stays with the host (see the managed server's `authorize` hook).
+   * Pass the authenticated key to point operations too. Omitting it grants host-level access.
    */
   readonly ownerKey?: string;
   readonly title?: string;
 }
 
 export interface ForkSessionInput {
+  /** Restrict the source independently of the destination. */
+  readonly sourceOwnerKey?: string;
   readonly id?: string;
   /** Defaults to the source session's key, so a fork stays in its owner's partition. */
   readonly ownerKey?: string;
@@ -85,7 +91,12 @@ export interface ListSessionsFilter {
   readonly includeDeleted?: boolean;
 }
 
-export interface OpenSessionOptions {
+export interface SessionOwnerFilter {
+  readonly ownerKey?: string;
+}
+
+export interface OpenSessionOptions extends SessionOwnerFilter {
+  readonly lease?: SessionLease;
   /**
    * Open a soft-deleted session anyway. Default false: opening is what makes a session
    * RUNNABLE, and a deleted session must not accept new work. Audit and purge tooling that
@@ -94,7 +105,8 @@ export interface OpenSessionOptions {
   readonly includeDeleted?: boolean;
 }
 
-export interface DeleteSessionOptions {
+export interface DeleteSessionOptions extends SessionOwnerFilter {
+  readonly lease?: SessionLease;
   /**
    * Destroy the durable record instead of marking it deleted. Irreversible, and the only
    * way to reclaim the storage. Retention policy is the caller's; the repository just obeys.
@@ -115,17 +127,19 @@ export interface DeleteSessionOptions {
  * retention is a policy the host runs, not something the repository decides.
  */
 export interface SessionRepository {
+  /** Opt in only for shared storage which atomically fences writes made through leased handles. */
+  readonly distributed?: boolean;
   create(input: CreateSessionInput): Promise<SessionHandle>;
   open(id: string, options?: OpenSessionOptions): Promise<SessionHandle | undefined>;
   /** Read one catalog row without scanning the full session list or opening a runtime. */
-  get(id: string): Promise<SessionSummary | undefined>;
+  get(id: string, options?: SessionOwnerFilter): Promise<SessionSummary | undefined>;
   list(filter?: ListSessionsFilter): Promise<readonly SessionSummary[]>;
   fork(sourceId: string, input?: ForkSessionInput): Promise<SessionHandle>;
   delete(id: string, options?: DeleteSessionOptions): Promise<void>;
   /** Clear a soft delete. No-op when the session is absent or was never deleted. */
-  restore(id: string): Promise<void>;
+  restore(id: string, options?: SessionOwnerFilter): Promise<void>;
   /** Set (or clear, with an empty string) the session's title. No-op when the session is absent. */
-  rename(id: string, title: string): Promise<void>;
+  rename(id: string, title: string, options?: SessionOwnerFilter): Promise<void>;
 }
 
 export class SessionRepositoryNotFoundError extends Error {
@@ -181,8 +195,8 @@ export class MemorySessionRepository implements SessionRepository {
 
   async create(input: CreateSessionInput): Promise<SessionHandle> {
     const id = input.id ?? generateSessionId();
+    if (input.lease) assertSessionLease(input.lease, id);
     assertSafeSessionId(id);
-    if (this.sessions.has(id)) throw new SessionRepositoryConflictError(id);
     const now = Date.now();
     const workDir = normalizeWorkDir(input.workDir);
     const meta: SessionMeta = { id, workDir, ownerKey: input.ownerKey, title: input.title, createdAt: now, updatedAt: now, durableState: "idle" };
@@ -190,20 +204,23 @@ export class MemorySessionRepository implements SessionRepository {
     await raw.putState("meta", meta);
     const store = new CatalogSessionStore(raw, this.memoryObserver(id));
     const handle: SessionHandle = { id, workDir, createdAt: now, store };
+    // Commit the fully initialized entry in one synchronous check-and-set.
+    if (this.sessions.has(id)) throw new SessionRepositoryConflictError(id);
     this.sessions.set(id, { handle, meta });
     return handle;
   }
 
   async open(id: string, options?: OpenSessionOptions): Promise<SessionHandle | undefined> {
+    if (options?.lease) assertSessionLease(options.lease, id);
     const entry = this.sessions.get(id);
-    if (entry === undefined) return undefined;
+    if (entry === undefined || (options?.ownerKey !== undefined && entry.meta.ownerKey !== options.ownerKey)) return undefined;
     if (entry.meta.deletedAt !== undefined && options?.includeDeleted !== true) return undefined;
-    return entry.handle;
+    return { ...entry.handle, metadata: { ownerKey: entry.meta.ownerKey, title: entry.meta.title } };
   }
 
-  async get(id: string): Promise<SessionSummary | undefined> {
+  async get(id: string, options?: SessionOwnerFilter): Promise<SessionSummary | undefined> {
     const entry = this.sessions.get(id);
-    return entry === undefined ? undefined : withUsage(summaryFromMeta(entry.meta), entry.usage);
+    return entry === undefined || (options?.ownerKey !== undefined && entry.meta.ownerKey !== options.ownerKey) ? undefined : withUsage(summaryFromMeta(entry.meta), entry.usage);
   }
 
   async list(filter?: ListSessionsFilter): Promise<readonly SessionSummary[]> {
@@ -222,7 +239,7 @@ export class MemorySessionRepository implements SessionRepository {
   async fork(sourceId: string, input?: ForkSessionInput): Promise<SessionHandle> {
     const source = this.sessions.get(sourceId);
     // A deleted session is not a valid fork source — the copy would outlive the delete.
-    if (source === undefined || source.meta.deletedAt !== undefined) throw new SessionRepositoryNotFoundError(sourceId);
+    if (source === undefined || source.meta.deletedAt !== undefined || (input?.sourceOwnerKey !== undefined && source.meta.ownerKey !== input.sourceOwnerKey)) throw new SessionRepositoryNotFoundError(sourceId);
     const forked = await this.create({
       id: input?.id,
       workDir: source.meta.workDir,
@@ -257,6 +274,8 @@ export class MemorySessionRepository implements SessionRepository {
   }
 
   async delete(id: string, options?: DeleteSessionOptions): Promise<void> {
+    if (options?.lease) assertSessionLease(options.lease, id);
+    if (options?.ownerKey !== undefined && this.sessions.get(id)?.meta.ownerKey !== options.ownerKey) return;
     if (options?.purge === true) {
       this.sessions.delete(id);
       return;
@@ -268,17 +287,17 @@ export class MemorySessionRepository implements SessionRepository {
     await entry.handle.store.putState("meta", entry.meta);
   }
 
-  async restore(id: string): Promise<void> {
+  async restore(id: string, options?: SessionOwnerFilter): Promise<void> {
     const entry = this.sessions.get(id);
-    if (entry === undefined || entry.meta.deletedAt === undefined) return;
+    if (entry === undefined || entry.meta.deletedAt === undefined || (options?.ownerKey !== undefined && entry.meta.ownerKey !== options.ownerKey)) return;
     const { deletedAt: _dropped, ...rest } = entry.meta;
     entry.meta = { ...rest, updatedAt: Date.now() };
     await entry.handle.store.putState("meta", entry.meta);
   }
 
-  async rename(id: string, title: string): Promise<void> {
+  async rename(id: string, title: string, options?: SessionOwnerFilter): Promise<void> {
     const entry = this.sessions.get(id);
-    if (entry === undefined) return;
+    if (entry === undefined || (options?.ownerKey !== undefined && entry.meta.ownerKey !== options.ownerKey)) return;
     const { title: _dropped, ...rest } = entry.meta;
     entry.meta = { ...rest, ...(title.length > 0 ? { title } : {}), updatedAt: Date.now() };
     await entry.handle.store.putState("meta", entry.meta);
@@ -309,66 +328,64 @@ function withUsage(summary: SessionSummary, usage: Usage | undefined): SessionSu
   return usage === undefined ? summary : { ...summary, usage };
 }
 
+const CATALOG_CHECK_APPENDS = 256;
+
 export class DiskSessionRepository implements SessionRepository {
   private readonly sessionsDir: string;
-  private catalog?: Promise<Map<string, DiskSessionCatalogEntry>>;
-  private reconciled?: Promise<void>;
+  private catalog?: CatalogSnapshot;
+  private catalogRead: Promise<void> = Promise.resolve();
   private catalogWrite: Promise<void> = Promise.resolve();
+  private appended = 0;
   private readonly pendingActivity = new Map<string, number>();
   private activityTimer?: ReturnType<typeof setTimeout>;
 
   constructor(homeDir: string) {
-    this.sessionsDir = join(homeDir, "sessions");
-  }
-
-  private sessionDirFor(id: string, workDir: string): string {
-    return join(this.sessionsDir, encodeWorkdirKey(workDir), id);
+    this.sessionsDir = resolve(homeDir, "sessions");
   }
 
   async create(input: CreateSessionInput): Promise<SessionHandle> {
-    await this.ensureReconciled();
+    return this.createDisk(input);
+  }
+
+  private async createDisk(input: CreateSessionInput, source?: DiskSessionCatalogEntry): Promise<SessionHandle> {
     const id = input.id ?? generateSessionId();
+    if (input.lease) assertSessionLease(input.lease, id);
     assertSafeSessionId(id);
     const workDir = normalizeWorkDir(input.workDir);
-    const dir = this.sessionDirFor(id, workDir);
-    if ((await this.ensureCatalog()).has(id) || await pathExists(dir)) throw new SessionRepositoryConflictError(id);
-
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const group = join(this.sessionsDir, encodeWorkdirKey(workDir));
+    const dir = join(group, id);
     const now = Date.now();
-    const raw = new DiskSessionStore(dir);
-    await raw.putState("meta", { id, workDir, ownerKey: input.ownerKey, title: input.title, createdAt: now, updatedAt: now, durableState: "idle" } satisfies SessionMeta);
-    const entry: DiskSessionCatalogEntry = {
-      sessionId: id,
-      sessionDir: dir,
-      workDir,
-      ...(input.ownerKey !== undefined ? { ownerKey: input.ownerKey } : {}),
-      ...(input.title !== undefined ? { title: input.title } : {}),
-      createdAt: now,
-      updatedAt: now,
-      durableState: "idle",
-    };
-    await this.writeCatalog({ op: "upsert", entry });
-    const store = this.diskStore(id, raw);
-    return { id, workDir, createdAt: now, store };
+    const raw = this.indexedStore(dir);
+    const meta: SessionMeta = { id, workDir, ownerKey: input.ownerKey, title: input.title,
+      createdAt: now, updatedAt: now, durableState: source?.durableState ?? "idle" };
+    await raw.initialize(meta, async () => {
+      // Always refresh inside the id lock. An exclusive mkdir alone only protects one project.
+      if ((await this.ensureCatalog()).has(id)) throw new SessionRepositoryConflictError(id);
+      await mkdir(group, { recursive: true, mode: 0o700 });
+      try { await mkdir(dir, { mode: 0o700 }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new SessionRepositoryConflictError(id);
+        throw error;
+      }
+    }, source && this.indexedStore(source.sessionDir));
+    return { id, workDir, createdAt: now, store: this.diskStore(id, raw) };
   }
 
   async open(id: string, options?: OpenSessionOptions): Promise<SessionHandle | undefined> {
-    await this.ensureReconciled();
+    if (options?.lease) assertSessionLease(options.lease, id);
     const entry = (await this.ensureCatalog()).get(id);
-    if (entry === undefined) return undefined;
+    if (entry === undefined || (options?.ownerKey !== undefined && entry.ownerKey !== options.ownerKey)) return undefined;
     if (entry.deletedAt !== undefined && options?.includeDeleted !== true) return undefined;
-    return { id, workDir: entry.workDir, createdAt: entry.createdAt, store: this.diskStore(id, new DiskSessionStore(entry.sessionDir)) };
+    return { id, metadata: { ownerKey: entry.ownerKey, title: entry.title }, workDir: entry.workDir, createdAt: entry.createdAt, store: this.diskStore(id, this.indexedStore(entry.sessionDir)) };
   }
 
-  async get(id: string): Promise<SessionSummary | undefined> {
-    await this.ensureReconciled();
+  async get(id: string, options?: SessionOwnerFilter): Promise<SessionSummary | undefined> {
     await this.flushActivity();
     const entry = (await this.ensureCatalog()).get(id);
-    return entry === undefined ? undefined : summaryFromCatalog(entry);
+    return entry === undefined || (options?.ownerKey !== undefined && entry.ownerKey !== options.ownerKey) ? undefined : summaryFromCatalog(entry);
   }
 
   async list(filter?: ListSessionsFilter): Promise<readonly SessionSummary[]> {
-    await this.ensureReconciled();
     await this.flushActivity();
     const wanted = filter?.workDir !== undefined ? normalizeWorkDir(filter.workDir) : undefined;
     const owner = filter?.ownerKey;
@@ -383,116 +400,65 @@ export class DiskSessionRepository implements SessionRepository {
   }
 
   async fork(sourceId: string, input?: ForkSessionInput): Promise<SessionHandle> {
-    await this.ensureReconciled();
     const source = (await this.ensureCatalog()).get(sourceId);
-    if (source === undefined || source.deletedAt !== undefined) throw new SessionRepositoryNotFoundError(sourceId);
+    if (source === undefined || source.deletedAt !== undefined || (input?.sourceOwnerKey !== undefined && source.ownerKey !== input.sourceOwnerKey)) throw new SessionRepositoryNotFoundError(sourceId);
 
-    const id = input?.id ?? generateSessionId();
-    assertSafeSessionId(id);
-    const dir = this.sessionDirFor(id, source.workDir);
-    if ((await this.ensureCatalog()).has(id) || await pathExists(dir)) throw new SessionRepositoryConflictError(id);
-
-    // Recursive copy captures every shard + the full KV — including keys we don't enumerate.
-    await mkdir(join(this.sessionsDir, encodeWorkdirKey(source.workDir)), { recursive: true, mode: 0o700 });
-    await cp(source.sessionDir, dir, { recursive: true });
-
-    const now = Date.now();
-    const raw = new DiskSessionStore(dir);
-    const sourceMeta = asSessionMeta(await raw.getState("meta"));
-    const title = input?.title ?? sourceMeta?.title;
-    const ownerKey = input?.ownerKey ?? source.ownerKey ?? sourceMeta?.ownerKey;
-    await raw.putState("meta", {
-      id,
+    return this.createDisk({
+      id: input?.id,
       workDir: source.workDir,
-      ownerKey,
-      title,
-      createdAt: now,
-      updatedAt: now,
-      durableState: source.durableState,
-    } satisfies SessionMeta);
-    await this.writeCatalog({
-      op: "upsert",
-      entry: {
-        sessionId: id,
-        sessionDir: dir,
-        workDir: source.workDir,
-        ...(ownerKey !== undefined ? { ownerKey } : {}),
-        ...(title !== undefined ? { title } : {}),
-        createdAt: now,
-        updatedAt: now,
-        durableState: source.durableState,
-        // The fork's log is a copy, so its running usage is the source's.
-        ...(source.usage !== undefined ? { usage: source.usage } : {}),
-      },
-    });
-    const store = this.diskStore(id, raw);
-    return { id, workDir: source.workDir, createdAt: now, store };
+      ownerKey: input?.ownerKey ?? source.ownerKey,
+      title: input?.title ?? source.title,
+    }, source);
   }
 
   async delete(id: string, options?: DeleteSessionOptions): Promise<void> {
-    await this.ensureReconciled();
+    if (options?.lease) assertSessionLease(options.lease, id);
     const entry = (await this.ensureCatalog()).get(id);
-    if (entry === undefined) return;
+    if (entry === undefined || (options?.ownerKey !== undefined && entry.ownerKey !== options.ownerKey)) return;
     if (options?.purge === true) {
-      await rm(entry.sessionDir, { recursive: true, force: true });
-      await this.writeCatalog({ op: "delete", sessionId: id });
-      return;
+      return withSessionWrite(entry.sessionDir, async marker => {
+        const current = (await this.ensureCatalog()).get(id);
+        if (current?.sessionDir !== entry.sessionDir || current.createdAt !== entry.createdAt || current.ownerKey !== entry.ownerKey) return;
+        const complete = await beginCatalogUpdate(entry.sessionDir, marker);
+        await rm(entry.sessionDir, { recursive: true, force: true });
+        await this.writeCatalog({ op: "delete", sessionId: id });
+        await complete?.();
+      });
     }
     if (entry.deletedAt !== undefined) return;
     const deletedAt = Date.now();
     // The session directory is authoritative on reconcile, so the mark goes into `meta` too —
     // a catalog rebuilt from disk must not resurrect a deleted session as live.
     await this.markDiskMeta(entry, { deletedAt });
-    await this.writeCatalog({ op: "upsert", entry: { ...entry, deletedAt, updatedAt: deletedAt } });
   }
 
-  async restore(id: string): Promise<void> {
-    await this.ensureReconciled();
+  async restore(id: string, options?: SessionOwnerFilter): Promise<void> {
     const entry = (await this.ensureCatalog()).get(id);
-    if (entry === undefined || entry.deletedAt === undefined) return;
-    await this.markDiskMeta(entry, {});
-    const { deletedAt: _dropped, ...rest } = entry;
-    await this.writeCatalog({ op: "upsert", entry: { ...rest, updatedAt: Date.now() } });
+    if (entry === undefined || (options?.ownerKey !== undefined && entry.ownerKey !== options.ownerKey) || entry.deletedAt === undefined) return;
+    await this.markDiskMeta(entry, { deletedAt: undefined });
   }
 
-  async rename(id: string, title: string): Promise<void> {
-    await this.ensureReconciled();
+  async rename(id: string, title: string, options?: SessionOwnerFilter): Promise<void> {
     const entry = (await this.ensureCatalog()).get(id);
-    if (entry === undefined) return;
-    const raw = new DiskSessionStore(entry.sessionDir);
-    const meta = asSessionMeta(await raw.getState("meta"));
-    if (meta === undefined) return;
-    const updatedAt = Date.now();
-    const { title: _dropped, ...rest } = meta;
-    await raw.putState("meta", { ...rest, ...(title.length > 0 ? { title } : {}), updatedAt } satisfies SessionMeta);
-    const { title: _entryTitle, ...entryRest } = entry;
-    await this.writeCatalog({ op: "upsert", entry: { ...entryRest, ...(title.length > 0 ? { title } : {}), updatedAt } });
+    if (entry === undefined || (options?.ownerKey !== undefined && entry.ownerKey !== options.ownerKey)) return;
+    await this.markDiskMeta(entry, { title: title || undefined });
   }
 
-  /** Rewrite the session's own `meta` state with (or without) the delete mark. */
-  private async markDiskMeta(entry: DiskSessionCatalogEntry, patch: { readonly deletedAt?: number }): Promise<void> {
-    const raw = new DiskSessionStore(entry.sessionDir);
-    const meta = asSessionMeta(await raw.getState("meta"));
-    if (meta === undefined) return;
-    const { deletedAt: _dropped, ...rest } = meta;
-    await raw.putState("meta", {
-      ...rest,
-      ...(patch.deletedAt !== undefined ? { deletedAt: patch.deletedAt } : {}),
-    } satisfies SessionMeta);
+  private async markDiskMeta(entry: DiskSessionCatalogEntry, patch: Pick<SessionMeta, "deletedAt" | "title">): Promise<void> {
+    await this.indexedStore(entry.sessionDir).updateMeta(previous => {
+      const meta = asSessionMeta(previous);
+      if (!meta || meta.id !== entry.sessionId) throw new Error("Missing or invalid session metadata for " + entry.sessionId);
+      return { ...meta, ...patch, updatedAt: Date.now() };
+    });
   }
 
   private diskStore(id: string, raw: DiskSessionStore): SessionStore {
     return new CatalogSessionStore(raw, {
       activity: (at) => this.scheduleActivity(id, at),
-      durableState: (durableState, at) => this.patchDiskCatalog(id, { durableState, updatedAt: at }),
-      metadata: (value, at) => {
-        const meta = asSessionMeta(value);
-        return this.patchDiskCatalog(id, {
-          ...(meta?.title !== undefined ? { title: meta.title } : {}),
-          updatedAt: at,
-        });
-      },
-      usage: (usage) => this.patchDiskCatalog(id, { usage }),
+      // The raw store indexes the exact committed state inside its write lock.
+      durableState: () => {},
+      metadata: () => {},
+      usage: () => {},
       flush: async () => {
         await this.flushActivity();
         await this.catalogWrite;
@@ -500,78 +466,73 @@ export class DiskSessionRepository implements SessionRepository {
     });
   }
 
-  /** One startup pass repairs catalog drift after a process died between state and summary writes. */
+  private indexedStore(dir: string): DiskSessionStore {
+    return new DiskSessionStore(dir, {
+      indexState: async state => {
+        const entry = diskEntry(dir, state.meta, state.interrupt, state[SESSION_USAGE_KEY], Date.now());
+        await this.writeCatalog({ op: "upsert", entry });
+      },
+    });
+  }
+
   private ensureCatalog(): Promise<Map<string, DiskSessionCatalogEntry>> {
-    return (this.catalog ??= readSessionCatalog(this.sessionsDir));
+    // Serialize updates to the cached map. Each call observes completed writes
+    // from other repositories, including ones that raced an earlier read.
+    const run = this.catalogRead.then(() => this.loadCatalog());
+    this.catalogRead = run.then(() => undefined, () => { this.catalog = undefined; });
+    return run;
   }
 
-  private ensureReconciled(): Promise<void> {
-    return (this.reconciled ??= this.reconcileCatalog());
-  }
-
-  private async reconcileCatalog(): Promise<void> {
-    const catalog = await this.ensureCatalog();
-    for (const [id, entry] of [...catalog]) {
-      if (!(await pathExists(entry.sessionDir))) {
-        await this.writeCatalogRecord({ op: "delete", sessionId: id }, catalog);
-        continue;
-      }
-      const store = new DiskSessionStore(entry.sessionDir);
-      const [meta, interruption, activity] = await Promise.all([
-        store.getState("meta").then(asSessionMeta),
-        store.getState("interrupt"),
-        store.lastActivityMs(),
-      ]);
-      const { deletedAt: _entryDeleted, ...entryRest } = entry;
-      const repaired: DiskSessionCatalogEntry = {
-        ...entryRest,
-        ...(meta?.deletedAt !== undefined ? { deletedAt: meta.deletedAt } : {}),
-        ...(meta?.ownerKey !== undefined ? { ownerKey: meta.ownerKey } : {}),
-        ...(meta?.title !== undefined ? { title: meta.title } : {}),
-        createdAt: meta?.createdAt ?? entry.createdAt,
-        updatedAt: Math.max(entry.updatedAt, meta?.updatedAt ?? 0, activity),
-        durableState: interruption === null ? "idle" : "interrupted",
-      };
-      if (JSON.stringify(repaired) !== JSON.stringify(entry)) {
-        await this.writeCatalogRecord({ op: "upsert", entry: repaired }, catalog);
-      }
-    }
-    // The directory + state are authoritative. Recover a session whose process died after
-    // creating its directory but before appending the derived catalog upsert.
-    for (const sessionDir of await discoverSessionDirs(this.sessionsDir)) {
-      const id = basename(sessionDir);
-      if (catalog.has(id)) continue;
-      const store = new DiskSessionStore(sessionDir);
-      const [meta, interruption, activity] = await Promise.all([
-        store.getState("meta").then(asSessionMeta),
-        store.getState("interrupt"),
-        store.lastActivityMs(),
-      ]);
-      if (meta === undefined || meta.id !== id) continue;
-      await this.writeCatalogRecord({
-        op: "upsert",
-        entry: {
-          sessionId: id,
-          sessionDir,
-          workDir: normalizeWorkDir(meta.workDir),
-          ...(meta.deletedAt !== undefined ? { deletedAt: meta.deletedAt } : {}),
-          ...(meta.ownerKey !== undefined ? { ownerKey: meta.ownerKey } : {}),
-          ...(meta.title !== undefined ? { title: meta.title } : {}),
-          createdAt: meta.createdAt,
-          updatedAt: Math.max(meta.updatedAt, activity),
-          durableState: interruption === null ? "idle" : "interrupted",
-        },
-      }, catalog);
+  private async loadCatalog() {
+    const pending = await pendingCatalogUpdates(this.sessionsDir);
+    const snapshot = this.catalog = await loadSessionCatalog(this.sessionsDir, this.catalog);
+    const repair = snapshot.rebuild || pending.dirs.size > 0;
+    if (!repair && !snapshot.compact) return snapshot.entries;
+    try { return await this.refreshCatalog(); }
+    catch (error) {
+      if (!repair && ["EACCES", "EPERM", "EROFS"].includes((error as NodeJS.ErrnoException).code ?? "")) return snapshot.entries;
+      throw error;
     }
   }
 
-  private async patchDiskCatalog(
-    id: string,
-    patch: { readonly title?: string | null; readonly updatedAt?: number; readonly durableState?: DurableSessionState; readonly usage?: Usage },
-  ): Promise<void> {
-    const catalog = await this.ensureCatalog();
-    if (!catalog.has(id)) return;
-    await this.writeCatalogRecord({ op: "patch", sessionId: id, ...patch }, catalog);
+  private async refreshCatalog() {
+    return withCatalogWrite(this.sessionsDir, async append => {
+      // A competing writer may already have repaired or compacted the catalog.
+      const pending = await pendingCatalogUpdates(this.sessionsDir);
+      const { entries, rebuild, compact } = this.catalog = await loadSessionCatalog(this.sessionsDir, this.catalog);
+      const catalog = rebuild ? new Map<string, DiskSessionCatalogEntry>() : entries;
+      const dirs = rebuild ? await discoverSessionDirs(this.sessionsDir) : pending.dirs;
+      for (const dir of dirs) {
+        const change = await this.recoverEntry(dir, entries);
+        if (!change) continue;
+        if (!rebuild) await append(change);
+        applyCatalogRecord(catalog, change);
+      }
+      if (rebuild) this.catalog = await replaceSessionCatalog(this.sessionsDir, catalog);
+      else if (compact) {
+        // The existing log is valid. A failed optional rewrite can wait for the next open.
+        this.catalog = await replaceSessionCatalog(this.sessionsDir, catalog).catch(() => this.catalog);
+      }
+      await pending.clear();
+      return catalog;
+    });
+  }
+
+  private async recoverEntry(dir: string, entries: Map<string, DiskSessionCatalogEntry>): Promise<DiskSessionCatalogRecord | undefined> {
+    const id = basename(dir);
+    if (!await pathExists(dir)) {
+      return entries.get(id)?.sessionDir === dir ? { op: "delete", sessionId: id } : undefined;
+    }
+    const store = new DiskSessionStore(dir);
+    const release = store.beginStateSnapshot();
+    try {
+      const meta = await store.getState("meta");
+      // An interrupted creation may have left only an empty directory.
+      if (!meta && !entries.has(id)) return;
+      const entry = diskEntry(dir, meta, await store.getState("interrupt"), await store.getState(SESSION_USAGE_KEY),
+        Math.max(entries.get(id)?.updatedAt ?? 0, await store.lastActivityMs()));
+      return { op: "upsert", entry };
+    } finally { release(); }
   }
 
   /** Activity is high-frequency and lossy-safe; coalesce it while state transitions stay immediate. */
@@ -592,20 +553,16 @@ export class DiskSessionRepository implements SessionRepository {
     }
     const pending = [...this.pendingActivity];
     this.pendingActivity.clear();
-    for (const [id, updatedAt] of pending) await this.patchDiskCatalog(id, { updatedAt });
+    for (const [id, updatedAt] of pending) await this.writeCatalog({ op: "patch", sessionId: id, updatedAt });
   }
 
   private async writeCatalog(record: DiskSessionCatalogRecord): Promise<void> {
-    await this.writeCatalogRecord(record, await this.ensureCatalog());
-  }
-
-  private async writeCatalogRecord(
-    record: DiskSessionCatalogRecord,
-    catalog: Map<string, DiskSessionCatalogEntry>,
-  ): Promise<void> {
+    // The next reader folds our append and any interleaved writes together.
     const run = this.catalogWrite.then(async () => {
       await appendSessionCatalogRecord(this.sessionsDir, record);
-      applyCatalogRecord(catalog, record);
+      // Nobody may read the catalog for days in a process that only runs sessions. Look at its
+      // size now and then; a rewrite needs several appends per entry, so it stays amortized.
+      if (++this.appended % CATALOG_CHECK_APPENDS === 0) await this.ensureCatalog().catch(() => undefined);
     });
     this.catalogWrite = run.then(() => undefined, () => undefined);
     await run;
@@ -616,9 +573,24 @@ async function pathExists(path: string): Promise<boolean> {
   try {
     await stat(path);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
+}
+
+function diskEntry(dir: string, raw: unknown, interrupt: unknown, usage: unknown, at: number): DiskSessionCatalogEntry {
+  const meta = asSessionMeta(raw);
+  if (!meta || meta.id !== basename(dir)) throw new Error("Missing or invalid metadata in " + join(dir, "state.json"));
+  return {
+    sessionId: meta.id, sessionDir: dir, workDir: normalizeWorkDir(meta.workDir),
+    ...(meta.ownerKey !== undefined && { ownerKey: meta.ownerKey }),
+    ...(meta.title !== undefined && { title: meta.title }),
+    ...(meta.deletedAt !== undefined && { deletedAt: meta.deletedAt }),
+    createdAt: meta.createdAt, updatedAt: Math.max(at, meta.updatedAt),
+    durableState: interrupt == null ? "idle" : "interrupted",
+    ...(usage && typeof usage === "object" && "totalTokens" in usage ? { usage: usage as Usage } : {}),
+  };
 }
 
 function summaryFromCatalog(entry: DiskSessionCatalogEntry): SessionSummary {
@@ -635,34 +607,13 @@ function summaryFromCatalog(entry: DiskSessionCatalogEntry): SessionSummary {
   };
 }
 
-function applyCatalogRecord(
-  catalog: Map<string, DiskSessionCatalogEntry>,
-  record: DiskSessionCatalogRecord,
-): void {
-  if (record.op === "delete") {
-    catalog.delete(record.sessionId);
-    return;
-  }
-  if (record.op === "upsert") {
-    catalog.set(record.entry.sessionId, record.entry);
-    return;
-  }
-  const current = catalog.get(record.sessionId);
-  if (current === undefined) return;
-  catalog.set(record.sessionId, {
-    ...current,
-    ...(record.title !== undefined ? { title: record.title ?? undefined } : {}),
-    ...(record.updatedAt !== undefined ? { updatedAt: Math.max(current.updatedAt, record.updatedAt) } : {}),
-    ...(record.durableState !== undefined ? { durableState: record.durableState } : {}),
-    ...(record.usage !== undefined ? { usage: record.usage } : {}),
-  });
-}
-
 function asSessionMeta(value: unknown): SessionMeta | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const meta = value as Partial<SessionMeta>;
   return typeof meta.id === "string"
     && typeof meta.workDir === "string"
+    && (meta.ownerKey === undefined || typeof meta.ownerKey === "string")
+    && (meta.deletedAt === undefined || typeof meta.deletedAt === "number")
     && typeof meta.createdAt === "number"
     && typeof meta.updatedAt === "number"
     ? meta as SessionMeta
@@ -673,18 +624,20 @@ async function discoverSessionDirs(sessionsDir: string): Promise<string[]> {
   let groups;
   try {
     groups = await readdir(sessionsDir, { withFileTypes: true });
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
   }
   const result: string[] = [];
   for (const group of groups) {
-    if (!group.isDirectory()) continue;
+    if (!group.isDirectory() || group.name.startsWith(".")) continue;
     const groupDir = join(sessionsDir, group.name);
     let sessions;
     try {
       sessions = await readdir(groupDir, { withFileTypes: true });
-    } catch {
-      continue;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
     }
     for (const session of sessions) {
       if (session.isDirectory() && SESSION_ID_RE.test(session.name)) result.push(join(groupDir, session.name));

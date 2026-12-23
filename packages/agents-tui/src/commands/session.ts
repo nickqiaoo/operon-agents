@@ -35,7 +35,7 @@ export async function handleTitleCommand(host: SlashCommandHost, args: string): 
     return;
   }
   try {
-    await host.harness.renameSession(session.id, title);
+    await host.harness.sessions.rename(session.id, title);
   } catch (error) {
     host.showError(`Failed to set the title: ${formatErrorMessage(error)}`);
     return;
@@ -50,10 +50,10 @@ export async function handleForkCommand(host: SlashCommandHost, args: string): P
   if (session === undefined) return;
   const title = args.trim();
   try {
-    const forked = await host.harness.forkSession(session.id, title.length > 0 ? { title } : {});
+    const forked = await host.harness.sessions.fork(session.id, title.length > 0 ? { title } : {});
     const id = forked.id;
     // The fork is a separate open session; close it so only the current one stays live.
-    await host.harness.closeSession(id);
+    await host.harness.sessions.close(id);
     host.showStatus(`Forked into ${id}. Open it with /resume ${id}.`, 'success');
   } catch (error) {
     host.showError(`Failed to fork the session: ${formatErrorMessage(error)}`);

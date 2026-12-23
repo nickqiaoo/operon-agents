@@ -1,25 +1,31 @@
 import { SessionProjection, readSessionTails } from "../events/projection.ts";
 import { agentEventFromRecord, newAgentEventId, type AgentEvent } from "../events/index.ts";
 import type { AgentRecord, SessionStore } from "../store/index.ts";
-import { INTERRUPTION_STATE_KEY } from "../loop/interruption.ts";
+import { INTERRUPTION_STATE_KEY } from "../conversation/interruption.ts";
 
 /**
  * Close lifecycle frames abandoned by a previous executor, preserving durable pauses.
  * The host MUST establish exclusive execution ownership before calling this function.
  * It does not acquire a lease: an open turn alone is never evidence of a dead executor.
  * Repeated calls under that ownership are idempotent, including after a partial write.
- * A supplied log must be read under the same ownership and include every shard's tail.
+ * A supplied log or projection must cover every shard under the same ownership.
  * Returns committed records; a raw store does not broadcast them to live observers.
  */
 export async function recoverOrphanedTurns(
   sessionId: string,
   store: SessionStore,
-  records?: readonly AgentRecord[],
+  source?: readonly AgentRecord[] | SessionProjection,
+  interrupted?: boolean,
 ): Promise<AgentRecord[]> {
-  if (await store.getState(INTERRUPTION_STATE_KEY) !== null) return [];
-  // Reuse the core checkpoint/lifecycle reducer, without history or live subscriptions.
-  const frames = new SessionProjection(sessionId, { history: false });
-  for (const record of records ?? await readSessionTails(store)) frames.applyRecord(record);
+  if (interrupted ?? (await store.getState(INTERRUPTION_STATE_KEY) !== null)) return [];
+  // An owner that already folded the log can use those frames directly.
+  let frames: SessionProjection;
+  if (source instanceof SessionProjection) {
+    frames = source;
+  } else {
+    frames = new SessionProjection(sessionId, { history: false });
+    for (const record of source ?? await readSessionTails(store)) frames.applyRecord(record);
+  }
   const recovered: AgentRecord[] = [];
   for (const agent of frames.snapshot({ maxMessages: 0 }).agents) {
     if (agent.turn !== undefined) {

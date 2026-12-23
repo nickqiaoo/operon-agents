@@ -1,6 +1,6 @@
 {
   "name": "operon-agents-peers",
-  "version": "0.1.0-alpha.47",
+  "version": "0.1.0-alpha.48",
   "description": "Peer discovery and messaging between operon-agents agents, built on the engine's steerTo seam.",
   "type": "module",
   "engines": {
@@ -34,7 +34,7 @@
     "clean": "rm -rf dist *.tsbuildinfo",
     "build": "pnpm --filter operon-agents build && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "for f in test/e2e*.ts; do echo \"\\n▶ $f\"; node --experimental-strip-types --no-warnings \"$f\" || exit 1; done",
+    "test": "node ../../scripts/run-tests.mjs test",
     "prepack": "pnpm build"
   },
   "dependencies": {

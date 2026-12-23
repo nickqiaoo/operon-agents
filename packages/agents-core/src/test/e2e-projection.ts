@@ -46,10 +46,11 @@ async function main(): Promise<void> {
     p.apply(ev({ type: "content.part", turnId: "t1", step: 1, part: { type: "text", text: "hello" } }));
     p.apply(ev({ type: "tool.call.started", toolCallId: "c1", toolName: "bash", args: { cmd: "ls" } }));
     p.apply(ev({ type: "tool.progress", toolCallId: "c1", toolName: "bash", args: {}, update: { output: "…" } }));
-    p.apply(ev({ type: "tool.detachable", toolCallId: "c1", toolName: "bash" }));
+    p.apply(ev({ type: "tool.detachable", toolCallId: "c1", toolName: "bash", executionId: "attempt-1" }));
     turn = p.snapshot().agents[0]!.turn!;
     const call = turn.toolCalls[0]!;
     check("running tool call tracked with progress + detachable", turn.toolCalls.length === 1 && call.progress !== undefined && call.detachable);
+    check("detachable offer retains the attempt across projection", call.executionId === "attempt-1");
 
     // The step's assistant message absorbs the parts.
     const assistant = fauxAssistantMessage("hello");
@@ -60,7 +61,16 @@ async function main(): Promise<void> {
 
     p.apply(ev({ type: "tool.result", toolCallId: "c1", toolName: "bash", result: { content: [] }, isError: false }));
     turn = p.snapshot().agents[0]!.turn!;
-    check("tool.result removes the running call", turn.toolCalls.length === 0);
+    check("a finished call keeps its result until the batch's messages arrive", turn.toolCalls.length === 1 && turn.toolCalls[0]!.result !== undefined && !turn.toolCalls[0]!.detachable);
+    p.apply(ev({ type: "tool.call.started", toolCallId: "n1", toolName: "read", args: {}, parentToolCallId: "c1" }));
+    p.apply(ev({ type: "tool.result", toolCallId: "n1", toolName: "read", result: { content: [] }, isError: false, parentToolCallId: "c1" }));
+    check("a nested call, which never becomes a message, goes with its result", p.snapshot().agents[0]!.turn!.toolCalls.length === 1);
+    const settled = new SessionProjection(SESSION);
+    settled.apply(ev({ type: "turn.started", turnId: "t1" }));
+    settled.apply(ev({ type: "tool.call.started", toolCallId: "c1", toolName: "bash", args: {} }));
+    settled.apply(ev({ type: "tool.result", toolCallId: "c1", toolName: "bash", result: { content: [] }, isError: false }));
+    settled.apply(ev({ type: "message.appended", message: { role: "toolResult", toolCallId: "c1", toolName: "bash", content: [], isError: false, timestamp: 1 } }));
+    check("its tool result message takes over", settled.snapshot().agents[0]!.turn!.toolCalls.length === 0);
 
     p.apply(ev({ type: "turn.ended", turnId: "t1", reason: "completed" }));
     const agent = p.snapshot().agents[0]!;

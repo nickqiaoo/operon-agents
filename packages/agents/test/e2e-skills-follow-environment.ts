@@ -47,26 +47,26 @@ async function main(): Promise<void> {
     // ── Plain local harness: the baseline, and sessions bringing their own environment ──
     {
       const harness = await createLocalHarness(base);
-      const plain = await harness.createSession();
+      const plain = await harness.sessions.create();
       check("baseline: a session on the harness's environment sees the harness's skills", names(plain).join(",") === "local-skill");
 
-      const own = await harness.createSession({
+      const own = await harness.sessions.create({
     bindings: { environment: new LocalEnvironment(remote) }
   });
       check("own environment (instance): the catalog comes from THAT environment, not the host's disk", names(own).join(",") === "remote-skill");
 
-      const viaFactory = await harness.createSession({
+      const viaFactory = await harness.sessions.create({
     bindings: { environment: () => new LocalEnvironment(remote) }
   });
       check("own environment (factory): same — scanned through the session's environment", names(viaFactory).join(",") === "remote-skill");
       check("own environment: the shared registry the harness scanned is untouched", names(plain).join(",") === "local-skill");
 
-      const second = await harness.createSession();
+      const second = await harness.sessions.create();
       check("two plain sessions share the one scan the harness did", names(second).join(",") === names(plain).join(","));
 
       // A session in another workDir, no environment given: it runs THERE (not at the harness's
       // default workDir) and its catalog is scanned there, not borrowed from the shared scan.
-      const elsewhere = await harness.createSession({ workDir: remote });
+      const elsewhere = await harness.sessions.create({ workDir: remote });
       check("other workDir: the session's environment is rooted at its own workDir", elsewhere.environment.getcwd() === remote);
       check("other workDir: the catalog comes from its own workDir", names(elsewhere).join(",") === "remote-skill");
       check("default workDir: a plain session still runs at the harness's workDir", plain.environment.getcwd() === local);
@@ -76,7 +76,7 @@ async function main(): Promise<void> {
     // ── A "remote" harness: the preset says what environment everything executes on ──
     {
       const harness = await createLocalHarness({ ...base, infrastructure: () => ({ environment: new LocalEnvironment(remote) }) });
-      const session = await harness.createSession();
+      const session = await harness.sessions.create();
       check("harness environment (instance): the scan ran through it, not the host's disk", names(session).join(",") === "remote-skill");
       await harness.close();
     }
@@ -84,7 +84,7 @@ async function main(): Promise<void> {
       // An environment FACTORY has no single filesystem to scan once, so each session scans
       // through the environment the factory gave it.
       const harness = await createLocalHarness({ ...base, infrastructure: () => ({ environment: () => new LocalEnvironment(remote) }) });
-      const session = await harness.createSession();
+      const session = await harness.sessions.create();
       check("harness environment (factory): each session scans through the environment it was given", names(session).join(",") === "remote-skill");
       await harness.close();
     }
@@ -93,7 +93,7 @@ async function main(): Promise<void> {
       const third = join(root, "third");
       skillDir(third, "third-skill");
       const harness = await createLocalHarness({ ...base, infrastructure: () => ({ environment: new LocalEnvironment(remote) }) });
-      const session = await harness.createSession({
+      const session = await harness.sessions.create({
     bindings: { environment: new LocalEnvironment(third) }
   });
       check("precedence: the session's own environment wins over the harness's", names(session).join(",") === "third-skill");

@@ -1,5 +1,5 @@
 import { redactDeep, type RedactOptions } from "../logging/redact.ts";
-import type { AgentEvent, AgentEventInput, AgentEventListener, EventSink } from "./events.ts";
+import type { AgentEventInput, AgentEventListener, EventSink } from "./events.ts";
 
 const ENVELOPE_KEYS = new Set(["eventId", "address", "sessionId", "type"]);
 

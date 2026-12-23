@@ -1,6 +1,6 @@
 {
   "name": "operon-code-mode",
-  "version": "0.1.0-alpha.47",
+  "version": "0.1.0-alpha.48",
   "description": "Code Mode for operon-agents: the model writes a TypeScript program that calls its tools, run in a confined QuickJS (WebAssembly) runtime.",
   "type": "module",
   "engines": {
@@ -34,7 +34,7 @@
     "clean": "rm -rf dist *.tsbuildinfo",
     "build": "pnpm --filter operon-agents build && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "for f in test/e2e*.ts; do echo \"\\n\u25b6 $f\"; node --experimental-strip-types --no-warnings \"$f\" || exit 1; done",
+    "test": "node ../../scripts/run-tests.mjs test",
     "prepack": "pnpm build",
     "evals": "node --experimental-strip-types --no-warnings evals/run.ts",
     "evals:selftest": "node --experimental-strip-types --no-warnings evals/selftest.ts"

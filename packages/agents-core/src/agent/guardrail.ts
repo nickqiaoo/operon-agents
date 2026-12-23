@@ -1,10 +1,11 @@
-import type { ToolCall, Usage } from "../protocol/index.ts";
+import type { ExecutionUsage } from "../conversation/turn.ts";
+import type { ToolCall, Usage, Message } from "../protocol/index.ts";
 import type {
   FinalizeToolResultHook,
   OutputGuardrailMonitor,
   OutputGuardrailMonitorOptions,
   PrepareToolExecutionHook,
-} from "../loop/types.ts";
+} from "../conversation/types.ts";
 import type { ToolResult } from "../tool/types.ts";
 import type { Agent, AgentRunContext } from "./agent.ts";
 
@@ -15,7 +16,7 @@ export interface GuardrailFunctionOutput {
 
 export interface InputGuardrailArgs<TContext = unknown> {
   readonly agent: Agent<TContext>;
-  readonly input: readonly import("../protocol/index.ts").Message[];
+  readonly input: readonly Message[];
   readonly context: AgentRunContext<TContext>;
 }
 
@@ -73,6 +74,8 @@ export class GuardrailTripwireError extends Error {
   readonly stepId?: string;
   /** Model usage already incurred before an output tripwire stopped the step. */
   usage?: Usage;
+  /** Cumulative frame usage at the terminal boundary, including earlier approvals. */
+  executionUsage?: ExecutionUsage;
 
   constructor(
     stage: GuardrailStage,

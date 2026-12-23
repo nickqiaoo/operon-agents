@@ -20,7 +20,7 @@ import type { SseFrame } from "../src/protocol/sse.ts";
 import type { ListSessionEventsResponse, ManagedEventResource } from "../src/protocol/types.ts";
 import { RedisEventBroadcaster } from "../src/server/broadcast.ts";
 import { allowAllRequests, createManagedHttpServer } from "../src/server/http-server.ts";
-import { MemoryManagedSessionMetadataStore } from "../src/server/metadata.ts";
+import { MemoryManagedSessionStore } from "../src/server/metadata.ts";
 import { SessionService } from "../src/server/session-service.ts";
 import { SessionWorker } from "../src/server/session-worker.ts";
 import { MemorySessionWork } from "../src/server/work-memory.ts";
@@ -66,7 +66,7 @@ async function crossProcess(): Promise<void> {
   const redis = fakeRedis();
   // Shared durable state, as Postgres would be.
   const work = new MemorySessionWork();
-  const metadataStore = new MemoryManagedSessionMetadataStore();
+  const metadataStore = new MemoryManagedSessionStore();
   // The API replica: its own broadcaster instance, no worker, no harness.
   const service = new SessionService({ work, metadataStore, broadcaster: new RedisEventBroadcaster({ publisher: redis.publisher, subscriber: redis.subscriber() }) });
   const http = createManagedHttpServer({ service, authorize: allowAllRequests });
@@ -79,7 +79,7 @@ async function crossProcess(): Promise<void> {
     config: { eventPublication: "committed", defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
   const worker = new SessionWorker({
-    profile: "single-tenant", harness, repository, metadataStore, environments: { resolve: () => ({ workDir }) }, work,
+    profile: "single-tenant", harness, metadataStore, environments: { resolve: () => ({ workDir }) }, work,
     broadcaster: new RedisEventBroadcaster({ publisher: redis.publisher, subscriber: redis.subscriber() }),
     claimIntervalMs: 20, inputPollIntervalMs: 20,
   });
@@ -142,6 +142,17 @@ async function reconnectFillsTheGap(): Promise<void> {
   check("reconnect: the gap came from the history, each event once, in order", delivered.join() === "e1,e2,e3,e4,e5,e6");
   check("reconnect: nothing from before the stream opened", !delivered.includes("e0"));
   await iterator.return?.();
+  const processed = event("input", "user.message");
+  const input = { ...processed, processed_at: null };
+  const resumed = new ManagedSessionEventStream(async () => frames([processed, processed, event("reply")]),
+    async () => ({ data: [input], next_page: null }), frames([]), undefined, { reconnect: true });
+  const received: ManagedEventResource[] = [];
+  for await (const item of resumed) {
+    received.push(item);
+    if (item.id === "reply") break;
+  }
+  check("reconnect: pending input can advance to processed once", received.length === 3 &&
+    received[0]?.processed_at === null && received[1]?.id === "input" && received[1].processed_at !== null);
 }
 
 await crossProcess();

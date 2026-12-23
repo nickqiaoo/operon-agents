@@ -1,11 +1,11 @@
 import os from "node:os";
+import { SUBAGENT_WAIT, type SubagentCompletion } from "../subagent-executor.ts";
 import { z } from "zod";
-import type { Message, Usage } from "../../protocol/index.ts";
-import { addUsage, emptyUsage } from "../../loop/usage.ts";
-import { errorMessage, isAbortError } from "../../loop/errors.ts";
-import { ConversationContext } from "../../loop/context.ts";
+import type { Message } from "../../protocol/index.ts";
+import { ExecutionBudget } from "../../conversation/turn.ts";
+import { errorMessage, isAbortError } from "../../conversation/errors.ts";
+import { ConversationContext } from "../../conversation/context.ts";
 import { historyChangeEmitter } from "../run-support.ts";
-import { SteerBus } from "../../loop/steer.ts";
 import { defineTool } from "../../tool/define.ts";
 import { ToolAccesses } from "../../tool/access.ts";
 import type { Tool, ToolResult } from "../../tool/types.ts";
@@ -13,17 +13,13 @@ import { resolveToolPath } from "../../tool/support/tool-path.ts";
 import { readTextFile, writeTextFile } from "../../tool/support/environment-ops.ts";
 import type { Environment } from "../../tool/environment.ts";
 import { joinAddress } from "../../events/index.ts";
-import { WorkflowBackgroundTask, type WorkflowRunOutcome } from "../../capabilities/background/workflow-task.ts";
-import { prepareBackgroundLog } from "../../tool/builtin/bash.ts";
+import { WorkflowBackgroundTask } from "../../capabilities/background/workflow-task.ts";
 
 /** Claude Code's cap on a workflow result carried in its completion notice. */
 const WORKFLOW_RESULT_MAX_CHARS = 8_000;
-import type { BackgroundTaskSink } from "../../capabilities/background/task.ts";
-import { asTaskRegistrar } from "../../capabilities/background/registrar.ts";
-import type { RunState, SubagentSpawner } from "../runner.ts";
-import type { SessionPort } from "../session.ts";
+import type { RunResult, RunState, SubagentSpawner } from "../runner.ts";
 import { newAgentId } from "../subagent.ts";
-import { guardSubagentInput } from "../subagent-tools.ts";
+import { guardSubagentInput, runChildFrame } from "../subagent-tools.ts";
 import { createWorktree } from "../worktree.ts";
 import {
   runWorkflow,
@@ -44,9 +40,31 @@ import {
 } from "./index.ts";
 
 /**
+ * Fail a step whose agent did not finish, with the reason. Its text is partial or empty, and
+ * returning it would journal the step as done, so a resumed run would reuse it.
+ */
+function assertStepCompleted(result: RunResult): void {
+  switch (result.status) {
+    case "completed":
+      return;
+    case "error":
+      throw new Error(result.error.message);
+    case "guardrail_blocked":
+      throw new Error(`blocked by guardrail "${result.guardrail.guardrail}"`);
+    case "interrupted":
+      throw new Error("the agent stopped to wait for an approval or an answer, which a workflow step cannot do");
+    case "aborted":
+      // A cancelled workflow is reported by the runtime. What is left is this step's own deadline.
+      throw new Error(`the agent was stopped, or ran past ${WORKFLOW_AGENT_TIMEOUT_MS / 60_000} minutes`);
+    default:
+      throw new Error(`the agent ended without an answer (${result.status})`);
+  }
+}
+
+/**
  * The Workflow tool — a deterministic JS orchestration runtime over subagents.
  * The script runs in a hardened VM (see workflow/sandbox.ts); its agent() hook spawns
- * subagents through the shared `SubagentSpawner` (the same `Engine.run` the Agent tool
+ * subagents through the shared `SubagentSpawner` (the same `AgentRun` the Agent tool
  * uses), so token usage feeds a REAL budget and structured output is enforced by
  * injecting a StructuredOutput tool into the subagent.
  *
@@ -58,17 +76,19 @@ export function buildWorkflowTool<TContext>(
   parent: RunState<TContext>,
 ): Tool {
 
+  const executor = parent.run.subagentExecutor || undefined;
+
   // Build the host hooks. `emitProgress` + `abortSignal` differ between the
-  // foreground (ctx.onUpdate) and background (task sink) paths; subagent usage
-  // accumulates into `usageBox` so the caller can fold it into parent.usage.
+  // foreground (tool progress) and background (task sink) paths; subagent usage
+  // accumulates into `workflowBudget` so the caller can fold it into parent.budget.usage.
   const buildHooks = (
     emitProgress: (event: WorkflowProgressEvent) => void,
     abortSignal: AbortSignal,
     tokenBudget: number | null,
-    usageBox: { usage: Usage },
+    workflowBudget: ExecutionBudget,
     parentToolCallId: string,
   ): WorkflowHostHooks => {
-    const baseline = parent.usage.output;
+    const baseline = parent.budget.usage.output;
     return {
       concurrency: Math.min(16, Math.max(2, os.cpus().length - 2)),
       abortSignal,
@@ -103,15 +123,12 @@ export function buildWorkflowTool<TContext>(
         else signal.addEventListener("abort", onAbort, { once: true });
         const timer = setTimeout(() => controller.abort(), WORKFLOW_AGENT_TIMEOUT_MS);
 
-        // Each concurrent subagent gets its OWN SteerBus: the parent's tracks a
-        // single activeTurnId, so sharing it across parallel agents would corrupt
-        // the parent turn's steering state. Subagents are ephemeral and take no steers.
-        const childState = spawner.derive({ address, environment: runEnvironment, signal: controller.signal, steer: new SteerBus(), parentToolCallId });
+        const childState = spawner.derive({ address, environment: runEnvironment, signal: controller.signal, parentToolCallId });
         const childContext = new ConversationContext({
-          store: parent.store,
+          store: parent.run.store,
           address,
-          ...(parent.store === undefined
-            ? { onHistoryChange: historyChangeEmitter(parent.events, parent.sessionId) }
+          ...(parent.run.store === undefined
+            ? { onHistoryChange: historyChangeEmitter(parent.run.events, parent.run.sessionId) }
             : {}),
         });
         let outputTokens = 0;
@@ -121,8 +138,9 @@ export function buildWorkflowTool<TContext>(
             const promptMessage: Message = { role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() };
             await guardSubagentInput(sub, [promptMessage], childState, spawner);
             childContext.seed([promptMessage]);
-            const result = await spawner.run(sub, childContext, childState);
-            usageBox.usage = addUsage(usageBox.usage, result.usage);
+            const result = await runChildFrame(spawner, sub, childContext, childState);
+            workflowBudget.chargeChild(result.executionUsage ?? result);
+            assertStepCompleted(result);
             return { value: result.output, outputTokens: result.usage.output, agentId, address };
           }
           // Structured agent — inject StructuredOutput, nudge-retry in-conversation.
@@ -140,9 +158,9 @@ export function buildWorkflowTool<TContext>(
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             capture.called = false;
             capture.value = undefined;
-            const result = await spawner.run(childAgent, childContext, childState);
-            usageBox.usage = addUsage(usageBox.usage, result.usage);
-            outputTokens += result.usage.output;
+            const prior = childState.budget.snapshot();
+            const result = await runChildFrame(spawner, childAgent, childContext, childState);
+            outputTokens += workflowBudget.chargeChild(result.executionUsage ?? result, prior).output;
             if (capture.called) {
               const verdict = validateValue(schema, capture.value);
               if (verdict.ok) return { value: capture.value, outputTokens, agentId, address };
@@ -153,6 +171,8 @@ export function buildWorkflowTool<TContext>(
                 timestamp: Date.now(),
               });
             } else {
+              // Only an agent that finished can be told to submit its answer.
+              assertStepCompleted(result);
               lastError = "you did not call StructuredOutput";
               childContext.appendMessage({
                 role: "user",
@@ -184,15 +204,19 @@ export function buildWorkflowTool<TContext>(
 
   return defineTool({
     name: "Workflow",
-    description: workflowPrompt(spawner.available.map((a) => a.name)),
-    parameters: input,
-    resolve: (args) => ({
+    description: executor
+      ? "Run an inline deterministic workflow. Use agent(prompt, {agentType}) for a text result. Each step runs in a separate session. Only inline script, args, tokenBudget and resumeFromRunId are supported."
+      : workflowPrompt(spawner.available.map((a) => a.name)),
+    parameters: executor ? input.omit({ scriptPath: true, name: true, run_in_background: true }).strict() : input,
+    resolve: (args: z.infer<typeof input>) => ({
       approvalRule: "Workflow",
       accesses: ToolAccesses.all(),
       controlFlow: true,
       display: { title: "Workflow", detail: args.name ?? args.scriptPath ?? "inline script" },
       run: async (ctx): Promise<ToolResult> => {
-        if (args.run_in_background === true && parent.store === undefined) {
+        if (executor && ctx.nested) return errResult("Call scheduled workflows directly.");
+        if (executor && (args.run_in_background || args.name || args.scriptPath)) return errResult("Scheduled workflows require an inline script or a journal.");
+        if (args.run_in_background === true && parent.run.store === undefined) {
           return errResult("Background Workflow execution requires a durable session store because the result lives in the workflow journal.");
         }
         // ── Resolve the script source. Precedence: scriptPath > script > name > the journal. ──
@@ -211,7 +235,7 @@ export function buildWorkflowTool<TContext>(
           (args.script === undefined || args.script.trim().length === 0) &&
           (args.name === undefined || args.name.length === 0);
         if (resumeId !== undefined && resumeId.length > 0 && noExplicitSource) {
-          const priorJournal = parent.session.newWorkflowJournal(resumeId, ctx.toolCallId);
+          const priorJournal = parent.run.session.newWorkflowJournal(resumeId, ctx.toolCallId);
           await priorJournal.load();
           const recorded = priorJournal.recordedScript();
           if (recorded === undefined) {
@@ -240,19 +264,20 @@ export function buildWorkflowTool<TContext>(
         if ("error" in parsed) return errResult(`Invalid workflow script: ${parsed.error}`);
         const { meta, scriptBody } = parsed;
 
-        const runId = args.resumeFromRunId ?? newAgentId("wf");
+        const continuation = ctx.resumed?.state as { runId: string; key: string; taskId: string; index: number; label: string } | undefined;
+        const runId = continuation?.runId ?? args.resumeFromRunId ?? newAgentId("wf");
         const tokenBudget = args.tokenBudget ?? null;
         // Persist the resolved script to the workspace and hand back its path, so the
         // model can Write/Edit it and re-run via `scriptPath` instead of re-sending the whole
         // script. Goes through the Environment → on a server it lands in the sandbox, never the
         // host disk. Best-effort: a persist failure never fails the run (path is left undefined).
-        const persistedScriptPath = await persistRunScript(ctx.environment, meta.name, runId, script);
+        const persistedScriptPath = executor ? undefined : await persistRunScript(ctx.environment, meta.name, runId, script);
         // Resume journals come from the session port: the workflow capability's manager, or
         // the in-memory fallback Session.open provides when no capability is attached — either
         // way bound to the session's store. Discovery needs no writes: the tool results below
         // carry the run's lifecycle in `details`, and the `/workflows` list is a fold over the
         // conversation (snapshot.ts).
-        const mkJournal = (id: string): WorkflowJournal => parent.session.newWorkflowJournal(id, ctx.toolCallId);
+        const mkJournal = (id: string): WorkflowJournal => parent.run.session.newWorkflowJournal(id, ctx.toolCallId);
         // Timestamps are stamped HOST-side (Date.now is banned only inside the sandbox).
         const startedAt = new Date().toISOString();
         const runDetails = (status: WorkflowRunDetails["status"], endedAt?: string, outputTokens?: number): WorkflowRunDetails => ({
@@ -266,10 +291,10 @@ export function buildWorkflowTool<TContext>(
           outputTokens,
         });
         const emitStorelessProgress = (event: WorkflowProgressEvent): void => {
-          if (parent.store !== undefined) return;
-          void parent.events.emit({
+          if (parent.run.store !== undefined) return;
+          void parent.run.events.emit({
             address: journalAddress(runId),
-            sessionId: parent.sessionId,
+            sessionId: parent.run.sessionId,
             type: "workflow.progress",
             runId,
             ...(ctx.toolCallId !== undefined ? { toolCallId: ctx.toolCallId } : {}),
@@ -333,188 +358,137 @@ export function buildWorkflowTool<TContext>(
             // Editable via Write/Edit; pass back as `scriptPath` to re-run without resending.
             scriptPath: persistedScriptPath,
           });
-        // What a background run's settle notice carries: the same payload the foreground call
-        // returns, cut at Claude Code's 8000 characters. The whole of a longer one goes to a task
-        // log on the environment, and the cut names it, so `Read` reaches the rest.
-        const settleReportOf = async (outcome: RunWorkflowResult): Promise<string> => {
+        if (executor) {
+          // Evaluate just up to the next missing journal entry. Never keep a VM or
+          // semaphore resident while a child waits for a worker slot.
+          const journal = mkJournal(runId);
+          if (!continuation) await openJournal(journal);
+          else {
+            await journal.load();
+            const result = ctx.resumed?.answer as SubagentCompletion;
+            if (!result || continuation.taskId !== result.taskId) return errResult("Invalid workflow completion");
+            parent.budget.chargeChild(result.executionUsage ?? result);
+            const label = { index: continuation.index, label: continuation.label };
+            if (result.status !== "completed") {
+              await journal.recordError(continuation.key, result.agentId, result.output, label);
+              await journal.recordOutcome({ status: "failed", ok: false, error: result.output, failures: [result.output], agentCount: continuation.index });
+              return errResult(result.output);
+            }
+            if (!journal.getResult(continuation.key)) await journal.recordResult(continuation.key, result.agentId, result.output, label);
+          }
+          const boundary = new AbortController();
+          let step: Parameters<WorkflowHostHooks["runAgent"]>[0] | undefined;
+          const hooks: WorkflowHostHooks = {
+            concurrency: 1, abortSignal: AbortSignal.any([ctx.signal, boundary.signal]),
+            emitProgress: emitStorelessProgress, budget: { total: tokenBudget, getTurnSpent: () => parent.budget.usage.output },
+            async runAgent(next) {
+              step ??= next;
+              boundary.abort();
+              throw new Error("Workflow suspended");
+            },
+          };
+          const outcome = await runWorkflow({ meta, scriptBody, args: args.args, hooks, journal })
+            .catch(error => { if (!step) throw error; return undefined; });
+          if (step) {
+            ctx.signal.throwIfAborted();
+            if (step.model || step.isolation || step.schema) return errResult("Scheduled workflow steps support the registered agent's text output only.");
+            const type = step.agentType ?? spawner.defaultType;
+            if (!spawner.available.some(a => a.name === type)) return errResult("Unknown agent type " + type);
+            const ticket = await executor.submit({
+              parent: spawner.parentName!, type, prompt: step.prompt, description: step.label,
+              toolCallId: ctx.toolCallId, runId: parent.run.runId + "/" + step.journalKey, background: false,
+            });
+            await journal.recordStarted(step.journalKey, ticket.agentId, { index: step.index, label: step.label });
+            return ctx.suspend({ kind: SUBAGENT_WAIT, display: { taskId: ticket.taskId } }, {
+              runId, taskId: ticket.taskId, key: step.journalKey, index: step.index, label: step.label,
+            });
+          }
+          if (!outcome) return errResult("Missing workflow outcome");
+          await closeJournal(journal, outcome);
+          return { content: [{ type: "text", text: payloadOf(outcome) }], isError: !outcome.ok,
+            details: runDetails(outcome.ok ? "completed" : "failed", new Date().toISOString()) };
+        }
+
+        // The journal already holds the full result. Only the completion notice is capped.
+        const settleReportOf = (outcome: RunWorkflowResult): string => {
           const payload = payloadOf(outcome);
           if (payload.length <= WORKFLOW_RESULT_MAX_CHARS) return payload;
-          const kept = payload.slice(0, WORKFLOW_RESULT_MAX_CHARS);
-          const cut = payload.length - kept.length;
-          try {
-            const path = await prepareBackgroundLog(ctx.environment);
-            await writeTextFile(ctx.environment, path, payload);
-            return `${kept}\n... (truncated ${String(cut)} chars, full result in ${path})`;
-          } catch {
-            return `${kept}\n... (truncated ${String(cut)} chars; the full result could not be saved)`;
-          }
+          const hint = journal.outputIncomplete
+            ? "\n… (truncated, workflow journal incomplete)"
+            : "\n… (truncated, use BackgroundOutput with this task_id to read the workflow journal)";
+          return payload.slice(0, WORKFLOW_RESULT_MAX_CHARS - hint.length).replace(/[\uD800-\uDBFF]$/, "") + hint;
         };
 
-        // ── Background path: register a task, return task_id, run detached ──
-        if (args.run_in_background === true) {
-          const registrar = asTaskRegistrar(parent.background);
-          if (registrar === undefined) {
-            return errResult("run_in_background requested but no BackgroundManager is attached to this session.");
-          }
-          const controller = new AbortController();
-          // `runStatus` rides the task into the settle notification, whose journaled tag
-          // is the durable settle record the workflow fold reads; the run's report rides with it.
-          const run = async (_sink: BackgroundTaskSink): Promise<WorkflowRunOutcome> => {
-            const journal = mkJournal(runId);
-            const usageBox = { usage: emptyUsage() };
-            // Public workflow.progress events come from the journal's publication-aware
-            // append. Background execution has no attached courtesy update outlet.
-            const hooks = buildHooks(() => undefined, controller.signal, tokenBudget, usageBox, ctx.toolCallId);
-            const outcome = await executeJournaled(journal, hooks);
-            return { runStatus: outcome.ok ? "completed" : "failed", result: await settleReportOf(outcome) };
-          };
-          const taskId = registrar.registerTask(
-            new WorkflowBackgroundTask(run, meta.name, {
-              timeoutMs: 60 * 60 * 1000,
-              workflowName: meta.name,
-              runId,
-              address: journalAddress(runId),
-              parentAddress: parent.address,
-              toolCallId: ctx.toolCallId,
-              abort: () => controller.abort(),
-            }),
-          );
-          const status = registrar.getTask(taskId)?.status ?? "running";
-          return {
-            content: [
-              {
-                type: "text",
-                text: [
-                  `task_id: ${taskId}`,
-                  `runId: ${runId}`,
-                  `workflow: ${meta.name}`,
-                  `status: ${status}`,
-                  "automatic_notification: true",
-                  "",
-                  `description: ${meta.description}`,
-                  ...(meta.phases ? [`phases: ${meta.phases.map((p) => p.title).join(" → ")}`] : []),
-                  ...(persistedScriptPath !== undefined ? [`persisted_script: ${persistedScriptPath} (edit with Write/Edit, re-run via scriptPath)`] : []),
-                  "",
-                  `next_step: A completion notice arrives automatically with the run's result — do not poll. Re-run cached with resumeFromRunId="${runId}".`,
-                ].join("\n"),
-              },
-            ],
-            // The spawn ack IS the discovery row: the fold opens the record from these details.
-            details: { ...runDetails("running"), taskId },
-          };
-        }
-
-        // ── Foreground path: run to completion, return the result ──
+        const background = args.run_in_background === true;
         const journal = mkJournal(runId);
-        const usageBox = { usage: emptyUsage() };
-
-        const detachSignal = ctx.detachSignal;
-        const fgRegistrar = detachSignal !== undefined && parent.store !== undefined ? asTaskRegistrar(parent.background) : undefined;
-
-        // One emitter for the whole run, foreground or not. It used to be swappable — detach
-        // rewired progress from `ctx.onUpdate` to the background task's memory tail — which is
-        // exactly the split that made a detached run's progress a different thing from an
-        // attached one's.
-        //
-        // Two outlets, neither of them a buffer. The EVENT is how a watcher sees a step as it
-        // happens, and it is addressed to the run rather than to the tool call, so it keeps
-        // arriving after the run detaches and that call is long gone. `ctx.onUpdate` stays as
-        // the attached UI's courtesy, and does nothing once nobody is attached.
+        const workflowBudget = new ExecutionBudget(parent.budget.maxTurns);
         const emitTo = (event: WorkflowProgressEvent): void => {
           emitStorelessProgress(event);
-          ctx.onUpdate?.({ kind: "custom", customKind: "workflow", customData: event, text: renderWorkflowProgress(event) });
+          ctx.output.progress({ kind: "custom", customKind: "workflow", customData: event, text: renderWorkflowProgress(event) });
         };
-        // Run on our OWN controller (bridged from ctx.signal) so detach can drop the kill bridge
-        // and hand the still-running workflow to a background task.
-        const controller = new AbortController();
-        const bridge = (): void => controller.abort();
-        if (ctx.signal.aborted) controller.abort();
-        else ctx.signal.addEventListener("abort", bridge, { once: true });
-
-        const hooks = buildHooks((event) => emitTo(event), controller.signal, tokenBudget, usageBox, ctx.toolCallId);
-        const outcomePromise = executeJournaled(journal, hooks);
-
-        // Non-detachable (no trigger / no manager): await inline as before.
-        if (detachSignal === undefined || fgRegistrar === undefined) {
-          try {
-            const outcome = await outcomePromise;
-            return {
-              content: [{ type: "text", text: payloadOf(outcome) }],
-              details: {
-                ...runDetails(outcome.ok ? "completed" : "failed", new Date().toISOString(), usageBox.usage.output),
-                usage: usageBox.usage,
-              },
-              isError: !outcome.ok,
-            };
-          } catch (error) {
-            return {
-              content: [{ type: "text", text: `Workflow run ${ctx.signal.aborted ? "aborted" : "failed"}: ${error instanceof Error ? error.message : String(error)}` }],
-              isError: true,
-              details: runDetails(ctx.signal.aborted ? "aborted" : "failed", new Date().toISOString(), usageBox.usage.output),
-            };
-          } finally {
-            ctx.signal.removeEventListener("abort", bridge);
-            parent.usage = addUsage(parent.usage, usageBox.usage);
-          }
-        }
-
-        // Detachable: race the run against the detach trigger.
-        ctx.onUpdate?.({ kind: "custom", customKind: "detachable" }); // UI: offer "move to background"
-        const detachP = new Promise<"detach">((resolve) => {
-          const onDetach = (): void => resolve("detach");
-          if (detachSignal.aborted) onDetach();
-          else detachSignal.addEventListener("abort", onDetach, { once: true });
-        });
-        const winner = await Promise.race([outcomePromise.then(() => "done" as const, () => "done" as const), detachP]);
-
-        if (winner === "detach") {
-          ctx.signal.removeEventListener("abort", bridge); // turn-end must not kill the now-background run
-          const taskId = fgRegistrar.registerTask(
-            new WorkflowBackgroundTask(
-              async () => {
-                const oc = await outcomePromise;
-                return { runStatus: oc.ok ? "completed" : "failed", result: await settleReportOf(oc) };
-              },
-              meta.name,
-              {
-                workflowName: meta.name,
-                runId,
-                address: journalAddress(runId),
-                parentAddress: parent.address,
-                toolCallId: ctx.toolCallId,
-                abort: () => controller.abort(),
-              },
-            ),
-          );
-          ctx.onUpdate?.({ kind: "custom", customKind: "detached", customData: { taskId } });
-          parent.usage = addUsage(parent.usage, usageBox.usage); // fold spend accrued so far
-          return {
-            content: [
-              {
-                type: "text",
-                text: [
-                  `Moved to background task ${taskId} by the user.`,
-                  `runId: ${runId}`,
-                  `workflow: ${meta.name}`,
-                  "automatic_notification: true",
-                  "",
-                  `next_step: A completion notice arrives automatically with the run's result — do not poll. Re-run cached with resumeFromRunId="${runId}".`,
-                ].join("\n"),
-              },
-            ],
-            details: { ...runDetails("running"), taskId, movedToBackground: true },
-          };
-        }
-
-        // Completed in foreground.
-        ctx.signal.removeEventListener("abort", bridge);
+        const start = () => executeJournaled(journal, buildHooks(emitTo, ctx.signal, tokenBudget, workflowBudget, ctx.toolCallId));
         try {
-          const outcome = await outcomePromise;
+          const response = await ctx.runTask({
+            run: start, background, detachable: !!parent.run.store, output: { kind: "existing" },
+            adapter: ({ wait, stop }) => new WorkflowBackgroundTask(async () => {
+              const outcome = await wait();
+              return { runStatus: outcome.ok ? "completed" : "failed", result: settleReportOf(outcome), outputIncomplete: journal.outputIncomplete };
+            }, meta.name, {
+              timeoutMs: background ? 60 * 60 * 1000 : undefined,
+              workflowName: meta.name, runId, address: journalAddress(runId),
+              parentAddress: parent.address, toolCallId: ctx.toolCallId, abort: stop,
+            }),
+          });
+          if (response.kind === "detached") {
+            const { taskId } = response;
+            const status = "running";
+            if (background) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: [
+                      `task_id: ${taskId}`,
+                      `runId: ${runId}`,
+                      `workflow: ${meta.name}`,
+                      `status: ${status}`,
+                      "automatic_notification: true",
+                      "",
+                      `description: ${meta.description}`,
+                      ...(meta.phases ? [`phases: ${meta.phases.map((p) => p.title).join(" → ")}`] : []),
+                      ...(persistedScriptPath !== undefined ? [`persisted_script: ${persistedScriptPath} (edit with Write/Edit, re-run via scriptPath)`] : []),
+                      "",
+                      `next_step: A completion notice arrives automatically with the run's result — do not poll. Re-run cached with resumeFromRunId="${runId}".`,
+                    ].join("\n"),
+                  },
+                ],
+                // The spawn ack IS the discovery row: the fold opens the record from these details.
+                details: { ...runDetails("running"), taskId },
+              };
+            }
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: [
+                    `Moved to background task ${taskId} by the user.`,
+                    `runId: ${runId}`,
+                    `workflow: ${meta.name}`,
+                    "automatic_notification: true",
+                    "",
+                    `next_step: A completion notice arrives automatically with the run's result — do not poll. Re-run cached with resumeFromRunId="${runId}".`,
+                  ].join("\n"),
+                },
+              ],
+              details: { ...runDetails("running"), taskId, movedToBackground: true },
+            };
+          }
+          const outcome = response.value;
           return {
             content: [{ type: "text", text: payloadOf(outcome) }],
             details: {
-              ...runDetails(outcome.ok ? "completed" : "failed", new Date().toISOString(), usageBox.usage.output),
-              usage: usageBox.usage,
+              ...runDetails(outcome.ok ? "completed" : "failed", new Date().toISOString(), workflowBudget.usage.output),
+              usage: workflowBudget.usage,
             },
             isError: !outcome.ok,
           };
@@ -522,10 +496,10 @@ export function buildWorkflowTool<TContext>(
           return {
             content: [{ type: "text", text: `Workflow run ${ctx.signal.aborted ? "aborted" : "failed"}: ${error instanceof Error ? error.message : String(error)}` }],
             isError: true,
-            details: runDetails(ctx.signal.aborted ? "aborted" : "failed", new Date().toISOString(), usageBox.usage.output),
+            details: runDetails(ctx.signal.aborted ? "aborted" : "failed", new Date().toISOString(), workflowBudget.usage.output),
           };
         } finally {
-          parent.usage = addUsage(parent.usage, usageBox.usage);
+          if (!background) parent.budget.chargeChild(workflowBudget.snapshot());
         }
       },
     }),

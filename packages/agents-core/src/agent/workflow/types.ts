@@ -43,6 +43,8 @@ export interface AgentHookOptions {
 
 /** One agent execution as the host runs it. */
 export interface WorkflowAgentRunArgs {
+  /** Stable chained identity of this step within one journal. */
+  readonly journalKey: string;
   readonly index: number;
   readonly prompt: string;
   readonly label: string;

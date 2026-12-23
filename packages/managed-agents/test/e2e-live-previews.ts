@@ -24,7 +24,7 @@ import { ManagedAgentsClient } from "../src/client/client.ts";
 import { isManagedPreviewEvent, type ManagedStreamEvent } from "../src/protocol/types.ts";
 import { MemoryEventBroadcaster } from "../src/server/broadcast.ts";
 import { allowAllRequests, createManagedHttpServer } from "../src/server/http-server.ts";
-import { MemoryManagedSessionMetadataStore } from "../src/server/metadata.ts";
+import { MemoryManagedSessionStore } from "../src/server/metadata.ts";
 import { SessionService } from "../src/server/session-service.ts";
 import { SessionWorker } from "../src/server/session-worker.ts";
 import { ManagedEventTranslator } from "../src/server/wire-events.ts";
@@ -45,7 +45,7 @@ async function fixture(name: string, responses: FauxResponseStep[], tokensPerSec
   const faux = registerFauxProvider({ tokenSize: { min: 2, max: 3 }, ...(tokensPerSecond !== undefined ? { tokensPerSecond } : {}) });
   faux.setResponses(responses);
   const repository = new DiskSessionRepository(join(root, "sessions"));
-  const metadataStore = new MemoryManagedSessionMetadataStore();
+  const metadataStore = new MemoryManagedSessionStore();
   const work = new MemorySessionWork({ ttlMs: 2_000 });
   const broadcaster = new MemoryEventBroadcaster();
   const service = new SessionService({ work, metadataStore, broadcaster });
@@ -57,7 +57,6 @@ async function fixture(name: string, responses: FauxResponseStep[], tokensPerSec
   const worker = new SessionWorker({
     profile: "single-tenant",
     harness,
-    repository,
     metadataStore,
     environments: { resolve: () => ({ workDir }) },
     work,
@@ -298,6 +297,22 @@ function cutShort(): void {
     end?.type === "span.model_request_end" && end.is_error && !interrupted.some((e) => e.type === "agent.message"));
   check("cut short: the end comes before the idle",
     interrupted.indexOf(end!) < interrupted.findIndex((e) => e.type === "session.status_idle"));
+  const cancelled = interrupted.at(-1);
+  check("cut short: cancellation is a turn outcome", cancelled?.type === "session.status_idle" &&
+    cancelled.stop_reason.type === "end_turn" && cancelled.stop_reason.outcome === "cancelled");
+
+  feed({ type: "turn.started", turnId: "failed" }, "fail1");
+  feed({ type: "turn.ended", turnId: "failed", reason: "failed" }, "fail2");
+  const delayed = feed({ type: "error", message: "late reason" }, "fail3").at(-1);
+  check("a late diagnostic closes the right failed turn", delayed?.type === "session.status_idle" && delayed.id === "fail2" &&
+    delayed.stop_reason.type === "end_turn" && delayed.stop_reason.outcome === "failed" &&
+    delayed.stop_reason.error.message === "late reason");
+
+  feed({ type: "turn.started", turnId: "guarded" }, "guard1");
+  const blocked = feed({ type: "guardrail.blocked", stage: "output", guardrail: "guard", message: "blocked" }, "guard2").at(-1);
+  check("an output guardrail closes the turn even without turn.ended", blocked?.type === "session.status_idle" &&
+    blocked.stop_reason.type === "end_turn" && blocked.stop_reason.outcome === "failed" &&
+    blocked.stop_reason.error.type === "guardrail_blocked");
 
   const toolStep = [
     ...feed({ type: "turn.started", turnId: "u" }, "f1"),

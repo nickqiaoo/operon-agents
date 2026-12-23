@@ -50,7 +50,6 @@ import {
   type ApiKeyAuth,
   type Model,
   type ModelManager,
-  type ProviderApi,
   type RefreshModelsContext,
 } from "operon-agents-core";
 

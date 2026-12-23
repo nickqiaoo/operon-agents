@@ -1,14 +1,17 @@
+import { beginCatalogUpdate, withSessionWrite } from "./session-catalog.ts";
+import { parseLogLines, readLogWindow, repairLogTail, type StoredDiskRecord } from "./disk-lines.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFile, mkdir, open, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BlobStore, offloadRecord, rehydrateRecord } from "./blob-store.ts";
-import { compareSequence, pageRecords } from "./log-store.ts";
+import { assertPageLimit, compareSequence, pageRecords, parseSequence } from "./log-store.ts";
 import { migrateRecord, WIRE_PROTOCOL_VERSION, WIRE_VERSION_KEY } from "./migrate.ts";
 import {
   type AgentRecord,
   AUDIT_ADDRESS,
   DEFAULT_ADDRESS,
   isCheckpointRecord,
+  SESSION_USAGE_KEY,
   type ReadRecordPageOptions,
   type ReadRecordsFilter,
   type RecordPage,
@@ -22,14 +25,11 @@ const BLOBS_DIR = "blobs";
 const LOG_FILE = "log.jsonl";
 const STATE_FILE = "state.json";
 
-interface StoredDiskRecord {
-  readonly sequence: string;
-  readonly record: Record<string, unknown>;
-}
-
 export interface DiskSessionStoreOptions {
   /** Inline image data (base64) longer than this is offloaded to a blob. Default 4096. */
   readonly blobThreshold?: number;
+  /** @internal Update the repository index after committing a change to its source fields. */
+  readonly indexState?: (state: Readonly<Record<string, unknown>>) => Promise<void>;
 }
 
 export class DiskSessionStore implements SessionStore {
@@ -42,7 +42,8 @@ export class DiskSessionStore implements SessionStore {
   // Addresses whose shard has been checked for the leading `metadata` record this process.
   private readonly metadataChecked = new Set<string>();
   // Serializes state.json read-modify-write across concurrent putState/deleteState calls.
-  private stateWrite: Promise<void> = Promise.resolve();
+  private readonly indexState?: DiskSessionStoreOptions["indexState"];
+  private static readonly stateWrites = new Map<string, Promise<void>>();
   // One sequence space spans every shard. Keeping allocation + append in this chain makes
   // the sequence order identical to durable append order within this store instance.
   private logWrite: Promise<void> = Promise.resolve();
@@ -50,6 +51,7 @@ export class DiskSessionStore implements SessionStore {
 
   constructor(sessionDir: string, options: DiskSessionStoreOptions = {}) {
     this.sessionDir = sessionDir;
+    this.indexState = options.indexState;
     this.blobStore = new BlobStore({ blobsDir: join(sessionDir, BLOBS_DIR), threshold: options.blobThreshold });
   }
 
@@ -91,8 +93,11 @@ export class DiskSessionStore implements SessionStore {
       const address = record.address ?? DEFAULT_ADDRESS;
       const dir = join(this.sessionDir, AGENTS_DIR, shardName(address));
       await mkdir(dir, { recursive: true, mode: 0o700 });
-      if (record.type === "metadata") this.metadataChecked.add(address);
-      else await this.ensureMetadata(address, dir);
+      if (!this.metadataChecked.has(address)) {
+        await repairLogTail(join(dir, LOG_FILE));
+        if (record.type !== "metadata") await this.ensureMetadata(address, dir);
+        this.metadataChecked.add(address);
+      }
       const stamped: AgentRecord = record.time !== undefined ? record : { ...record, time: Date.now() };
       const stored = await offloadRecord(stamped, this.blobStore);
       if (!isCheckpointRecord(record)) return this.appendStored(dir, stored);
@@ -152,30 +157,61 @@ export class DiskSessionStore implements SessionStore {
 
   async readRecordPage(options: ReadRecordPageOptions): Promise<RecordPage> {
     const shards = options.address !== undefined ? [shardName(options.address)] : await this.conversationShards();
-    return pageRecords(await this.readStored(shards), options);
+    assertPageLimit(options.limit);
+    const cursor = options.after === undefined ? undefined : parseSequence(options.after);
+    const desc = options.order === "desc";
+    const version = await this.version();
+    // Each shard is ordered in the shared sequence space. Its first limit+1 eligible
+    // records suffice for the global page. Only the final page needs blob reads.
+    const candidates: StoredAgentRecord[] = [];
+    for (const shard of shards) {
+      const file = join(this.sessionDir, AGENTS_DIR, shard, LOG_FILE);
+      let count = 0;
+      for await (const { sequence, record } of readLogWindow(file, desc, cursor)) {
+        const migrated = migrateRecord(record, version);
+        if (!migrated) continue;
+        candidates.push({ sequence, record: migrated });
+        if (++count > options.limit) break;
+      }
+    }
+    if (shards.length > 1) candidates.sort((a, b) => compareSequence(a.sequence, b.sequence));
+    else if (desc) candidates.reverse();
+    const page = pageRecords(candidates, options);
+    const data: StoredAgentRecord[] = [];
+    for (const { sequence, record } of page.data) {
+      data.push({ sequence, record: await rehydrateRecord(record, this.blobStore) });
+    }
+    return { ...page, data };
   }
 
   async putState(key: StateKey, value: unknown): Promise<void> {
+    return this.putSessionSettings({ [key]: value });
+  }
+
+  async putSessionSettings(values: Readonly<Record<string, unknown>>): Promise<void> {
     // Serialize the read-modify-write on state.json so concurrent writes to different keys
     // (e.g. the wire-version stamp and the subagent registry) don't clobber each other.
-    await this.withStateLock(async () => {
-      const state = await this.readState();
-      state[key] = value;
-      await this.writeState(state);
+    await this.withStateLock(async marker => {
+      // A read snapshot can predate a rename or delete through a different handle.
+      // A writer always starts from the latest state under the directory lock.
+      const state = await this.loadState();
+      await this.writeState({ ...state, ...values }, Object.keys(values), marker);
     });
   }
 
   async getState(key: StateKey): Promise<unknown | null> {
     const state = await this.readState();
-    return key in state ? (state[key] ?? null) : null;
+    const value = Object.hasOwn(state, key) ? state[key] ?? null : null;
+    return this.snapshot && typeof value === "object" ? structuredClone(value) : value;
   }
 
   async deleteState(key: StateKey): Promise<void> {
-    await this.withStateLock(async () => {
-      const state = await this.readState();
+    await this.withStateLock(async marker => {
+      const state = await this.loadState();
       if (!(key in state)) return;
-      delete state[key];
-      await this.writeState(state);
+      const next = { ...state };
+      delete next[key];
+      await this.writeState(next, [key], marker);
     });
   }
 
@@ -183,18 +219,43 @@ export class DiskSessionStore implements SessionStore {
     return Object.keys(await this.readState());
   }
 
-  private async withStateLock<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.stateWrite.then(fn, fn);
-    this.stateWrite = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+  /** @internal Reserve the id and publish the initial state under the same lock.
+   * A fork installs its own identity in the first visible state.json. */
+  async initialize(meta: unknown, prepare?: () => Promise<void>, source?: DiskSessionStore): Promise<void> {
+    await this.withStateLock(async marker => {
+      await prepare?.();
+      if (source) {
+        const file = join(source.sessionDir, STATE_FILE);
+        await cp(source.sessionDir, this.sessionDir, {
+          recursive: true, filter: path => path !== file && !path.startsWith(file + ".tmp."),
+        });
+      }
+      const state = source ? await source.loadState() : {};
+      await this.writeState({ ...state, meta }, ["meta"], marker);
+    });
+  }
+
+  /** @internal Serialize catalog edits with the current session's own KV writes. */
+  async updateMeta(update: (previous: unknown) => unknown): Promise<void> {
+    await this.withStateLock(async marker => {
+      const state = await this.loadState();
+      await this.writeState({ ...state, meta: update(state.meta) }, ["meta"], marker);
+    });
+  }
+
+  private async withStateLock(fn: (marker?: string) => Promise<void>): Promise<void> {
+    // Repository rename/delete can use another handle for an already open session.
+    const writes = DiskSessionStore.stateWrites;
+    const write = () => withSessionWrite(this.sessionDir, fn);
+    const run = (writes.get(this.sessionDir) ?? Promise.resolve()).then(write, write);
+    writes.set(this.sessionDir, run);
+    try { return await run; }
+    finally { if (writes.get(this.sessionDir) === run) writes.delete(this.sessionDir); }
   }
 
   /** Force shard logs and state to disk. */
   async flush(): Promise<void> {
-    await Promise.all([this.logWrite, this.stateWrite]);
+    await Promise.all([this.logWrite, DiskSessionStore.stateWrites.get(this.sessionDir)]);
     for (const shard of await this.listShards()) {
       await fsyncFile(join(this.sessionDir, AGENTS_DIR, shard, LOG_FILE));
     }
@@ -240,9 +301,7 @@ export class DiskSessionStore implements SessionStore {
 
   /** Ensure the shard's log opens with a `metadata` record. */
   private async ensureMetadata(address: string, dir: string): Promise<void> {
-    if (this.metadataChecked.has(address)) return;
-    this.metadataChecked.add(address);
-    for await (const _ of readRawLines(join(dir, LOG_FILE))) return; // shard already has ≥1 line
+    for await (const _ of readLogWindow(join(dir, LOG_FILE), false)) return; // shard already has ≥1 line
     await this.appendStored(dir, metadataRecord(address));
   }
 
@@ -322,27 +381,54 @@ export class DiskSessionStore implements SessionStore {
     }
   }
 
-  private async readState(): Promise<Record<string, unknown>> {
+  private snapshot?: { state?: Promise<Record<string, unknown>> };
+
+  beginStateSnapshot(): () => void {
+    const scope = this.snapshot = {};
+    return () => { if (this.snapshot === scope) this.snapshot = undefined; };
+  }
+
+  private readState(): Promise<Record<string, unknown>> {
+    if (!this.snapshot) return this.loadState();
+    return this.snapshot.state ??= this.loadState();
+  }
+
+  private async loadState(): Promise<Record<string, unknown>> {
+    const path = join(this.sessionDir, STATE_FILE);
     let raw: string;
-    try {
-      raw = await readFile(join(this.sessionDir, STATE_FILE), "utf-8");
-    } catch {
-      return {};
+    try { raw = await readFile(path, "utf-8"); }
+    catch (error) {
+      // Only a standalone store starts with no file. An indexed session always has metadata.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && !this.indexState) return {};
+      throw error;
     }
     try {
-      const parsed = JSON.parse(raw) as unknown;
-      return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
-    } catch {
-      return {};
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+      throw new TypeError("expected a state object");
+    } catch (cause) {
+      throw new Error("Invalid session state in " + path, { cause });
     }
   }
 
-  private async writeState(state: Record<string, unknown>): Promise<void> {
+  private async writeState(state: Record<string, unknown>, keys: string[], marker?: string): Promise<void> {
+    const indexed = keys.some(key => key === "meta" || key === "interrupt" || key === SESSION_USAGE_KEY);
+    const finish = indexed ? await beginCatalogUpdate(this.sessionDir, marker) : undefined;
     await mkdir(this.sessionDir, { recursive: true, mode: 0o700 });
     const target = join(this.sessionDir, STATE_FILE);
     const tmp = `${target}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
-    await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
-    await rename(tmp, target);
+    try {
+      await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
+      await rename(tmp, target);
+    } catch (error) {
+      await unlink(tmp).catch(() => {});
+      throw error;
+    }
+    if (this.snapshot) this.snapshot.state = undefined;
+    if (indexed && this.indexState) {
+      await this.indexState(state);
+      await finish?.();
+    }
   }
 
   private async withLogLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -353,7 +439,13 @@ export class DiskSessionStore implements SessionStore {
 
   private async appendStored(dir: string, record: Record<string, unknown>): Promise<string> {
     const sequence = String(await this.nextSequence());
-    await appendFile(join(dir, LOG_FILE), `${JSON.stringify({ sequence, record } satisfies StoredDiskRecord)}\n`, "utf-8");
+    try {
+      await appendFile(join(dir, LOG_FILE), `${JSON.stringify({ sequence, record } satisfies StoredDiskRecord)}\n`, "utf-8");
+    } catch (error) {
+      // A short write can leave a torn tail even if this handle stays open.
+      this.metadataChecked.clear();
+      throw error;
+    }
     return sequence;
   }
 
@@ -364,9 +456,10 @@ export class DiskSessionStore implements SessionStore {
     if (this.lastSequence === undefined) {
       let last = 0n;
       for (const shard of await this.listShards()) {
-        let tail: string | undefined;
-        for await (const stored of readRawLines(join(this.sessionDir, AGENTS_DIR, shard, LOG_FILE))) tail = stored.sequence;
-        if (tail !== undefined && BigInt(tail) > last) last = BigInt(tail);
+        for await (const tail of readLogWindow(join(this.sessionDir, AGENTS_DIR, shard, LOG_FILE), true)) {
+          if (BigInt(tail.sequence) > last) last = BigInt(tail.sequence);
+          break;
+        }
       }
       this.lastSequence = last;
     }
@@ -472,30 +565,6 @@ async function* readRawLines(filePath: string): AsyncIterable<StoredDiskRecord> 
     return;
   }
   yield* parseLogLines(raw, filePath);
-}
-
-/** The records of a log file's text (all of it, or a suffix starting on a line boundary). */
-function* parseLogLines(raw: string, filePath: string): Iterable<StoredDiskRecord> {
-  const lines = raw.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!.replace(/\r$/, "");
-    if (line === "") continue;
-    try {
-      const parsed = JSON.parse(line) as Partial<StoredDiskRecord>;
-      if (typeof parsed.sequence !== "string" || !/^[1-9]\d*$/.test(parsed.sequence) || !isRecord(parsed.record)) {
-        throw new Error(`invalid stored record envelope`);
-      }
-      yield { sequence: parsed.sequence, record: parsed.record };
-    } catch (error) {
-      // The very last line may be a half-flushed write at crash time — tolerate it.
-      if (i === lines.length - 1) return;
-      throw new Error(`log.jsonl: corrupted line ${i + 1} in ${filePath}: ${String(error)}`, { cause: error });
-    }
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 async function fsyncFile(filePath: string): Promise<void> {

@@ -22,7 +22,7 @@ import type {
   ResolvedToolExecutionHookContext,
   StoppedStepContext,
   ToolExecutionHookContext,
-} from "../loop/types.ts";
+} from "../conversation/types.ts";
 import type { ToolResult } from "../tool/types.ts";
 
 const checks: Array<[string, boolean]> = [];

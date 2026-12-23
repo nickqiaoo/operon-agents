@@ -59,7 +59,7 @@ export function spawnLimiterFor<TContext>(state: RunState<TContext>, limit: numb
   if (state.parentFrameId !== undefined) return undefined;
   const max = limit ?? defaultSpawnConcurrency();
   if (max <= 0) return undefined;
-  const key = state.session as unknown as object;
+  const key = state.run.session as unknown as object;
   let semaphore = perSession.get(key);
   if (semaphore === undefined) {
     semaphore = new Semaphore(max);

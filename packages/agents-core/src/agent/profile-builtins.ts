@@ -55,6 +55,7 @@ tools:
   - SetGoalBudget
   - UpdateGoal
   - BackgroundStop
+  - BackgroundOutput
   - TaskCreate
   - TaskUpdate
   - TaskList

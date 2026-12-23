@@ -14,6 +14,7 @@
  * throwing `harness` publishes nothing — is shared with the harness's by-value channel
  * (`createHarness({ extensions })` runs a `harness`-bearing definition through it with no loader).
  */
+import { deepFreeze } from "../deep-freeze.ts";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { ExtensionDefinition, ExtensionHostContext } from "./types.ts";
@@ -51,9 +52,11 @@ export interface HeldSession {
 /** The narrow harness face the manager operates through (no import cycle with harness.ts). */
 export interface ExtensionHostBridge {
   readonly services: ServiceRegistry;
-  /** `extensionId` is who asks: the host's `resolveSession` is told an extension did. */
+  /** `extensionId` is who asks: the host's `resolveBindings` is told an extension did. */
   resumeSession(id: string, extensionId: string): ReturnType<ExtensionHostContext["resumeSession"]>;
+  sessionState: ExtensionHostContext["sessionState"];
   createSession(options: Parameters<ExtensionHostContext["createSession"]>[0], extensionId: string): Promise<{ readonly id: string }>;
+  onSessionDeleted?: ExtensionHostContext["onSessionDeleted"];
   readSessionMessages: ExtensionHostContext["readSessionMessages"];
   sessions(): readonly HeldSession[];
   /** Rendezvous every session holding one of `extensionIds` at its run boundary, run `fn` in
@@ -88,6 +91,8 @@ export interface StagingOptions {
   readonly dataDir?: string;
   createSession: ExtensionHostContext["createSession"];
   resumeSession: ExtensionHostContext["resumeSession"];
+  sessionState: ExtensionHostContext["sessionState"];
+  onSessionDeleted?: ExtensionHostContext["onSessionDeleted"];
   readSessionMessages: ExtensionHostContext["readSessionMessages"];
   /** Resolve one of the definition's `uses` names to its service handle. */
   service(name: string): unknown;
@@ -117,6 +122,8 @@ export function stageDefinition(
   if (definition.harness === undefined) return { sessionDef };
   const host: ExtensionHostContext = {
     createSession: (sessionOptions) => options.createSession(sessionOptions),
+    onSessionDeleted: options.onSessionDeleted,
+    sessionState: options.sessionState,
     resumeSession: (id) => options.resumeSession(id),
     readSessionMessages: (id, pageOptions) => options.readSessionMessages(id, pageOptions),
     services: Object.freeze(Object.fromEntries((definition.uses ?? []).map((name) => [name, options.service(name)]))),
@@ -327,6 +334,8 @@ export class HarnessExtensionManager {
       dir: await this.loader.manifestDir(definition.id),
       dataDir,
       createSession: (sessionOptions) => this.bridge.createSession(sessionOptions, definition.id),
+      onSessionDeleted: this.bridge.onSessionDeleted,
+      sessionState: this.bridge.sessionState,
       resumeSession: (id) => this.bridge.resumeSession(id, definition.id),
       readSessionMessages: (id, pageOptions) => this.bridge.readSessionMessages(id, pageOptions),
       service: (name) => this.bridge.services.handle(name),
@@ -362,13 +371,4 @@ export class HarnessExtensionManager {
     }
     return found;
   }
-}
-
-/** Settings are handed to an extension read-only: every half sees the same value. */
-function deepFreeze<T>(value: T): T {
-  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
-  }
-  return value;
 }

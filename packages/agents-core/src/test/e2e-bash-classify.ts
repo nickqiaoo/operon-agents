@@ -34,72 +34,67 @@ function silent(command: string): void {
 
 function main(): void {
   // ── Read-only: the commands an agent runs constantly while orienting ────────
-  readOnly("ls -la");
-  readOnly("pwd");
-  readOnly("cat src/index.ts");
-  readOnly("which node");
-  readOnly("git status");
-  readOnly("git log --oneline -5");
-  readOnly("git diff HEAD~1");
-  readOnly("gh pr list");
-  readOnly("npm ls");
-  readOnly("docker ps");
-  readOnly("FOO=bar ls"); // an inline assignment changes nothing on disk
-  readOnly("cat a.txt | grep needle"); // every stage of the pipeline is read-only
-  readOnly("git status && ls");
+  for (const command of [
+    "ls -la", "ls src/*.ts", "ls ~/x 2>/dev/null", "ls nope 2>&1 | head -5", "pwd", "cat src/index.ts", "which node",
+    "head -20 a.txt", "tail -n +5 a.txt", "wc -l a.txt", "ls -o",
+    "git status", "git status -sb", "git log --oneline -5", "git diff HEAD~1", "git diff --stat main...HEAD -- src",
+    "git --no-pager log -p -1", "git show HEAD:README.md", "git stash list", "git log --grep 'remove files'",
+    "git branch", "git branch -a", "git branch --show-current", "git branch --list 'feat/*'", "git branch --merged main",
+    "git tag -l 'v*'", "git remote -v", "git remote get-url origin", "git rev-parse --show-toplevel",
+    "git config user.name", "git config --get remote.origin.url", "git config -l", "git reflog", "git reflog show main",
+    "git grep -n needle -- src",
+    "gh pr list", "gh pr view 12 --json title,body", "gh run view 1 --log-failed", "gh api repos/a/b/pulls", "gh auth status",
+    "npm ls", "pnpm why zod", "go env GOPATH", "go list -m -json", "docker ps", "docker inspect --format '{{.Id}}' abc",
+    "kubectl get pods -n prod -o wide", "kubectl config current-context",
+    "LC_ALL=C ls", "/bin/ls", "env", "date", "date -u +%Y-%m-%d", "hostname", "echo hi", "echo -n -- '$x; rm y'",
+    "cat a.txt | grep needle", "git status && ls", "ls; pwd\nwhoami",
+    "grep -i needle f.txt", "grep -r pattern . --include=*.ts", "grep -rn 'a b; c' src", 'grep -E "end$" f', "rg -n --glob '*.ts' foo src",
+    "find . -name '*.ts'", "find . -type f -not -path './node_modules/*' -mtime -5", "find . \\( -name a -o -name b \\)",
+    "sort in.txt", "sort -t, -k2,2n in.txt", "uniq -c in.txt", "sort a | uniq -c | sort -rn | head", "xxd -l 16 a.bin", "tree -L 2", "jq -r '.a' f.json", "yq '.a' f.yaml",
+    "node --version", "python3 -V", "cargo --version",
+  ]) readOnly(command);
 
   // ── Not read-only: each of these would be an unreviewed write if approved ───
-  notReadOnly("rm -rf build");
-  notReadOnly("git push --force");
-  notReadOnly("git checkout main"); // listed subcommand, but a write word
-  notReadOnly("npm install");
-  notReadOnly("gh pr create --title x");
-  notReadOnly("kubectl delete pod x");
-  // `config` reads with one operand and writes with two.
-  readOnly("git config user.name");
-  notReadOnly("git config --global user.name x");
-  // Redirection creates or truncates regardless of the command in front of it.
-  notReadOnly("echo hi > out.txt");
-  notReadOnly("cat a.txt >> b.txt");
-  // Shell state, indirection and privilege escalation are never waved through.
-  notReadOnly("cd /tmp");
-  notReadOnly("eval 'ls'");
-  notReadOnly("source ./env.sh");
-  notReadOnly("sudo ls");
-  notReadOnly("bash -c 'ls'");
-  notReadOnly("xargs rm < list.txt");
-  // One unrecognized stage disqualifies the whole line.
-  notReadOnly("git status && rm -rf build");
-  notReadOnly("ls && ./deploy.sh");
-  // Unrecognized subcommands are writes by default, so a new one is never free.
-  notReadOnly("git gc");
-  notReadOnly("docker run alpine");
-  // A bare REPL would sit waiting for stdin.
-  notReadOnly("node");
-  notReadOnly("python");
+  for (const command of [
+    "rm -rf build", "git push --force", "git checkout main", "npm install", "gh pr create --title x", "kubectl delete pod x",
+    "echo hi > out.txt", "cat a.txt >> b.txt", "ls 2>out.txt", "ls &>out.txt",
+    // Shell state, indirection and privilege escalation are never waved through.
+    "cd /tmp", "eval 'ls'", "source ./env.sh", "sudo ls", "bash -c 'ls'", "xargs rm < list.txt",
+    // One unrecognized stage disqualifies the whole line.
+    "git status && rm -rf build", "ls && ./deploy.sh", "ls\nrm x", "ls & rm x", "cat a | tee b",
+    "git gc", "docker run alpine", "node", "python", "node -e 'x'", "python -c 'x'", "node --version x.js", "",
+  ]) notReadOnly(command);
 
-  // ── Write-capable flags on otherwise-reading commands ──────────────────────
-  // Being on the read-only list is a fact about the BINARY; these are about what it was asked
-  // to do. Skipping this check let `find . -delete` through as read-only.
-  notReadOnly("find . -name '*.ts' -delete");
-  notReadOnly("find . -name x -exec rm {} ;");
-  notReadOnly("git log --output=/tmp/x");
-  notReadOnly("git diff --output /tmp/x");
-  notReadOnly("sort -o out.txt in.txt");
-  notReadOnly("yq -i '.a = 1' config.yaml");
-  // Interpreters run arbitrary code; only a version probe is clearable.
-  notReadOnly("node -e \"require('fs').writeFileSync('/tmp/x','y')\"");
-  notReadOnly("python -c 'open(\"/tmp/x\",\"w\")'");
-  readOnly("node --version");
+  // A command that runs another one is not a read, whatever its name suggests.
+  for (const command of ["env rm -rf build", "env FOO=1 sh -c 'rm x'", "env -i rm x", "time rm x", "nice rm x", "command rm x"]) notReadOnly(command);
 
-  // The same flag spellings that are harmless elsewhere must not be caught: `-o` is long
-  // format for ls, `-i` is ignore-case for grep, `--include` is a filter.
-  readOnly("ls -o");
-  readOnly("grep -i needle f.txt");
-  readOnly("grep -r pattern . --include=*.ts");
-  readOnly("sort in.txt");
-  readOnly("find . -name '*.ts'");
-  readOnly("docker inspect --format '{{.Id}}' abc");
+  // Flags and operands that turn a listed subcommand into a write.
+  for (const command of [
+    "git branch -D main", "git branch newb", "git branch -m a b", "git branch -vv newb", "git tag v1", "git tag -d v1", "git tag -l -d v1",
+    "git remote remove origin", "git remote set-url origin http://x", "git config user.name evil", "git config --global user.name x",
+    "git config --unset user.name", "git config edit", "git config -e", "git reflog expire --all", "git reflog delete HEAD@{0}",
+    "git symbolic-ref HEAD refs/heads/x", "git stash", "git stash drop", "git worktree add ../x", "git log --output=/tmp/x", "git diff --output /tmp/x", "git diff --outpu=/tmp/x",
+    "gh api -X DELETE repos/a/b", "gh api -XDELETE repos/a/b", "gh api --method=PATCH repos/a/b", "gh api repos/a/b -f name=x", "gh api -H 'X-HTTP-Method-Override: DELETE' repos/a/b",
+    "gh run cancel 1", "gh auth logout", "gh auth status --show-token", "gh repo delete x",
+    "kubectl config use-context prod", "kubectl config delete-context x", "go env -w GOFLAGS=x",
+    "sort -o out.txt in.txt", "sort -oout.txt in", "sort -uo out in", "uniq in.txt out.txt", "uniq a*", "xxd a b", "xxd -r a b", "tree -o out.txt", "yq -i '.a = 1' f", "yq -i.bak x f",
+    "date -s 2020-01-01", "date 010100002020", "hostname evil", "file -C -m x", "base64 -o out in",
+    "find . -name '*.ts' -delete", "find . -name x -exec rm {} ;", "find . -fprint out", "find . -name -delete",
+  ]) notReadOnly(command);
+
+  // Flags and settings that make a reading command run a program of someone's choosing.
+  for (const command of [
+    "git -c core.pager='rm x' log", "git -c core.fsmonitor=./evil.sh status", "git --exec-path=. status", "git -C sub status",
+    "git diff --ext-diff", "git grep -Ofoo x", "git grep --open-files-in-pager=foo x", "git log --show-signature", "git log --format=%GK", "git ls-remote ext::sh",
+    "rg --pre ./evil.sh x", "rg --pre=./evil.sh x", "sort --compress-program=./evil.sh in", "sort --compress-prog=./evil.sh in", "go vet -vettool=./evil ./...",
+    "man -P ./evil ls", "less +!rm", "yarn list", "cargo metadata",
+    "PATH=. ls", "GIT_EXTERNAL_DIFF=./x git diff", "LD_PRELOAD=./x.so ls", "FOO=bar ls", "./ls", "/tmp/git status", "node_modules/.bin/ls",
+  ]) notReadOnly(command);
+
+  // Text the shell would rewrite before running it cannot be judged as written.
+  for (const command of [
+    "ls $X", "ls \"$X\"", "cat <(rm x)", "echo $(rm x)", "echo `rm x`", 'echo "$(rm x)"', "ls $'\\n'", "find . -{name,delete} x", "find *", "rg --pr*e x", "ls #'\nrm x #'", "cat <<E\nx\nE", "(ls)", "l's' -\\\nx", "ls \r rm", "'ls", "ls ~evil$X",
+  ]) notReadOnly(command);
 
   // ── Warnings ───────────────────────────────────────────────────────────────
   warns("git reset --hard", "may discard uncommitted changes");

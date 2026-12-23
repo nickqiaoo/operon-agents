@@ -33,7 +33,7 @@ async function main(): Promise<void> {
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
 
-    const session = await harness.createSession();
+    const session = await harness.sessions.create();
     check("harness: createSession returns a session with an id", typeof session.id === "string" && session.id.length > 0);
 
     const events: AgentEvent[] = [];
@@ -46,7 +46,7 @@ async function main(): Promise<void> {
     check("harness: onEvent received events", events.some((e) => e.type === "agent.started"));
 
     // ── listSessions sees the new session ──
-    const list = await harness.listSessions();
+    const list = await harness.sessions.list();
     check("harness: listSessions includes the new session", list.some((s) => s.id === session.id));
 
     // ── prompt #2: default agent has filesystemTools() → Read works ──
@@ -65,7 +65,7 @@ async function main(): Promise<void> {
       instructions: "x",
       guardrails: { output: [{ name: "no-secret", execute: ({ output }) => ({ tripwireTriggered: output.includes("SECRET") }) }] },
     });
-    const gSession = await harness.createSession({
+    const gSession = await harness.sessions.create({
     bindings: { agent: guarded }
   });
     const gEvents: AgentEvent[] = [];
@@ -88,7 +88,7 @@ async function main(): Promise<void> {
 
     unsub();
     await session.close();
-    check("harness: session closed and deregistered", !harness.sessions.has(session.id));
+    check("harness: session closed and deregistered", !harness.sessions.loaded.has(session.id));
 
     await harness.close();
   } finally {

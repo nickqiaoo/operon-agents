@@ -17,7 +17,7 @@ const workspace = await E2BWorkspace.open({ sandbox: Sandbox, template: "node20"
 const harness = createHarness({
   config: { defaults: { model } },
   // Every session's tools now run inside the sandbox. For a sandbox per session, hand each one
-  // its own instead: `createSession({ bindings: { environment } })`, or `resolveSession`.
+  // its own instead: `harness.sessions.create({ bindings: { environment } })`, or `resolveBindings`.
   infrastructure: () => ({ environment: workspace.environment }),
 });
 
@@ -47,6 +47,43 @@ knows whether a sandbox should be snapshotted for later, paused to stop billing,
 
 See [`examples/managed-agents`](https://github.com/nickqiaoo/operon-agents/tree/main/examples/managed-agents)
 for a full server that swaps a sandbox in behind an HTTP control plane.
+
+## Command output
+
+Specify `outputFile` on `environment.commands.start` to redirect the child
+process's stdout and stderr directly into a file in its own environment.
+Use `stderrFile` to keep stderr separate. The wrapper records the exit status
+in `<outputFile>.exit` when its exit trap runs. No SDK append API is needed.
+
+```ts
+const handle = await environment.commands.start(command, {
+  outputFile: logPath,
+  retainOutput: false,
+  onStdout: chunk => render(chunk),
+})
+await handle.stopOutput?.() // stop watching and keep wait/kill connected
+const result = await handle.wait()
+```
+
+A caller that requests neither live output nor retained text creates no
+reader. A live observer reads up to 64 KiB at a time, carrying incomplete
+UTF-8 characters across reads. E2B can wake the reader on file notifications.
+Cloudflare runs a separate bounded read on demand. Both use a POSIX shell,
+`tail`, `head` and `base64`. A missing utility fails a bounded read instead
+of downloading the full log. SSH uses SFTP offset reads. The last read
+drains output written between the most recent notification and exit. If
+that read fails, `wait()` preserves the exit status and sets `outputIncomplete`.
+The caller can inspect the original file without rerunning the command.
+
+E2B uses the same `runAs` account for files and commands. A command and its
+reader stay bound to the original client. SSH connections created by
+`SshEnvironment.create` derive their identity from the host, port and user.
+Provide a stable `fileSystemId` for `SshEnvironment.fromConnection` and
+Cloudflare routes to reopen logs after restarting the host. Reuse that
+identity only while it refers to the same filesystem.
+
+RunCode saves structured events in the session store. No program output is
+uploaded to a sandbox filesystem by the host.
 
 ## License
 

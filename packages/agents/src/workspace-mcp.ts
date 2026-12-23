@@ -13,15 +13,9 @@
  * inside the capability's own open/close, a failed open undoes it like everything else the
  * session opened — no hold is taken anywhere the session cannot see.
  *
- * One set of connections is a "generation": one directory, one configuration. Its lifetime:
- *  - built on the first borrow, connected once; concurrent borrows share that one connect;
- *  - kept while any session holds it, then for `idleMs` more, so closing the last chat and
- *    starting the next one does not respawn every server;
- *  - never mutated. A borrow with a different configuration (an edited `mcp.json`, a plugin
- *    enabled, a session that sees another set of servers) gets a generation of its own beside
- *    it: two sessions in one directory that see different server sets each hold theirs, a third
- *    borrowing either set joins the one already up, and neither evicts the other;
- *  - each generation idles and closes on its own clock, `idleMs` after ITS last session leaves.
+ * One generation is a single server keyed by real directory, name and full configuration.
+ * All concurrent leases await one connect. The last release starts a separate idle timer
+ * for that endpoint. Edits can coexist with old leases without cloning unrelated servers.
  *
  * Sharing is the point, so it is total: two sessions in one directory that borrow the same
  * configuration drive the SAME server. One with state of its own (a browser) is therefore shared
@@ -33,7 +27,9 @@ import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   assertMcpTransportsPermitted,
+  composeMcpServers,
   createMcpServers,
+  mcpConfigFingerprint,
   mcpServersCapability,
   type Capability,
   type McpServerConfig,
@@ -55,11 +51,12 @@ export interface WorkspaceMcpPoolOptions extends Omit<McpServersCapabilityOption
 
 /** One session's hold on a directory's connections. `release` is idempotent. */
 export interface WorkspaceMcpLease {
-  readonly servers: McpServersHandle;
+  /** The set serving each server it asked for, by name. Only the pool owns their lifetimes. */
+  readonly servers: ReadonlyMap<string, McpServersHandle>;
   release(): Promise<void>;
 }
 
-/** One directory's connections, built from one configuration. */
+/** One server's connection in one directory, built from one configuration. */
 interface Generation {
   readonly key: string;
   readonly fingerprint: string;
@@ -88,17 +85,36 @@ export class WorkspaceMcpPool {
     return this.current.size;
   }
 
-  /**
-   * Borrow the connections for `workDir`, building them if this directory has none for exactly
-   * these `configs`. Resolves once they have connected — fault-isolated, so a server that failed
-   * is a status on the handle, never a rejection. Rejects for what `createMcpServers` refuses
-   * up front (a transport this host does not run), before anything is built.
-   */
+  /** Reuse each unchanged endpoint even when another server is added or reconfigured. */
   async acquire(workDir: string, configs: Record<string, McpServerConfig>): Promise<WorkspaceMcpLease> {
     this.assertOpen();
+    assertMcpTransportsPermitted(configs, this.options.allowedTransports);
     const key = await canonicalDir(workDir);
     this.assertOpen();
-    const fingerprint = fingerprintOf(configs);
+    const held = new Map<string, Generation>();
+    let released = false;
+    const release = async () => {
+      if (released) return;
+      released = true;
+      await Promise.all([...held.values()].map(async entry => {
+        if (--entry.leases === 0) await this.idle(entry);
+      }));
+    };
+    try {
+      for (const [name, config] of Object.entries(configs)) {
+        held.set(name, this.borrow(key, name, config));
+      }
+      await Promise.all([...held.values()].map(entry => entry.ready));
+      this.assertOpen();
+      return { servers: new Map([...held].map(([name, entry]) => [name, entry.servers])), release };
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  }
+
+  private borrow(key: string, name: string, config: McpServerConfig): Generation {
+    const fingerprint = `${name}:${mcpConfigFingerprint(config)}`;
     let generations = this.current.get(key);
     if (generations === undefined) {
       generations = new Map();
@@ -109,7 +125,7 @@ export class WorkspaceMcpPool {
       const { idleMs: _idleMs, ...serverOptions } = this.options;
       // A generation serves one directory, so that directory is its servers' workspace root (and
       // the cwd of an stdio server that names none).
-      const servers = createMcpServers(configs, { ...serverOptions, roots: [key] });
+      const servers = createMcpServers({ [name]: config }, { ...serverOptions, roots: [key] });
       // Pooled connections belong to no session: their failures reach each borrower through
       // `onStatusChange`, which the MCP capability subscribes to when it opens.
       generation = { key, fingerprint, servers, ready: servers.connect({ sessionId: "" }), leases: 0 };
@@ -122,20 +138,7 @@ export class WorkspaceMcpPool {
       clearTimeout(held.idle);
       held.idle = undefined;
     }
-    let released = false;
-    const release = async (): Promise<void> => {
-      if (released) return;
-      released = true;
-      held.leases -= 1;
-      if (held.leases === 0) await this.idle(held);
-    };
-    try {
-      await held.ready;
-    } catch (error) {
-      await release();
-      throw error;
-    }
-    return { servers: held.servers, release };
+    return held;
   }
 
   /** Shut every directory's connections down, on loan or not. Later borrows throw. Idempotent. */
@@ -185,8 +188,9 @@ export class WorkspaceMcpPool {
       clearTimeout(generation.idle);
       generation.idle = undefined;
     }
-    this.live.delete(generation);
-    generation.closed ??= generation.ready.catch(() => undefined).then(() => generation.servers.shutdown());
+    generation.closed ??= generation.ready.catch(() => undefined)
+      .then(() => generation.servers.shutdown())
+      .finally(() => this.live.delete(generation));
     return generation.closed;
   }
 
@@ -199,7 +203,7 @@ export interface WorkspaceMcpCapabilityOptions {
   readonly pool: WorkspaceMcpPool;
   /** The session's working directory — the key the connections are shared under. */
   readonly workDir: string;
-  /** The servers borrowed from the pool: shared with every session in `workDir` that borrows the same set. */
+  /** The servers borrowed from the pool: shared with every session in `workDir` that borrows the same named endpoint. */
   readonly servers: Record<string, McpServerConfig>;
   /** Servers connected for this session alone, beside the borrowed ones (same name: these win). */
   readonly overlay?: Record<string, McpServerConfig>;
@@ -213,44 +217,30 @@ export interface WorkspaceMcpCapabilityOptions {
 
 /**
  * The `mcp` capability over a directory's pooled connections: borrows them at `openSession`,
- * gives them back at `closeSession` (session close or detach alike). In between it is exactly
+ * gives them back at `closeSession`. In between it is exactly
  * `mcpServersCapability` viewing a shared set — same tools, same `session.mcp`, same overlay.
  */
 export function workspaceMcpCapability(options: WorkspaceMcpCapabilityOptions): Capability {
   assertMcpTransportsPermitted(options.servers, options.overlayOptions?.allowedTransports);
   let lease: WorkspaceMcpLease | undefined;
-  /** The borrowed set while a lease is held; the view below is empty without one. */
-  let bound: McpServersHandle | undefined;
-  const view: McpServersHandle = {
-    list: () => bound?.list() ?? [],
-    listTools: async (name) => (bound !== undefined ? bound.listTools(name) : []),
-    reconnect: async (name) => {
-      if (bound === undefined) throw new Error(`Unknown MCP server: ${name}`);
-      await bound.reconnect(name);
-    },
-    onStatusChange: (listener) => bound?.onStatusChange(listener) ?? (() => {}),
-    toolProviders: (callOptions) => bound?.toolProviders(callOptions) ?? [],
-    // The pool connects and shuts down; a viewer does neither.
-    connect: async () => {},
-    shutdown: async () => {},
-  };
-  const inner = mcpServersCapability(options.overlay ?? {}, { ...(options.overlayOptions ?? {}), sharedServers: view });
+  /** Filled while the lease is held; without one the view below has no servers. */
+  const lent = new Map<string, McpServersHandle>();
+  const inner = mcpServersCapability(options.overlay ?? {}, { ...(options.overlayOptions ?? {}), sharedServers: composeMcpServers(lent) });
   const giveBack = async (): Promise<void> => {
     const held = lease;
     lease = undefined;
-    bound = undefined;
+    lent.clear();
     await held?.release();
   };
   return {
     name: inner.name,
-    contract: inner.contract,
     ...(inner.toolProviders !== undefined ? { toolProviders: inner.toolProviders } : {}),
     get service(): unknown {
       return inner.service;
     },
     openSession: async (ctx) => {
       lease = await options.pool.acquire(options.workDir, options.servers);
-      bound = lease.servers;
+      for (const [name, set] of lease.servers) lent.set(name, set);
       try {
         await inner.openSession?.(ctx);
       } catch (error) {
@@ -258,9 +248,9 @@ export function workspaceMcpCapability(options: WorkspaceMcpCapabilityOptions): 
         throw error;
       }
     },
-    closeSession: async (reason) => {
+    closeSession: async () => {
       try {
-        await inner.closeSession?.(reason);
+        await inner.closeSession?.();
       } finally {
         await giveBack();
       }
@@ -276,13 +266,4 @@ async function canonicalDir(workDir: string): Promise<string> {
   } catch {
     return absolute;
   }
-}
-
-/** Order-independent identity of a configuration: same servers, same settings, same string. */
-function fingerprintOf(configs: Record<string, McpServerConfig>): string {
-  return JSON.stringify(configs, (_key, value: unknown) =>
-    value !== null && typeof value === "object" && !Array.isArray(value)
-      ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-      : value,
-  );
 }

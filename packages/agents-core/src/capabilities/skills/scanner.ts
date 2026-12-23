@@ -27,6 +27,8 @@ export interface ResolveSkillRootsOptions {
 }
 
 export interface DiscoverSkillsOptions {
+  /** Directories and definition files whose changes invalidate this discovery pass. */
+  readonly onVisit?: (path: string) => void;
   readonly roots: readonly SkillRoot[];
   readonly onWarning?: (message: string, cause?: unknown) => void;
   readonly onSkippedByPolicy?: (skill: SkippedSkill) => void;
@@ -105,6 +107,7 @@ export async function discoverSkills(
    */
   const parseSkill = async (skillMdPath: string, skillDirName: string, root: SkillRoot): Promise<SkillDefinition | undefined> => {
     try {
+      options.onVisit?.(skillMdPath);
       const parsed = await parseSkillFromEnvironment(environment, { skillMdPath, skillDirName, source: root.source });
       return root.plugin === undefined ? parsed : { ...parsed, plugin: root.plugin };
     } catch (error) {
@@ -132,6 +135,7 @@ export async function discoverSkills(
 
     let entries: readonly DirEntry[];
     try {
+      options.onVisit?.(dirPath);
       entries = await listDir(environment, dirPath);
     } catch (error) {
       warn(`Failed to read skill directory ${dirPath}`, error);

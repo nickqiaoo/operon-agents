@@ -1,16 +1,6 @@
-import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
-import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import {
-  CallToolResultSchema,
-  ResourceListChangedNotificationSchema,
-  ToolListChangedNotificationSchema,
-  type CallToolResult,
-  type Implementation,
-  type Resource,
-  type ServerCapabilities,
-  type Tool,
-} from "@modelcontextprotocol/sdk/types.js";
+import { SdkHttpError, StreamableHTTPClientTransport, type Client, type OAuthClientProvider,
+  type CallToolResult, type Implementation, type Resource, type ServerCapabilities, type Tool } from "@modelcontextprotocol/client";
+import { CallToolResultSchema } from "@modelcontextprotocol/core";
 import type { McpServerConfig } from "../config/schema.ts";
 import { connectMcpClient } from "../mcp/host-client.ts";
 import { isTerminalTransportError } from "../mcp/sdk-transport.ts";
@@ -124,7 +114,13 @@ interface Discovered extends Omit<McpAppCatalog, "displayModes" | "incomplete"> 
   incomplete: boolean;
 }
 
-interface CachedCatalog {
+interface CacheLifetime { expires: number }
+
+function honorTtl(entry: CacheLifetime, result: Record<string, unknown>): void {
+  if (typeof result.ttlMs === "number") entry.expires = Math.min(entry.expires, Date.now() + result.ttlMs);
+}
+
+interface CachedCatalog extends CacheLifetime {
   readonly fingerprint: string;
   readonly pending: Promise<McpAppCatalog>;
   isApp?: boolean;
@@ -146,7 +142,7 @@ export class McpAppsHost {
   private readonly pool = new Map<string, Connection>();
   private readonly catalogs = new Map<string, CachedCatalog>();
   // Calls need only the tool inventory, including when UI resources cannot be read.
-  private readonly inventories = new Map<string, { fingerprint: string; pending: Promise<Tool[]> }>();
+  private readonly inventories = new Map<string, { fingerprint: string; pending: Promise<Tool[]>; expires: number }>();
   private readonly options: McpAppsHostOptions;
 
   constructor(options: McpAppsHostOptions = {}) {
@@ -158,15 +154,14 @@ export class McpAppsHost {
     const key = server.key;
     const fingerprint = fingerprintOf(server);
     const cached = this.inventories.get(key);
-    if (cached?.fingerprint === fingerprint) return cached.pending;
+    if (cached?.fingerprint === fingerprint && Date.now() < cached.expires) return cached.pending;
     const pending = this.withClient(server, async (client) => {
       if (!client.getServerCapabilities()?.tools) return [];
-      return pages(async (cursor) => {
-        const result = await client.listTools(cursor !== undefined ? { cursor } : {});
-        return { items: result.tools, nextCursor: result.nextCursor };
-      });
+      const result = await client.listTools();
+      honorTtl(entry, result);
+      return result.tools;
     });
-    const entry = { fingerprint, pending };
+    const entry = { fingerprint, pending, expires: Infinity };
     this.inventories.set(key, entry);
     void pending.catch(() => {
       if (this.inventories.get(key) === entry) this.inventories.delete(key);
@@ -179,13 +174,13 @@ export class McpAppsHost {
     const key = server.key;
     const fingerprint = fingerprintOf(server);
     const cached = this.catalogs.get(key);
-    if (cached?.fingerprint === fingerprint) return cached.pending;
+    if (cached?.fingerprint === fingerprint && Date.now() < cached.expires) return cached.pending;
     const entry: CachedCatalog = {
-      fingerprint,
+      fingerprint, expires: Infinity,
       pending: this.withClient(server, async (client) => {
-        const catalog = await this.discover(client, server);
+        const catalog = await this.discover(client, server, entry);
         const modes = await Promise.all(
-          catalog.uris.map(async (uri) => [uri, await resourceModes(client, catalog, uri)] as const),
+          catalog.uris.map(async (uri) => [uri, await resourceModes(client, catalog, uri, entry)] as const),
         );
         catalog.displayModes = Object.fromEntries(modes);
         return catalog;
@@ -207,12 +202,12 @@ export class McpAppsHost {
   /** Whether the server is an App, once a complete catalog said so; `undefined` before that. */
   isApp(server: McpAppServer): boolean | undefined {
     const cached = this.catalogs.get(server.key);
-    return cached?.fingerprint === fingerprintOf(server) ? cached.isApp : undefined;
+    return cached?.fingerprint === fingerprintOf(server) && Date.now() < cached.expires ? cached.isApp : undefined;
   }
 
   /** Lists tools uncached — for checks that must reach the server (a sign-in still valid). */
   async probe(server: McpAppServer): Promise<void> {
-    await this.withClient(server, (client) => client.listTools());
+    await this.withClient(server, (client) => client.listTools(undefined, { cacheMode: "refresh" }));
   }
 
   /**
@@ -256,7 +251,6 @@ export class McpAppsHost {
         return CallToolResultSchema.parse(
           await client.callTool(
             { name, ...(args !== null ? { arguments: args } : {}), ...(hasMeta ? { _meta: meta } : {}) },
-            undefined,
             { ...(signal !== undefined ? { signal } : {}), ...(timeout !== undefined ? { timeout } : {}) },
           ),
         );
@@ -312,17 +306,18 @@ export class McpAppsHost {
     for (const [key, entry] of this.pool) this.retire(key, entry);
   }
 
-  private async discover(client: Client, server: McpAppServer): Promise<Discovered> {
+  private async discover(client: Client, server: McpAppServer, entry: CacheLifetime): Promise<Discovered> {
     const capabilities = client.getServerCapabilities() ?? {};
     const [toolList, resourceList] = await Promise.allSettled([
       this.tools(server),
       capabilities.resources
-        ? pages(async (cursor) => {
-            const result = await client.listResources(cursor !== undefined ? { cursor } : {});
-            return { items: result.resources, nextCursor: result.nextCursor };
+        ? client.listResources().then(result => {
+            honorTtl(entry, result);
+            return result.resources;
           })
         : Promise.resolve([]),
     ]);
+    entry.expires = Math.min(entry.expires, this.inventories.get(server.key)?.expires ?? 0);
     // A read-only UI server may implement resources/read without resources/list. A failed inventory
     // must never make an unknown server look like a plain one.
     const incomplete = toolList.status === "rejected" || resourceList.status === "rejected";
@@ -435,8 +430,8 @@ export class McpAppsHost {
         const expired =
           client.transport instanceof StreamableHTTPClientTransport &&
           client.transport.sessionId !== undefined &&
-          error instanceof StreamableHTTPError &&
-          error.code === 404;
+          error instanceof SdkHttpError &&
+          error.status === 404;
         if (!expired) throw error;
         if (this.pool.get(key) === entry) this.invalidate(server.key);
         if (!retryExpired) throw error;
@@ -462,7 +457,7 @@ export class McpAppsHost {
           if (server.config.transport === "http" && isTerminalTransportError(error)) disconnected();
         };
         const interval = server.config.keepAliveIntervalMs;
-        if (interval !== undefined) {
+        if (interval !== undefined && client.getProtocolEra() === "legacy") {
           const schedulePing = () => {
             if (this.pool.get(key) !== current) return;
             current.keepAlive = setTimeout(() => {
@@ -475,11 +470,18 @@ export class McpAppsHost {
         const changed = () => {
           if (this.pool.get(key) === current) this.catalogs.delete(server.key);
         };
-        client.setNotificationHandler(ResourceListChangedNotificationSchema, changed);
-        client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+        client.setNotificationHandler("notifications/resources/list_changed", changed);
+        client.setNotificationHandler("notifications/tools/list_changed", () => {
           if (this.pool.get(key) === current) this.inventories.delete(server.key);
           changed();
         });
+        if (client.getProtocolEra() === "modern") {
+          const caps = client.getServerCapabilities();
+          if (caps?.tools?.listChanged || caps?.resources?.listChanged) {
+            void client.listen({ toolsListChanged: caps.tools?.listChanged, resourcesListChanged: caps.resources?.listChanged })
+              .then(sub => sub.closed.then(reason => { if (reason === "remote") disconnected(); }), disconnected);
+          }
+        }
       })
       .catch(() => this.retire(key, current));
   }
@@ -493,26 +495,13 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return isRecord(value) ? value : undefined;
 }
 
-async function pages<T>(list: (cursor?: string) => Promise<{ items: T[]; nextCursor?: string | undefined }>): Promise<T[]> {
-  const items: T[] = [];
-  const seen = new Set<string>();
-  let cursor: string | undefined;
-  do {
-    const page = await list(cursor);
-    items.push(...page.items);
-    cursor = page.nextCursor;
-    if (cursor !== undefined && seen.has(cursor)) throw new Error("Repeated discovery cursor");
-    if (cursor !== undefined) seen.add(cursor);
-  } while (cursor !== undefined);
-  return items;
-}
-
-async function resourceModes(client: Client, catalog: Discovered, uri: string): Promise<McpAppDisplayModes> {
+async function resourceModes(client: Client, catalog: Discovered, uri: string, entry: CacheLifetime): Promise<McpAppDisplayModes> {
   const listed = catalog.resources.find((resource) => resource.uri === uri);
   if (listed?._meta?.["openai/ui"] !== undefined) return mcpAppDisplayModes(listed._meta);
   // Some servers put display modes only on the resources/read contents.
   try {
     const result = await client.readResource({ uri });
+    honorTtl(entry, result);
     return mcpAppDisplayModes(result.contents.find((content) => content.uri === uri && content.mimeType === MCP_APP_MIME)?._meta);
   } catch {
     catalog.incomplete = true;

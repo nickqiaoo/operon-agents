@@ -12,6 +12,7 @@ import {
   fauxAssistantMessage,
   registerFauxProvider,
   type FauxChatProvider,
+  type FauxResponseStep,
 } from "./faux.ts";
 import {
   defineAgent,
@@ -356,6 +357,37 @@ async function test401Refresh(): Promise<void> {
   faux.unregister();
 }
 
+async function testNative401Refresh(): Promise<void> {
+  for (const mode of ["stream", "complete"] as const) {
+    const faux = registerFauxProvider({ api: "openai-responses", models: [{ id: "local", reasoning: true }] });
+    replaceAuth(faux, { oauth: fakeOAuth });
+    await faux.runtime.models.login(faux.provider.id, "oauth", interaction);
+    refreshCount = 0;
+    const { signal } = new AbortController();
+    const keys: (string | undefined)[] = [];
+    const respond: FauxResponseStep = (_context, options) => {
+      keys.push(options?.apiKey);
+      check(`${mode} attempt ${keys.length} preserves native options and cancellation`,
+        options?.signal === signal && options.maxRetries === 0 &&
+        "serviceTier" in options && options.serviceTier === "priority" &&
+        "reasoningEffort" in options && options.reasoningEffort === "high");
+      return keys.length === 1
+        ? fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Unauthorized" })
+        : fauxAssistantMessage("ok", { stopReason: "stop" });
+    };
+    faux.setResponses([respond, respond]);
+    const model = faux.getChatModel();
+    const req = {
+      messages: [],
+      params: { reasoning: "high", providerOptions: { "openai-responses": { serviceTier: "priority" } } },
+    } as const;
+    const result = mode === "stream" ? await model.stream(req, { signal }).result() : await model.complete(req, { signal });
+    check(`${mode} retries once with the refreshed token`,
+      result.stopReason === "stop" && refreshCount === 1 && keys.join(",") === "key:A0,key:A0+r");
+    faux.unregister();
+  }
+}
+
 async function main(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "af-auth-e2e-"));
   try {
@@ -364,6 +396,7 @@ async function main(): Promise<void> {
     await testFileStore(root);
     await testRequestScopedModel();
     await test401Refresh();
+    await testNative401Refresh();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -46,29 +46,29 @@ async function main(): Promise<void> {
   let factoryCalls = 0;
   const harness = createHarness({
     ...faux.harnessModel(),
-    sessionCapabilities: () => {
+    sessionCapabilities: (ctx) => {
       factoryCalls += 1;
-      return defaultCapabilities({ pluginManager: pm });
+      return defaultCapabilities(ctx, { pluginManager: pm });
     },
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
 
   try {
-    const s1 = await harness.createSession();
+    const s1 = await harness.sessions.create();
     const skills = await s1.skills.listSkills();
-    check("self-drive: plugin skill loads via defaultCapabilities({pluginManager})", skills.some((s) => s.name === "greet"));
+    check("self-drive: plugin skill loads via defaultCapabilities(ctx, { pluginManager })", skills.some((s) => s.name === "greet"));
 
     const mcp = await s1.mcp?.list() ?? [];
     check("self-drive: plugin MCP server present (namespaced)", mcp.some((m) => m.name === "plugin-demo-plugin:weather"));
 
-    const s2 = await harness.createSession();
+    const s2 = await harness.sessions.create();
     void s2;
     check("isolation: capability factory invoked fresh per session", factoryCalls === 2);
 
     // Disabling the plugin and opening a NEW session drops its skill — no harness eviction needed,
     // because the factory re-reads the manager each session.
     await pm.setEnabled("demo-plugin", false);
-    const s3 = await harness.createSession();
+    const s3 = await harness.sessions.create();
     const skills3 = await s3.skills.listSkills();
     check("self-drive: disabling a plugin removes its skill from the next session", !skills3.some((s) => s.name === "greet"));
   } finally {

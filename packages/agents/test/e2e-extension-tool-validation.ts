@@ -48,7 +48,7 @@ const harness = createHarness({
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
 try {
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const results: Array<{ isError: boolean; text: string }> = [];
   session.onEvent((event: AgentEvent) => {
     if (event.type !== "message.appended" || event.message.role !== "toolResult") return;

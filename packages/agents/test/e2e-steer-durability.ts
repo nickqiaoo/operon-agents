@@ -38,7 +38,7 @@ const harness = await createLocalHarness({
   loadDiskProfiles: false,
   config: { workDir: ${JSON.stringify(work)}, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } },
 });
-const session = await harness.createSession({ title: "durability" });
+const session = await harness.sessions.create({ title: "durability" });
 const receipt = session.steerTo("main", "survive the crash", { kind: "external", source: "test-harness", actor: "peer-a", channel: "follow_up" });
 await receipt.journaled;
 // Crash: the receipt settled, so the record must already be durable. No close(), no flush(),

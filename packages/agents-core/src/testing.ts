@@ -17,8 +17,10 @@ import type { Capability, SessionContext, RunContext } from "./capabilities/capa
 import { InjectionManager } from "./capabilities/injection.ts";
 import { readLog } from "./capabilities/capability-state.ts";
 import { CapabilityData } from "./capabilities/capability-data.ts";
-import { SteerBus } from "./loop/steer.ts";
-import type { BackgroundSpawner } from "./tool/background.ts";
+import { SteerBus } from "./conversation/steer.ts";
+import type { BackgroundSpawner, DetachResult } from "./tool/background.ts";
+import type { ToolRunContext, ToolUpdate } from "./tool/types.ts";
+import { ToolExecution } from "./tool/execution/tool-execution.ts";
 import type { Logger } from "./logging/index.ts";
 import { NullEnvironment } from "./tool/environment-null.ts";
 
@@ -164,5 +166,39 @@ export function testRunContext(wiring: TestSessionWiring = {}): RunContext {
 export async function provisionCapability(cap: Capability, wiring: TestSessionWiring = {}): Promise<TestCapabilityHandle> {
   const ctx = testSessionContext(wiring);
   await cap.openSession?.(ctx);
-  return { ctx, service: cap.service, close: async () => await cap.closeSession?.("close") };
+  return { ctx, service: cap.service, close: async () => await cap.closeSession?.() };
+}
+
+export interface TestToolCallOptions {
+  readonly environment: Environment;
+  readonly background?: BackgroundSpawner;
+  readonly id?: string;
+  readonly nested?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+/** A tool call the way the loop makes one, for tests that drive a tool or `runTask` directly. */
+export function testToolCall(options: TestToolCallOptions) {
+  const { environment, background, id = "call", nested } = options;
+  const offers: string[] = [];
+  const events: ToolUpdate[] = [];
+  let offered!: () => void;
+  const advertised = new Promise<void>(resolve => { offered = resolve; });
+  const execution = new ToolExecution({
+    parent: options.signal ?? new AbortController().signal, id, environment, background, nested,
+    advertise: executionId => { offers.push(executionId); offered(); },
+    update: event => { events.push(event); },
+  });
+  const ctx: ToolRunContext = {
+    turnId: "t", toolCallId: id, signal: execution.signal, environment,
+    output: execution.output, runTask: execution.runTask,
+    suspend: (): never => { throw new Error("Unexpected suspension"); },
+    ...(background && { background }), ...(nested && { nested }),
+  };
+  /** What the user does when they press "move to background". */
+  const detach = async (): Promise<DetachResult> => {
+    await advertised;
+    return background!.requestDetach!(id, offers.at(-1)!);
+  };
+  return { execution, ctx, offers, events, advertised, detach };
 }

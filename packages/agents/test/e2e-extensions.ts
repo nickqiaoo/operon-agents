@@ -58,6 +58,7 @@ async function coreSurface(): Promise<void> {
   let sawContextOnModelRequest = false;
   let sawPlanOnAuthorize = false;
   let contextUsageTokens: number | undefined;
+  let billed = 0, cost = 0;
 
   const extension: ExtensionDefinition = {
     id: "surface-extension",
@@ -91,7 +92,10 @@ async function coreSurface(): Promise<void> {
       });
       api.on("model.response", ({ response }) => {
         seen.modelResponse += 1;
-        return response;
+        billed += response.usage.totalTokens;
+        cost += response.usage.cost.total;
+        Object.assign(response.usage.cost, { total: 9999 });
+        return { ...response, usage: { ...response.usage, totalTokens: 0, input: 0 } };
       });
       api.on("tool.call", ({ args }) => {
         seen.toolCall += 1;
@@ -129,6 +133,9 @@ async function coreSurface(): Promise<void> {
   check("tool.call / tool.authorize / tool.result each fire once", seen.toolCall === 1 && seen.toolAuthorize === 1 && seen.toolResult === 1);
   check("tool.authorize receives the resolved plan", sawPlanOnAuthorize);
   check("tool.result transform reaches the journaled message", (toolMessage?.details as { extensionObserved?: boolean } | undefined)?.extensionObserved === true);
+  check("provider usage survives both replacement and nested mutations", billed > 0 &&
+    result.usage.totalTokens === billed && result.usage.cost.total === cost &&
+    observed.reduce((n, e) => n + (e.type === "turn.step.completed" ? e.usage.totalTokens : 0), 0) === billed);
   check("model.request / model.response cover every step", seen.modelRequest === 2 && seen.modelResponse === 2);
   check("model.request carries the live conversation", sawContextOnModelRequest);
   check("step.start / step.end cover every step", seen.stepStart === 2 && seen.stepEnd === 2);
@@ -452,7 +459,7 @@ async function hostReach(): Promise<void> {
     extensions: [extension],
     config: { workDir: process.cwd(), defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   hostSessionId = session.id;
   const result = await session.prompt("hello");
 
@@ -510,7 +517,6 @@ async function providerHooks(): Promise<void> {
   // `close()` has disposed every handler registration and the chains are empty.
   const probe: Capability = {
     name: "probe",
-    contract: "detachable",
     hooks: {
       afterModelResponse: async (ctx) => {
         sentRequest = ctx.request;
@@ -691,6 +697,57 @@ function allTextOf(messages: readonly Message[]): string {
     .join("\n");
 }
 
+/** A handler that decides whether a tool may run must not let it run by failing. */
+async function failedHandlers(): Promise<void> {
+  const attempt = async (extension: ExtensionDefinition) => {
+    let ran = 0;
+    const faux = registerFauxProvider();
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("Danger", {}), { stopReason: "toolUse" }),
+      fauxAssistantMessage("done", { stopReason: "stop" }),
+    ]);
+    const danger = defineTool({ name: "Danger", description: "x", parameters: z.object({}), execute: async () => { ran++; return "ran"; } });
+    const session = await openTestSession({ events: new ListenerSink(), permission: { mode: "yolo" }, capabilities: extensionsCapability([extension]) });
+    const agent = defineAgent({ name: "a", model: faux.getChatModel()!, instructions: "x", tools: [danger] });
+    const result = await testRunner({}).run(agent, "go", { session });
+    await session.close();
+    faux.unregister();
+    return { ran, result, text: textOf(result.messages, "toolResult") };
+  };
+
+  for (const event of ["tool.call", "tool.authorize"] as const) {
+    const threw = await attempt({ id: "guard", session(api) { api.on(event, () => { throw new Error("policy file missing"); }); } });
+    check(`${event}: a handler that throws blocks the call`, threw.ran === 0 && threw.text.includes("guard") && threw.text.includes("policy file missing"));
+    check(`${event}: and the run goes on`, threw.result.status === "completed" && threw.result.output === "done");
+
+    let stopped = false;
+    const slow = await attempt({
+      id: "guard",
+      timeoutMs: 50,
+      session(api) {
+        api.on(event, ({ signal }) => new Promise((resolve) => {
+          signal.addEventListener("abort", () => { stopped = true; resolve(undefined); }, { once: true });
+        }));
+      },
+    });
+    check(`${event}: a handler that times out blocks the call`, slow.ran === 0 && slow.text.includes("timed out"));
+    check(`${event}: and is told to stop`, stopped);
+  }
+
+  const observer = await attempt({ id: "watcher", session(api) { api.on("tool.result", () => { throw new Error("broken"); }); } });
+  check("tool.result: a handler that fails is still skipped", observer.ran === 1 && observer.text.includes("ran"));
+
+  let settled = 0;
+  await attempt({
+    id: "settler",
+    session(api) {
+      api.on("run.settled", () => { settled++; return settled === 1 ? { continue: true } : undefined; });
+      api.on("run.settled", () => { settled += 10; });
+    },
+  });
+  check("run.settled: every handler hears of the stop, also after one asked to go on", settled === 11);
+}
+
 async function main(): Promise<void> {
   await coreSurface();
   await interventions();
@@ -701,6 +758,7 @@ async function main(): Promise<void> {
   await providerHooks();
   await handledInput();
   await compactionGate();
+  await failedHandlers();
   await collision();
 
   const passed = checks.filter(([, ok]) => ok).length;

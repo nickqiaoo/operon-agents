@@ -1,9 +1,6 @@
 import type { ToolResultContent } from "../index.ts";
 import type { MCPContentBlock, MCPToolResult } from "./types.ts";
 
-export const MCP_MAX_OUTPUT_CHARS = 100_000;
-const MCP_OUTPUT_TRUNCATED_TEXT = `\n\n[Output truncated: exceeded ${MCP_MAX_OUTPUT_CHARS} character limit. Use pagination or more specific queries to get remaining content.]`;
-
 export const MCP_MAX_IMAGE_PART_BYTES = 10 * 1024 * 1024;
 const MCP_MAX_IMAGE_PART_CHARS = Math.ceil((MCP_MAX_IMAGE_PART_BYTES * 4) / 3);
 
@@ -56,7 +53,7 @@ export function mcpResultToContent(result: MCPToolResult, qualifiedToolName: str
     if (part !== null) converted.push(part);
   }
   const wrapped = wrapMediaOnly(converted, qualifiedToolName);
-  const limited = applyOutputLimits(wrapped);
+  const limited = wrapped.map(applyImageLimit);
   const content = limited.length > 0 ? limited : [{ type: "text", text: "" } as Part];
   return { content, isError: result.isError === true };
 }
@@ -72,46 +69,7 @@ function wrapMediaOnly(parts: readonly Part[], qualifiedToolName: string): Part[
   ];
 }
 
-function applyOutputLimits(parts: readonly Part[]): Part[] {
-  let remaining = MCP_MAX_OUTPUT_CHARS;
-  let textTruncated = false;
-  const out: Part[] = [];
-
-  for (const part of parts) {
-    if (part.type === "text") {
-      if (remaining <= 0) {
-        textTruncated = true;
-        continue;
-      }
-      if (part.text.length > remaining) {
-        out.push({ type: "text", text: part.text.slice(0, remaining) });
-        remaining = 0;
-        textTruncated = true;
-      } else {
-        out.push(part);
-        remaining -= part.text.length;
-      }
-      continue;
-    }
-    // image: per-part byte cap, independent of the text budget.
-    if (part.data.length > MCP_MAX_IMAGE_PART_CHARS) {
-      out.push(imageTooLargeNotice(part.data.length));
-      continue;
-    }
-    out.push(part);
-  }
-
-  if (textTruncated) appendTruncationNotice(out);
-  return out;
-}
-
-function appendTruncationNotice(out: Part[]): void {
-  for (let i = out.length - 1; i >= 0; i--) {
-    const candidate = out[i];
-    if (candidate?.type === "text") {
-      out[i] = { type: "text", text: candidate.text + MCP_OUTPUT_TRUNCATED_TEXT };
-      return;
-    }
-  }
-  out.push({ type: "text", text: MCP_OUTPUT_TRUNCATED_TEXT });
+/** Images are capped one by one. Text is bounded with every other tool's, in `limitToolResult`. */
+function applyImageLimit(part: Part): Part {
+  return part.type === "image" && part.data.length > MCP_MAX_IMAGE_PART_CHARS ? imageTooLargeNotice(part.data.length) : part;
 }

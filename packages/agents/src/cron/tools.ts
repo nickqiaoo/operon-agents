@@ -9,7 +9,7 @@ import {
 } from "./cron-expr.ts";
 import { jitteredNextCronRunMs, oneShotJitteredNextCronRunMs } from "./jitter.ts";
 import { formatLocalIsoWithOffset } from "./time-format.ts";
-import type { CronManager } from "./manager.ts";
+import type { CronOperations } from "./manager.ts";
 import type { CronTask } from "./types.ts";
 
 export const MAX_CRON_JOBS_PER_SESSION = 50;
@@ -23,7 +23,7 @@ function text(s: string, isError = false): ToolResult {
   return { content: [{ type: "text", text: s }], isError };
 }
 
-export function cronCreateTool(manager: CronManager): Tool {
+export function cronCreateTool(manager: CronOperations): Tool {
   return defineTool({
     name: "CronCreate",
     description:
@@ -75,6 +75,7 @@ export function cronCreateTool(manager: CronManager): Tool {
             return text(`Cron job cap reached (max ${MAX_CRON_JOBS_PER_SESSION} per session).`, true);
           }
           const task = manager.addTask({ cron: normalizedCron, prompt: args.prompt, recurring });
+          await manager.flushPersist();
           const ideal = computeNextCronRun(parsed, nowMs);
           const nextFireAt = ideal === null ? null : recurring ? jitteredNextCronRunMs(task, parsed, ideal) : oneShotJitteredNextCronRunMs(task, ideal);
           return text(
@@ -92,7 +93,7 @@ export function cronCreateTool(manager: CronManager): Tool {
   });
 }
 
-export function cronDeleteTool(manager: CronManager): Tool {
+export function cronDeleteTool(manager: CronOperations): Tool {
   return defineTool({
     name: "CronDelete",
     description: "Cancel a scheduled cron job by its 8-hex id (from CronCreate / CronList).",
@@ -107,6 +108,7 @@ export function cronDeleteTool(manager: CronManager): Tool {
         display: { title: `Delete cron ${args.id}` },
         run: async (): Promise<ToolResult> => {
           const removed = manager.removeTasks([args.id]);
+          await manager.flushPersist();
           if (removed.length === 0) return text(`No cron job with id ${args.id}.`, true);
           return text(`Deleted cron job ${args.id}.`);
         },
@@ -123,7 +125,7 @@ function previewPrompt(prompt: string): string {
   return `${buf.subarray(0, end).toString("utf8")}…(truncated)`;
 }
 
-export function cronListTool(manager: CronManager): Tool {
+export function cronListTool(manager: CronOperations): Tool {
   return defineTool({
     name: "CronList",
     description: "List the cron jobs scheduled in this session (id, expression, human schedule, next fire, recurring, age, stale).",
@@ -143,7 +145,7 @@ export function cronListTool(manager: CronManager): Tool {
   });
 }
 
-function renderRecord(manager: CronManager, task: CronTask, nowMs: number): string {
+function renderRecord(manager: CronOperations, task: CronTask, nowMs: number): string {
   const recurring = task.recurring !== false;
   const ageMs = nowMs - task.createdAt;
   const ageDays = Number.isFinite(ageMs) ? ageMs / MS_PER_DAY : 0;

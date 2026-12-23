@@ -2,7 +2,8 @@
 // environment (append log + KV + blobs). This runs ONE shared suite against each: memory always
 // (which covers the LogSessionStore base — append/read, blob offload, wire-version), pg/redis only
 // when a real server is reachable (DATABASE_URL / REDIS_URL), since core ships no driver.
-import { memoryStorage, pgStorage, redisStorage } from "../index.ts";
+import assert from "node:assert/strict";
+import { memoryStorage, pgStorage, redisStorage, SessionRepositoryNotFoundError } from "../index.ts";
 import type { AgentRecord, SessionStorage, SessionStore } from "../index.ts";
 
 let passed = 0;
@@ -48,7 +49,47 @@ function firstImageData(recs: readonly AgentRecord[]): string | undefined {
   return undefined;
 }
 
+async function fencedWrites(name: string, storage: SessionStorage) {
+  const id = "session_fenced";
+  const ownerKey = "alice";
+  // Simulate a partition. The stale process has not seen the abort signal yet.
+  const lease = (fence: number) => ({ sessionId: id, fence, signal: new AbortController().signal,
+    renew: async () => true, release: async () => {} });
+  const stale = await storage.create({ id, ownerKey, lease: lease(1), workDir: "/work", title: "one" });
+  await stale.store.appendRecord(msg("one"));
+  await stale.store.putState("interrupt", { value: "old" });
+  assert.equal(await storage.open(id, { lease: lease(3), ownerKey: "eve" }), undefined);
+  const current = await storage.open(id, { lease: lease(2), ownerKey });
+  assert(current);
+  assert.equal(current.metadata?.ownerKey, ownerKey);
+  assert.equal(current.metadata?.title, "one");
+  await current.store.appendRecord(msg("two"));
+  await current.store.putState("meta", { title: "new" });
+  await current.store.putSessionSettings!({ "session:model": "new" });
+  await current.store.deleteState("interrupt");
+  await current.store.rewrite!("main");
+  for (const op of [
+    () => stale.store.appendRecord(msg("stale")),
+    () => stale.store.putState("meta", { title: "stale" }),
+    () => stale.store.putSessionSettings!({ "session:model": "stale" }),
+    () => stale.store.deleteState("session:model"),
+    () => stale.store.rewrite!("main"),
+    () => storage.open(id, { ownerKey, lease: lease(1) }),
+  ]) await assert.rejects(op, /superseded/);
+  await storage.delete(id, { ownerKey, lease: lease(1), purge: true });
+  assert.equal((await storage.get(id))?.title, "new");
+  assert.equal(await current.store.getState("session:model"), "new");
+  assert.equal(await current.store.getState("interrupt"), null);
+  assert.equal(texts(await records(current.store)), "one,two");
+  await storage.delete(id, { ownerKey, lease: lease(3) });
+  await assert.rejects(current.store.appendRecord(msg("closed")), /superseded/);
+  await storage.delete(id, { ownerKey, lease: lease(4), purge: true });
+  assert.equal(await storage.get(id), undefined);
+  check(name + ": atomic fencing after takeover, delete and purge", true);
+}
+
 async function runBackend(name: string, storage: SessionStorage, tracksActivity = false): Promise<void> {
+  if (storage.distributed) await fencedWrites(name, storage);
   // create + linear log append (first record of a shard is a `metadata` record)
   const a = await storage.create({ workDir: "/proj", title: "first" });
   for (const id of ["a1", "a2", "a3"]) await a.store.appendRecord(msg(id));
@@ -118,15 +159,34 @@ async function runBackend(name: string, storage: SessionStorage, tracksActivity 
   check(`${name}: open unknown id → undefined`, (await storage.open("does-not-exist")) === undefined);
   check(`${name}: get unknown id → undefined`, (await storage.get("does-not-exist")) === undefined);
 
+  const owner = { ownerKey: "a" };
+  const foreign = { ownerKey: "b" };
+  const { id } = await storage.create({ ...owner, title: "mine", workDir: "/private" });
+  check(`${name}: owner-only open and lookup`, !(await storage.open(id, foreign)) && !(await storage.get(id, foreign)));
+  await storage.rename(id, "wrong", foreign);
+  await storage.delete(id, { ...foreign, purge: true });
+  check(`${name}: foreign mutation ignored`, (await storage.get(id, owner))?.title === "mine");
+  const refused = await storage.fork(id, { sourceOwnerKey: "b" }).then(() => false, error => error instanceof SessionRepositoryNotFoundError);
+  check(`${name}: foreign fork denied`, refused);
+  const copy = await storage.fork(id, { sourceOwnerKey: "a" });
+  check(`${name}: fork keeps owner`, (await storage.get(copy.id, owner))?.ownerKey === "a");
+  await storage.rename(id, "new", owner);
+  await storage.delete(id, owner);
+  await storage.restore(id, foreign);
+  check(`${name}: foreign restore ignored`, !(await storage.open(id, owner)));
+  await storage.restore(id, owner);
+  check(`${name}: owner can restore`, !!(await storage.open(id, owner)) && (await storage.get(id, owner))?.title === "new");
+  await storage.delete(id, { ...owner, purge: true });
+  check(`${name}: owner can purge`, !(await storage.get(id)));
+
   await storage.close();
 }
 
 type Queryable = { query: (t: string, p?: readonly unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>; end?: () => Promise<void> };
 
 async function runPg(): Promise<void> {
-  // Real postgres when DATABASE_URL is set; otherwise pg-mem (in-memory) so the pg store logic —
-  // tables/seq order/jsonb/bytea/fork — is validated on every run without needing a server. (The
-  // shared suite never calls store.rewrite(), whose CTE pg-mem doesn't support; real pg covers it.)
+  // Real postgres when DATABASE_URL is set; otherwise PGlite, the same engine embedded, so every
+  // statement — writable CTEs and row fences included — is validated without needing a server.
   const url = process.env.DATABASE_URL;
   let pool: Queryable;
   let label: string;
@@ -137,12 +197,16 @@ async function runPg(): Promise<void> {
     await pool.query("drop table if exists session_log, session_state, session_blob, session_meta");
     label = "pg";
   } else {
-    const { newDb } = (await import("pg-mem")) as unknown as { newDb: () => { adapters: { createPg: () => { Pool: new () => Queryable } } } };
-    pool = new (newDb().adapters.createPg().Pool)();
-    label = "pg(mem)";
+    const { PGlite } = await import("@electric-sql/pglite");
+    const db = new PGlite();
+    pool = {
+      query: async (text, params) => ({ rows: (await db.query<Record<string, unknown>>(text, params === undefined ? undefined : [...params])).rows }),
+      end: () => db.close(),
+    };
+    label = "pglite";
   }
   try {
-    await runBackend(label, pgStorage({ pool, ownsPool: true }), true);
+    await runBackend(label, pgStorage({ pool }), true);
   } finally {
     await pool.end?.();
   }
@@ -152,7 +216,13 @@ async function runRedis(): Promise<void> {
   // Real redis when REDIS_URL is set; otherwise ioredis-mock (in-memory) so the redis store logic
   // — keys/lists/sets/hashes/blobs — is validated on every run without needing a server.
   const url = process.env.REDIS_URL;
-  type ClientType = Parameters<typeof redisStorage>[0]["client"] & { quit?: () => Promise<unknown> };
+  type ClientType = Parameters<typeof redisStorage>[0]["client"] & {
+    quit?: () => Promise<unknown>;
+    keys(pattern: string): Promise<string[]>;
+    del(...keys: string[]): Promise<unknown>;
+  };
+  // A server outlives the run: a prefix of its own keeps one run's sessions out of the next one's lists.
+  const keyPrefix = `agents-test-${String(process.pid)}-${String(Date.now())}`;
   let client: ClientType;
   let label: string;
   if (url) {
@@ -165,8 +235,10 @@ async function runRedis(): Promise<void> {
     label = "redis(mock)";
   }
   try {
-    await runBackend(label, redisStorage({ client, keyPrefix: "agents-test", ownsClient: true }), true);
+    await runBackend(label, redisStorage({ client, keyPrefix }), true);
   } finally {
+    const left = await client.keys(`${keyPrefix}:*`);
+    if (left.length > 0) await client.del(...left);
     await client.quit?.();
   }
 }
@@ -181,7 +253,7 @@ async function main(): Promise<void> {
     console.log("❌ STORAGE-BACKENDS E2E FAIL");
     process.exit(1);
   }
-  console.log("✅ STORAGE-BACKENDS E2E PASS — one linear suite over memory + pg(mem) + redis(mock); real pg/redis when DATABASE_URL/REDIS_URL set");
+  console.log("✅ STORAGE-BACKENDS E2E PASS — one linear suite over memory + pglite + redis(mock); real pg/redis when DATABASE_URL/REDIS_URL set");
 }
 
 main().catch((error) => {

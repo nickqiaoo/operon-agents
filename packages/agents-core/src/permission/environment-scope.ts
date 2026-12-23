@@ -1,4 +1,6 @@
-import type { ToolCallEnvironment } from "../loop/types.ts";
+import { mcpContractOf } from "../tool/identity.ts";
+import type { ResolvedToolExecutionHookContext } from "../conversation/types.ts";
+import type { ToolCallEnvironment } from "../conversation/types.ts";
 import type { PermissionRule } from "./types.ts";
 
 /**
@@ -40,4 +42,15 @@ export function ruleAppliesTo(rule: Pick<PermissionRule, "environment">, environ
   const call = callScopeName(environment);
   if (rule.environment === undefined) return call === undefined;
   return call === undefined ? rootName !== undefined && rule.environment === rootName : rule.environment === call;
+}
+
+/** Bind MCP grants to the actual contract even when compaction frees an old wire name.
+ * A legacy, unversioned MCP grant requires a fresh approval. */
+export function grantPrefix(ctx: ResolvedToolExecutionHookContext): string {
+  const contract = mcpContractOf(ctx);
+  return contract ? "#" + contract + ":" : "";
+}
+
+export function grantSubject(ctx: ResolvedToolExecutionHookContext): string {
+  return grantPrefix(ctx) + ctx.plan.approvalRule;
 }

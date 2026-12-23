@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { SYSTEM_CLOCKS, type ClockSources } from "./clock.ts";
 import type { JitterConfig } from "./jitter.ts";
 import type { CronPersistence } from "./persist.ts";
@@ -15,12 +16,11 @@ export interface CronManagerOptions {
   readonly isKilled?: () => boolean;
 }
 
-/**
- * What the manager needs from its host, narrowed so both worlds can supply it: the cron
- * EXTENSION wires these to `api.actions.steer` / `api.emitEvent` / `api.state`, and a test
- * can hand in stubs. The manager never sees a steer bus, an event sink or a store.
- */
+/** The harness acknowledges delivery asynchronously. A standalone scheduler may steer directly. */
 export interface CronManagerRuntime {
+  /** An immediate acknowledgment advances the cursor. Durable jobs confirm via the journal. */
+  readonly deliver?: (task: CronTask, metadata: Readonly<Record<string, string | number | boolean>>, through: number) => Promise<boolean>;
+  readonly warn?: (message: string) => void;
   /** Deliver a fired task's prompt. `metadata` becomes the `<extension-message>` attributes.
    *  Returns whether the message was buffered (no run woke for it), or undefined if delivery
    *  was impossible. */
@@ -31,6 +31,11 @@ export interface CronManagerRuntime {
   readonly isIdle?: () => boolean;
   readonly persistence?: CronPersistence;
 }
+
+/** The tool surface is restricted to the current session's jobs. */
+export type CronOperations = Pick<CronManager, "clocks" | "addTask" | "removeTasks" | "getNextFireForTask" | "isStale" | "flushPersist"> & {
+  readonly store: Pick<SessionCronStore, "list">;
+};
 
 export class CronManager {
   readonly store: SessionCronStore;
@@ -72,8 +77,32 @@ export class CronManager {
     return task;
   }
 
+  forSession(sessionId: string): CronOperations {
+    const owns = (id: string) => this.store.get(id)?.sessionId === sessionId;
+    return {
+      clocks: this.clocks,
+      store: { list: () => this.store.list().filter(task => task.sessionId === sessionId) },
+      addTask: init => this.addTask({ ...init, sessionId }),
+      removeTasks: ids => this.removeTasks(ids.filter(owns)),
+      isStale: task => this.isStale(task),
+      flushPersist: () => this.flushPersist(),
+      getNextFireForTask: id => owns(id) ? this.getNextFireForTask(id) : null,
+    };
+  }
+
+  async importTasks(sessionId: string, tasks: readonly CronTask[]): Promise<void> {
+    for (const task of tasks) {
+      const existing = this.store.get(task.id);
+      if (!existing) this.store.adopt({ ...task, sessionId });
+      else if (existing.sessionId !== sessionId) this.addTask({ cron: task.cron, prompt: task.prompt, recurring: task.recurring, sessionId });
+    }
+    this.persistSnapshot();
+    await this.flushPersist();
+  }
+
   removeTasks(ids: readonly string[]): readonly string[] {
     const removed = this.store.remove(ids);
+    for (const id of removed) this.scheduler.forget(id);
     if (removed.length > 0) this.persistSnapshot();
     return removed;
   }
@@ -97,11 +126,12 @@ export class CronManager {
     const persistence = this.runtime.persistence;
     if (persistence === undefined) return;
     const tasks = [...this.store.list()];
-    this.persistQueue = this.persistQueue.catch(() => {}).then(() => persistence.save(tasks)).catch(() => {});
+    this.persistQueue = this.persistQueue.catch(() => {}).then(() => persistence.save(tasks));
+    void this.persistQueue.catch(error => this.runtime.warn?.(`Could not save cron tasks: ${error}`));
   }
 
   async flushPersist(): Promise<void> {
-    await this.persistQueue.catch(() => {});
+    await this.persistQueue;
   }
 
   start(): void {
@@ -135,16 +165,47 @@ export class CronManager {
     return Number.isFinite(age) && age >= STALE_THRESHOLD_MS;
   }
 
-  private handleFire(task: CronTask, ctx: { readonly coalescedCount: number }): void {
+  /** Save the delivery identity before touching the session journal. Retrying a failed
+   * save must pass this barrier again, even if the task already has an in-memory id. */
+  async reserve(task: CronTask, through: number): Promise<CronTask | undefined> {
+    if (this.store.get(task.id) !== task) return undefined;
+    const next = task.pending ? task : {
+      ...task, pending: { id: "cron_" + randomUUID(), through, stale: this.isStale(task) },
+    };
+    this.store.adopt(next);
+    this.persistSnapshot();
+    await this.flushPersist();
+    return this.store.get(task.id) === next ? next : undefined;
+  }
+
+  confirm(task: CronTask): void {
+    if (!task.pending || this.store.get(task.id) !== task) return;
+    if (task.recurring === false || task.pending.stale) this.removeTasks([task.id]);
+    else {
+      this.advanceCursor(task.id, task.pending.through);
+      this.scheduler.forget(task.id);
+    }
+  }
+
+  private handleFire(task: CronTask, ctx: { readonly coalescedCount: number; readonly through: number }): void | boolean | Promise<boolean> {
     const stale = this.isStale(task);
     const recurring = task.recurring !== false;
-    const receipt = this.runtime.steer?.(task.prompt, {
+    const metadata = {
       jobId: task.id,
       cron: task.cron,
       recurring,
       coalescedCount: ctx.coalescedCount,
       stale,
-    });
+    };
+    if (this.runtime.deliver) {
+      return this.runtime.deliver(task, metadata, ctx.through).then(accepted => {
+        if (!accepted || this.store.get(task.id) !== task) return false;
+        if (stale) this.removeTasks([task.id]);
+        return !stale;
+      });
+    }
+    const receipt = this.runtime.steer?.(task.prompt, metadata);
+    if (!receipt) return false;
     this.runtime.emit?.("cron.fired", {
       jobId: task.id,
       cron: task.cron,
@@ -152,10 +213,13 @@ export class CronManager {
       coalescedCount: ctx.coalescedCount,
       stale,
       prompt: task.prompt,
-      buffered: receipt === undefined || receipt.buffered,
+      buffered: receipt.buffered,
     });
 
     // 7-day auto-expire: a stale recurring task gets one final delivery (above) then drops.
-    if (stale && recurring) this.removeTasks([task.id]);
+    if (stale) {
+      this.removeTasks([task.id]);
+      return false;
+    }
   }
 }

@@ -79,9 +79,9 @@ async function pairedHalf(): Promise<void> {
     let activeFollowUpAccepted = false;
     client.setApprovalHandler(async (req, sid) => {
       approvalAsked = req.toolName === "Bash" && sid === sessionId;
-      const running = harness.getSession(sessionId);
+      const running = harness.sessions.get(sessionId);
       await client.resumeSession(sessionId);
-      check("resume: reconnect during approval keeps the running instance", harness.getSession(sessionId) === running && running?.status.state === "running");
+      check("resume: reconnect during approval keeps the running instance", harness.sessions.get(sessionId) === running && running?.status.state === "running");
       const queued = await client.followUp(sessionId, "after the command, confirm the follow-up");
       activeFollowUpAccepted = queued.accepted;
       return { decision: "approved" };
@@ -210,11 +210,11 @@ async function restoreHalf(): Promise<void> {
   // server keeps no restore hook of its own.
   const harness = createHarness<string>({
     ...faux.harnessModel(),
-    resolveSession: ({ operation }) => {
+    resolveBindings: ({ operation }) => {
       if (operation !== "restore") return;
       restores++;
       if (failNext) { failNext = false; throw new Error("assembly unavailable"); }
-      return { bindings: { context: "host context" } };
+      return { context: "host context" };
     },
     config: { defaults: { ...faux.harnessModel().config.defaults } }
   });
@@ -225,31 +225,31 @@ async function restoreHalf(): Promise<void> {
   try {
     await client.initialize();
     const { sessionId } = await client.newSession();
-    const original = harness.getSession(sessionId);
+    const original = harness.sessions.get(sessionId);
     await client.resumeSession(sessionId);
-    check("resume: loaded instance reused without restoration", restores === 0 && harness.getSession(sessionId) === original);
+    check("resume: loaded instance reused without restoration", restores === 0 && harness.sessions.get(sessionId) === original);
     await client.closeSession(sessionId);
     const results = await Promise.all([client.resumeSession(sessionId), client.resumeSession(sessionId)]);
-    const restored = harness.getSession(sessionId);
+    const restored = harness.sessions.get(sessionId);
     check("resume: concurrent requests restore once", restores === 1 && results.every((r) => r.sessionId === sessionId));
     check("resume: host configuration used", restored !== original && restored?.context === "host context");
     await client.closeSession(sessionId);
     failNext = true;
     const failed = await client.resumeSession(sessionId).then(() => false, () => true);
-    check("resume: failed assembly creates no replacement", failed && harness.getSession(sessionId) === undefined);
+    check("resume: failed assembly creates no replacement", failed && harness.sessions.get(sessionId) === undefined);
     await client.resumeSession(sessionId);
-    check("resume: failure does not block retry", harness.getSession(sessionId) !== undefined);
+    check("resume: failure does not block retry", harness.sessions.get(sessionId) !== undefined);
     await client.closeSession(sessionId);
     // A close that lands while the restore is in flight cancels it: the resume is refused rather
     // than handed a session that is already closed.
     const raced = await Promise.allSettled([client.resumeSession(sessionId), client.closeSession(sessionId)]);
-    check("resume/close: a close during restoration wins", raced[0].status === "rejected" && raced[1].status === "fulfilled" && harness.getSession(sessionId) === undefined);
+    check("resume/close: a close during restoration wins", raced[0].status === "rejected" && raced[1].status === "fulfilled" && harness.sessions.get(sessionId) === undefined);
     await client.resumeSession(sessionId);
-    check("resume/close: the session restores afterwards", harness.getSession(sessionId) !== undefined);
+    check("resume/close: the session restores afterwards", harness.sessions.get(sessionId) !== undefined);
     await client.closeSession(sessionId);
-    const before = (await harness.listSessions()).length;
+    const before = (await harness.sessions.list()).length;
     const missing = await client.resumeSession("missing").then(() => false, () => true);
-    check("resume: missing history never creates a conversation", missing && (await harness.listSessions()).length === before);
+    check("resume: missing history never creates a conversation", missing && (await harness.sessions.list()).length === before);
   } finally {
     client.close();
     await serving;
@@ -285,27 +285,27 @@ async function wiringHalf(): Promise<void> {
     const events: AgentEvent[] = [];
     client.onEvent((event) => events.push(event));
     const { sessionId } = await client.newSession({ config: { permission: { mode: "yolo" }, limits: { maxTurns: 7 } } });
-    const created = harness.getSession(sessionId)!;
+    const created = harness.sessions.get(sessionId)!;
     check("config: session/new carries the session's setup", created.permissionMode === "yolo" && created.config.limits?.maxTurns === 7);
     const rejected = await client.newSession({ config: { nonsense: true } as never }).then(() => false, () => true);
     check("config: an unknown key is refused, not dropped", rejected);
     await client.prompt(sessionId, "one");
     const firstRun = events.filter((event) => event.type === "agent.started").length;
     // Closed by something other than `session/close` — an extension, the host — then reopened.
-    await harness.closeSession(sessionId);
+    await harness.sessions.close(sessionId);
     await client.resumeSession(sessionId);
-    const reopened = harness.getSession(sessionId)!;
+    const reopened = harness.sessions.get(sessionId)!;
     check("config: the setup is restored with the session", reopened !== created && reopened.permissionMode === "yolo" && reopened.config.limits?.maxTurns === 7);
     await client.prompt(sessionId, "two");
     check("wiring: a reopened session's events still reach the client", firstRun > 0 && events.filter((event) => event.type === "agent.started").length > firstRun);
 
     const { id: childId } = await harness.services.handle<{ spawn(): Promise<{ id: string }> }>("spawner").spawn();
     const seen = events.length;
-    await harness.getSession(childId)!.prompt("three");
+    await harness.sessions.get(childId)!.prompt("three");
     check("wiring: a session an extension created is forwarded too", events.slice(seen).some((event) => event.type === "agent.started" && event.sessionId === childId));
 
     const fork = await client.forkSession(sessionId, { config: { limits: { maxTurns: 3 } } });
-    const forked = harness.getSession(fork.sessionId)!;
+    const forked = harness.sessions.get(fork.sessionId)!;
     check("config: session/fork adjusts the source's setup field by field", forked.config.limits?.maxTurns === 3 && forked.permissionMode === "yolo");
   } finally {
     client.close();

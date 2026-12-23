@@ -31,8 +31,8 @@ export {
   SESSION_ENVIRONMENTS_KEY,
 } from "./store.ts";
 export { CheckpointingSessionStore } from "./checkpointing-store.ts";
-export { MemorySessionLock, SessionBusyError } from "./lock.ts";
-export type { SessionLock, SessionLease, AcquireLeaseOptions } from "./lock.ts";
+export { SessionBusyError } from "./lock.ts";
+export type { SessionLease } from "./lock.ts";
 export { LogSessionStore, MemoryStore } from "./log-store.ts";
 export type { LogStoreOptions, ReadLinesPageOptions, StoredLogLine } from "./log-store.ts";
 export { DiskSessionStore } from "./disk-store.ts";
@@ -81,6 +81,7 @@ export type {
   ForkSessionInput,
   ListSessionsFilter,
   OpenSessionOptions,
+  SessionOwnerFilter,
   DeleteSessionOptions,
 } from "./repository.ts";
 export type { DurableSessionState } from "./catalog-store.ts";

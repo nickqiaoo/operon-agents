@@ -1,16 +1,5 @@
-import { errorMessage, isAbortError } from "../../loop/errors.ts";
-import type { BackgroundTask, BackgroundTaskInfoBase, BackgroundTaskSink, TaskOutputLocation } from "./task.ts";
-
-export interface AgentBackgroundTaskInfo extends BackgroundTaskInfoBase {
-  readonly kind: "agent";
-  readonly agentId?: string;
-  readonly subagentType?: string;
-  /** The subagent run's own terminal status (finer than the task status), once settled. */
-  readonly agentStatus?: string;
-  /** The sub-agent's final answer, carried into the settle notice so the model gets it there,
-   *  as Claude Code's `<result>` does — there is no tool to fetch it afterwards. */
-  readonly result?: string;
-}
+import { settleRun } from "./settle-run.ts";
+import type { AgentBackgroundTaskInfo, BackgroundTask, BackgroundTaskInfoBase, BackgroundTaskSink, TaskOutputLocation } from "../../tool/background-task.ts";
 
 /** What a background agent's run resolves with. */
 export interface AgentRunOutcome {
@@ -53,8 +42,8 @@ export class AgentBackgroundTask implements BackgroundTask {
   readonly outputLocation?: TaskOutputLocation;
   private agentStatus?: string;
   private result?: string;
-  private readonly run: () => Promise<AgentRunOutcome>;
-  private readonly abort?: () => void;
+  private run?: () => Promise<AgentRunOutcome>;
+  private abort?: () => void;
 
   constructor(
     run: Promise<AgentRunOutcome> | (() => Promise<AgentRunOutcome>),
@@ -76,46 +65,21 @@ export class AgentBackgroundTask implements BackgroundTask {
   }
 
   async start(sink: BackgroundTaskSink): Promise<void> {
-    const requestAbort = (): void => {
-      this.abort?.();
-    };
-    if (sink.signal.aborted) {
-      requestAbort();
-    } else {
-      sink.signal.addEventListener("abort", requestAbort, { once: true });
-    }
-
-    const deadlineTimeout: unique symbol = Symbol("background-agent-deadline");
-    const raceInputs: Array<Promise<AgentRunOutcome | typeof deadlineTimeout>> = [this.run()];
-    const timeoutMs = this.timeoutMs;
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (timeoutMs !== undefined && timeoutMs > 0) {
-      raceInputs.push(new Promise<typeof deadlineTimeout>((resolve) => {
-        timer = setTimeout(() => resolve(deadlineTimeout), timeoutMs);
-      }));
-    }
-
-    try {
-      const outcome = await Promise.race(raceInputs);
-      if (outcome === deadlineTimeout) {
-        this.abort?.();
-        await sink.settle({ status: "timed_out" });
-        return;
-      }
-      this.agentStatus = outcome.agentStatus;
-      if (outcome.result !== undefined && outcome.result.length > 0) this.result = outcome.result;
-      await sink.settle({ status: taskStatusFromAgent(outcome.agentStatus) });
-    } catch (error: unknown) {
-      if (sink.signal.aborted && isAbortError(error)) {
-        await sink.settle({ status: "killed" });
-        return;
-      }
-      await sink.settle({ status: "failed", stopReason: errorMessage(error) });
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      sink.signal.removeEventListener("abort", requestAbort);
-    }
+    // Terminal task records must not retain a finished tool's execution context.
+    const { run, abort } = this;
+    if (!run) throw new Error("Task already started");
+    this.run = undefined;
+    this.abort = undefined;
+    await settleRun(sink, {
+      run,
+      abort,
+      timeoutMs: this.timeoutMs,
+      settled: (outcome) => {
+        this.agentStatus = outcome.agentStatus;
+        this.result = outcome.result || undefined;
+        return { status: taskStatusFromAgent(outcome.agentStatus) };
+      },
+    });
   }
 
   toInfo(base: BackgroundTaskInfoBase): AgentBackgroundTaskInfo {

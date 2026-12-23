@@ -163,7 +163,7 @@ async function harnessChecks(): Promise<void> {
     check("load: host.settings is read-only", await service.frozen());
 
     // A session open across the change.
-    const session = await harness.createSession();
+    const session = await harness.sessions.create();
     const show = async (): Promise<string> => {
       faux.setResponses([
         fauxAssistantMessage(fauxToolCall("Show", {}), { stopReason: "toolUse" }),
@@ -176,7 +176,7 @@ async function harnessChecks(): Promise<void> {
     await manager.setSettings("configured", { greeting: "changed", kinds: {} });
     check("change: the extension was reloaded — harness ran again", (await service.runs()) === 2);
     check("change: host.settings is the new value", (await service.settings()).greeting === "changed");
-    check("change: the open session was not interrupted", harness.getSession(session.id) === session && session.status.state !== "closed");
+    check("change: the open session was not interrupted", harness.sessions.get(session.id) === session && session.status.state !== "closed");
     check("change: and its half now sees the new value", (await show()).includes('"greeting":"changed"'));
     check("change: an emptied table stays empty (the default does not come back)", JSON.stringify((await service.settings()).kinds) === "{}");
 

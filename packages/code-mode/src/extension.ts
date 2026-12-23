@@ -49,6 +49,7 @@ export const DEFAULT_DIRECT_TOOLS: readonly string[] = [
   "Workflow",
   "BackgroundList",
   "BackgroundStop",
+  "BackgroundOutput",
   "Monitor",
 ];
 
@@ -88,12 +89,13 @@ export function codeMode(options: CodeModeOptions = {}): ExtensionDefinition {
   const descriptions = options.descriptions ?? (hide === "all" ? "full" : "brief");
   const inCatalog = options.catalogTools ?? isMcpTool;
   const catalogBudget = options.catalogBudget ?? DEFAULT_CATALOG_BUDGET;
-  const describe = (callable: readonly ToolSchema[]): string => {
+  const describe = (callable: readonly ToolSchema[], allowBackground: boolean): string => {
     if (hide !== "catalog") {
       return runCodeDescription({
         declarations: renderToolDeclarations(callable, { descriptions }),
         maxOutputBytes: limits.maxOutputBytes,
         hidesAll: hide === "all",
+        allowBackground,
       });
     }
     const catalog = renderToolCatalog(callable, { budget: catalogBudget });
@@ -101,6 +103,7 @@ export function codeMode(options: CodeModeOptions = {}): ExtensionDefinition {
       declarations: catalog.declarations,
       maxOutputBytes: limits.maxOutputBytes,
       hidesAll: false,
+      allowBackground,
       catalog: { shown: catalog.shown, total: catalog.total },
     });
   };
@@ -120,11 +123,13 @@ export function codeMode(options: CodeModeOptions = {}): ExtensionDefinition {
   return {
     id: CODE_MODE_EXTENSION_ID,
     session(api) {
+      const allowBackground = api.canRunLocalTasks;
       const tool = createRunCodeTool({
         runtime,
         limits,
+        allowBackground,
         exclude: options.exclude,
-        description: describe([]),
+        description: describe([], allowBackground),
         // The replay journal lives in this extension's durable KV, so a program paused for an
         // approval can be continued from another process.
         journal: api.state,
@@ -142,7 +147,7 @@ export function codeMode(options: CodeModeOptions = {}): ExtensionDefinition {
         // Nothing for RunCode to do this step (`catalog` with native deferral, or nothing to hide).
         if (projection === undefined) return { request: withTools(event.request, tools.filter((schema) => schema.name !== RUN_CODE_NAME)) };
         const key = projection.declared.map((schema) => `${schema.name} ${schema.description} ${JSON.stringify(schema.parameters)} ${JSON.stringify(schema.outputSchema ?? null)}`).join("\n");
-        if (last === undefined || last.key !== key) last = { key, description: describe(projection.declared) };
+        if (last === undefined || last.key !== key) last = { key, description: describe(projection.declared, allowBackground) };
         const description = last.description;
         return {
           request: withTools(event.request, projection.visible.map((schema) => (schema.name === RUN_CODE_NAME ? { ...schema, description } : schema))),

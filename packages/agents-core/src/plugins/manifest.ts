@@ -5,6 +5,7 @@ import { loadPluginHooks } from "./hooks.ts";
 import { PLUGIN_NAME_REGEX, type PluginDiagnostic, type PluginInterface, type PluginManifest } from "./types.ts";
 import { readTextFile } from "../tool/support/environment-ops.ts";
 import { describeIssue, optionalText } from "./fields.ts";
+import { isKind, isObject, isWithin } from "./paths.ts";
 
 const PLUGIN_ROOT_MANIFEST = "agents.plugin.json";
 const PLUGIN_DIR_MANIFEST = ".agents-plugin/plugin.json";
@@ -69,7 +70,7 @@ export async function parseManifest(environment: Environment, pluginRoot: string
   let manifestPath: string | undefined;
   for (const candidate of candidates) {
     const candidatePath = path.join(pluginRoot, candidate);
-    if (await isFile(environment, candidatePath)) {
+    if (await isKind(environment, candidatePath, "file")) {
       manifestPath = candidatePath;
       break;
     }
@@ -101,12 +102,12 @@ export async function parseManifest(environment: Environment, pluginRoot: string
   // Codex convention: a manifest that doesn't name its skills / MCP file still gets the plugin's
   // `skills/` dir and root `.mcp.json` (most curated plugins rely on this — e.g. Vercel, Slack).
   const skillsField =
-    raw.skills ?? ((await isDir(environment, path.join(pluginRoot, DEFAULT_SKILLS_DIR))) ? `./${DEFAULT_SKILLS_DIR}` : undefined);
+    raw.skills ?? ((await isKind(environment, path.join(pluginRoot, DEFAULT_SKILLS_DIR), "dir")) ? `./${DEFAULT_SKILLS_DIR}` : undefined);
   const mcpServersField =
-    raw.mcpServers ?? ((await isFile(environment, path.join(pluginRoot, DEFAULT_MCP_CONFIG_FILE))) ? `./${DEFAULT_MCP_CONFIG_FILE}` : undefined);
+    raw.mcpServers ?? ((await isKind(environment, path.join(pluginRoot, DEFAULT_MCP_CONFIG_FILE), "file")) ? `./${DEFAULT_MCP_CONFIG_FILE}` : undefined);
 
   let skills = await resolveSkillsField(environment, pluginRoot, skillsField, diagnostics);
-  if (skillsField === undefined && (await isFile(environment, path.join(pluginRoot, "SKILL.md")))) {
+  if (skillsField === undefined && (await isKind(environment, path.join(pluginRoot, "SKILL.md"), "file"))) {
     skills = [pluginRoot];
   }
 
@@ -180,7 +181,7 @@ async function resolveSkillsField(
       diagnostics.push({ severity: "error", message: `"skills" path resolves outside the plugin (${entry})` });
       continue;
     }
-    if (!(await isDir(environment, absolute))) {
+    if (!(await isKind(environment, absolute, "dir"))) {
       diagnostics.push({ severity: "warn", message: `"skills" path is not a directory (${entry})` });
       continue;
     }
@@ -250,7 +251,7 @@ async function normalizePluginMcpServer(
   if (config.transport === "stdio" && typeof config.command === "string" && config.command.startsWith("./")) {
     const absolute = path.resolve(pluginRoot, config.command);
     if (isWithin(absolute, pluginRoot)) {
-      if (!(await isFile(environment, absolute))) {
+      if (!(await isKind(environment, absolute, "file"))) {
         diagnostics.push({ severity: "warn", message: `"mcpServers.${name}.command" not found (${config.command})` });
       }
       return { ...config, command: absolute };
@@ -258,29 +259,4 @@ async function normalizePluginMcpServer(
     diagnostics.push({ severity: "warn", message: `"mcpServers.${name}.command" resolves outside the plugin` });
   }
   return config;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isWithin(child: string, parent: string): boolean {
-  const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-async function isFile(environment: Environment, p: string): Promise<boolean> {
-  try {
-    return (await environment.files.getInfo(p)).kind === "file";
-  } catch {
-    return false;
-  }
-}
-
-async function isDir(environment: Environment, p: string): Promise<boolean> {
-  try {
-    return (await environment.files.getInfo(p)).kind === "dir";
-  } catch {
-    return false;
-  }
 }

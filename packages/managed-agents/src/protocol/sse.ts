@@ -6,13 +6,19 @@ export interface SseFrame<T = unknown> {
 
 export async function* parseSse(
   body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
 ): AsyncGenerator<SseFrame> {
   const reader = body.getReader();
+  // A custom fetch may return a body independent of the request's signal.
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal?.addEventListener("abort", cancel, { once: true });
   const decoder = new TextDecoder();
   let buffer = "";
   try {
+    signal?.throwIfAborted();
     for (;;) {
       const { value, done } = await reader.read();
+      signal?.throwIfAborted();
       if (done) break;
       buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
       let separator: number;
@@ -27,6 +33,7 @@ export async function* parseSse(
     const decoded = decodeSseFrame(buffer);
     if (decoded !== undefined) yield decoded;
   } finally {
+    signal?.removeEventListener("abort", cancel);
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }

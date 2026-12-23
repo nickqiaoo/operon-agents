@@ -49,7 +49,7 @@ async function main(): Promise<void> {
 
   const harness = createHarness({
     ...faux.harnessModel(),
-    resolveSession: (request) => request.source !== undefined ? { bindings: { agent: helperRole } } : {},
+    resolveBindings: (request) => request.source !== undefined ? { agent: helperRole } : {},
     extensions: [
       peers({
         visibility: sharedLabelVisibility,
@@ -57,7 +57,7 @@ async function main(): Promise<void> {
         // The parameter boundary: the HOST decides what a "schema" teammate is; the model only
         // ever picks a type and a name.
         teammates: { schema: { title: "schema" } },
-        // This host binds a complete agent for every teammate (resolveSession above), so the
+        // This host binds a complete agent for every teammate (resolveBindings above), so the
         // member protocol is that agent's business — an appended prompt would be refused.
         memberInstructions: false,
       }),
@@ -70,7 +70,7 @@ async function main(): Promise<void> {
 
   const helperRole = defineAgent({ name: "helper", model, instructions: "Do quick work." });
   const leadAgent = defineAgent({ name: "lead", model, instructions: "Coordinate.", subagents: [helperRole] });
-  const lead = await harness.createSession({
+  const lead = await harness.sessions.create({
     bindings: { agent: leadAgent }
   });
 
@@ -103,7 +103,7 @@ async function main(): Promise<void> {
   check("spawn: born into the team and nothing else", dba?.labels?.length === 1 && dba.labels[0] === leadRef?.labels?.[0]);
   check("spawn: reported to the model without waiting", JSON.stringify(formed.messages).includes("working on it"));
 
-  const dbaSession = dba?.sessionId !== undefined ? harness.getSession(dba.sessionId) : undefined;
+  const dbaSession = dba?.sessionId !== undefined ? harness.sessions.get(dba.sessionId) : undefined;
   check("spawn: the teammate's session is open on this harness", dbaSession !== undefined);
   check("spawn: the initial prompt reached the member's conversation as a peer message", sawIn(dbaSession?.id).includes("state the schema plan"));
 
@@ -137,7 +137,7 @@ async function main(): Promise<void> {
   check("team send: it arrived", sawIn(dbaSession?.id).includes("REVISE_THE_PLAN"));
 
   // ── Scope holds: someone else's member is out of reach ──────────────────────────────────
-  const ops = await harness.createSession(asMember({ name: "ops", team: "team:host:other", type: "ops" }));
+  const ops = await harness.sessions.create(asMember({ name: "ops", team: "team:host:other", type: "ops" }));
   faux.setResponses([
     fauxAssistantMessage(fauxToolCall("Team", { op: "send", to: "ops", message: "SHOULD_NOT_ARRIVE" }), { stopReason: "toolUse" }),
     fauxAssistantMessage("out of scope", { stopReason: "stop" }),

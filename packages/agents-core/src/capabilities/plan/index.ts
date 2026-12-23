@@ -17,7 +17,6 @@ const PLAN_TOOL_NAMES: ReadonlySet<string> = new Set(["EnterPlanMode", "ExitPlan
 export function planCapability(planMode: PlanMode = new PlanMode()): Capability {
   return {
     name: "plan",
-    contract: "invariant",
     tools: [enterPlanModeTool(planMode), exitPlanModeTool(planMode)],
     // Plan mode is a negotiation with the human: enter it and the agent stops acting, exit it
     // and a plan is put up for approval. A subagent has no one to negotiate with — and the mode

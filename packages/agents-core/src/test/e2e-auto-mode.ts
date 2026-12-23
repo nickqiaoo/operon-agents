@@ -1,9 +1,8 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, registerFauxProvider, type ToolCall } from "./faux.ts";
-import { AUTO_MODE_DENIAL_LIMITS, bashTool, ConversationContext, defineModel, LocalEnvironment, PermissionManager, permissionDenialOf, writeTool } from "../index.ts";
-import { runTurn } from "../internal.ts";
+import { fauxAssistantMessage, fauxToolCall, registerFauxProvider, testRunner, type ToolCall } from "./faux.ts";
+import { AUTO_MODE_DENIAL_LIMITS, bashTool, defineAgent, ListenerSink, LocalEnvironment, PermissionManager, permissionDenialOf, writeTool } from "../index.ts";
 import type { AutoApprover, AutoApprovalVerdict, Logger, PermissionRule, ResolvedToolExecutionHookContext, Responder, ToolResultMessage } from "../index.ts";
 
 // A stub judge that records how many times it was consulted, so each scenario can assert
@@ -44,31 +43,14 @@ async function runScenario(
   onEvent?: (type: string) => void,
 ): Promise<{ text: string; isError: boolean; details?: unknown }> {
   const dir = mkdtempSync(join(tmpdir(), "agent-fw-auto-"));
-  const { gitInit, autoApprover, ...pmOpts } = opts;
+  const { gitInit, responder, logger, ...permission } = opts;
   if (gitInit) mkdirSync(join(dir, ".git")); // a bare `.git` dir marks the work tree
-  const context = new ConversationContext();
-  context.seed([{ role: "user", content: [{ type: "text", text: "go" }], timestamp: Date.now() }]);
-  // The judge gets the live transcript via getTranscript — the authorize ctx carries none.
-  const pm = new PermissionManager({
-    ...pmOpts,
-    cwd: dir,
-    environment: new LocalEnvironment(dir),
-    ...(autoApprover ? { autoApprover, getTranscript: () => context.messages } : {}),
-  });
   const faux = registerFauxProvider();
   faux.setResponses([fauxAssistantMessage(call, { stopReason: "toolUse" }), fauxAssistantMessage("done", { stopReason: "stop" })]);
-  const messages = context.messages;
-  await runTurn({
-    turnId: "t",
-    signal: new AbortController().signal,
-    model: faux.getChatModel()!,
-    environment: new LocalEnvironment(dir),
-    context,
-    tools,
-    hooks: { authorizeToolExecution: pm.authorize },
-    maxSteps: 5,
-    dispatchEvent: (event) => onEvent?.(event.type),
-  });
+  const events = new ListenerSink();
+  events.subscribe((event) => onEvent?.(event.type));
+  const agent = defineAgent({ name: "main", model: faux.getChatModel(), instructions: "x", tools, maxStepsPerTurn: 5 });
+  const { messages } = await testRunner({ environment: new LocalEnvironment(dir), events, permission, responder, logger }).run(agent, "go");
   faux.unregister();
   rmSync(dir, { recursive: true, force: true });
   const tr = messages.find((m): m is ToolResultMessage => m.role === "toolResult");
@@ -156,6 +138,16 @@ async function main(): Promise<void> {
   const promptsAfterReset = limitPrompts.prompts();
   const blockedReason = (r: Awaited<ReturnType<typeof risky>>) => r?.block === true && permissionDenialOf(r.blockDetails) === "automode-blocked";
 
+  // PER AGENT: a sibling's blocks neither bring the human in early nor hide one that is stuck.
+  const agentPrompts = countingResponder("rejected");
+  const agentPm = new PermissionManager({ mode: "auto", autoApprover: judge("block").approver, responder: agentPrompts.responder });
+  const [one, two, three] = ["main/a", "main/b", "main/c"].map((address) => agentPm.authorizerFor({ address }));
+  const riskyCall = authCtx("Bash", { command: "rm -rf build" });
+  for (const agent of [one!, two!, three!, one!]) await agent(riskyCall);
+  const promptsAcrossAgents = agentPrompts.prompts();
+  await two!(authCtx("Read", { path: "a" })); // another agent getting on does not clear this one's run
+  await one!(riskyCall);
+
   // TOTAL LIMIT: blocks broken up by calls that go ahead never hit the consecutive limit, but
   // the 20th block in all asks a human.
   const totalJudge = judge("block");
@@ -213,6 +205,7 @@ async function main(): Promise<void> {
         permissionDenialOf(r3.blockDetails) === "rejected-by-user" && blockedReason(r4) && afterRestart === 1 &&
         blockedReason(r7) && blockedReason(r8) && promptsAfterReset === 1,
     ],
+    ["blocks count per agent", promptsAcrossAgents === 0 && agentPrompts.prompts() === 1],
     [
       "20th block in all asks a human even with no consecutive run",
       promptsAt.slice(0, AUTO_MODE_DENIAL_LIMITS.maxTotal - 1).every((n) => n === 0) && promptsAt.at(-1) === 1,

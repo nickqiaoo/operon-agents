@@ -51,7 +51,7 @@ async function main(): Promise<void> {
       ),
       fauxAssistantMessage("done", { stopReason: "stop" }),
     ]);
-    const session = await harness.createSession({
+    const session = await harness.sessions.create({
       workDir: local,
       bindings: {
         environment: localEnv,
@@ -68,27 +68,27 @@ async function main(): Promise<void> {
     check("the untargeted write landed on the root", readFileSync(join(local, "where.txt"), "utf8") === "local");
     await session.close();
 
-    const bare = await harness.resumeSession(session.id, { bindings: { environment: localEnv } });
+    const bare = await harness.sessions.resume(session.id, { bindings: { environment: localEnv } });
     check("reopening without them keeps the declaration", bare.core.environments.names.join(",") === "local,build");
     check("the missing one is unavailable, not gone", bare.core.environments.get("build")?.available === false);
     check("the declaration keeps its description and access", bare.core.environments.get("build")?.description === "the build machine" && bare.core.environments.subagentAccessFor("build") === "home-only");
     await bare.close();
     check(
       "reopening with an undeclared name is refused",
-      await rejectsWith(harness.resumeSession(session.id, { bindings: { environment: localEnv, additionalEnvironments: { test: buildEnv } } }), HarnessConfigError),
+      await rejectsWith(harness.sessions.resume(session.id, { bindings: { environment: localEnv, additionalEnvironments: { test: buildEnv } } }), HarnessConfigError),
     );
     check(
       "reopening under another root name is refused",
-      await rejectsWith(harness.resumeSession(session.id, { bindings: { environment: localEnv, environmentName: "main" } }), HarnessConfigError),
+      await rejectsWith(harness.sessions.resume(session.id, { bindings: { environment: localEnv, environmentName: "main" } }), HarnessConfigError),
     );
-    const again = await harness.resumeSession(session.id, { bindings: { environment: localEnv, additionalEnvironments: { build: buildEnv } } });
+    const again = await harness.sessions.resume(session.id, { bindings: { environment: localEnv, additionalEnvironments: { build: buildEnv } } });
     check("reopening with it connects it again", again.core.environments.get("build")?.available === true);
     await again.updateEnvironments({ add: { test: { environment: new LocalEnvironment(local), description: "tests" } }, update: { build: { subagentAccess: null } } });
     check("updateEnvironments adds to the declaration", again.core.environments.names.join(",") === "local,build,test");
     check("updateEnvironments clears a field with null", again.core.environments.subagentAccessFor("build") === "inherit");
     check("updateEnvironments refuses removing the root", await rejectsWith(again.updateEnvironments({ remove: ["local"] }), HarnessConfigError));
     await again.close();
-    const later = await harness.resumeSession(session.id, { bindings: { environment: localEnv } });
+    const later = await harness.sessions.resume(session.id, { bindings: { environment: localEnv } });
     check("the update is what the next open declares", later.core.environments.names.join(",") === "local,build,test");
     await later.close();
 
@@ -100,7 +100,7 @@ async function main(): Promise<void> {
       release: () => { released.push(label); },
     });
     const failing = { environment: async (): Promise<LocalEnvironment> => { throw new Error("machine is down"); } };
-    const tracked = await harness.createSession({
+    const tracked = await harness.sessions.create({
       workDir: local,
       bindings: { environment: localEnv, environmentName: "local", additionalEnvironments: { build: owned("build") } },
     });
@@ -113,7 +113,7 @@ async function main(): Promise<void> {
     const declared = await harness.readEnvironmentDeclaration(tracked.id);
     check("the declaration is readable without opening the session", declared?.environments.map((e) => e.name).join(",") === "local,test");
     check("an added environment keeps its metadata", declared?.environments.find((e) => e.name === "test")?.metadata?.machine === "test");
-    const reopened = await harness.resumeSession(tracked.id, { bindings: { environment: localEnv, additionalEnvironments: { test: owned("test-2") } } });
+    const reopened = await harness.sessions.resume(tracked.id, { bindings: { environment: localEnv, additionalEnvironments: { test: owned("test-2") } } });
     check("a failed update is refused", await rejectsWith(reopened.updateEnvironments({ add: { a: owned("a"), b: failing } }), Error));
     check("a failed update gives back what it opened and changes nothing", released.includes("a") && reopened.core.environments.names.join(",") === "local,test");
     await reopened.close();
@@ -121,11 +121,11 @@ async function main(): Promise<void> {
     check("each instance is released once", released.filter((label) => label === "test").length === 1);
     check(
       "a failed first open gives back what it opened",
-      await rejectsWith(harness.createSession({ workDir: local, bindings: { environment: localEnv, additionalEnvironments: { x: owned("x"), y: failing } } }), Error)
+      await rejectsWith(harness.sessions.create({ workDir: local, bindings: { environment: localEnv, additionalEnvironments: { x: owned("x"), y: failing } } }), Error)
         && released.includes("x"),
     );
 
-    const plain = await harness.createSession({ workDir: local, bindings: { environment: localEnv } });
+    const plain = await harness.sessions.create({ workDir: local, bindings: { environment: localEnv } });
     check("a plain session has one environment", plain.core.environments.size === 1);
     check("a plain session has no declaration to read", (await harness.readEnvironmentDeclaration(plain.id)) === undefined);
     check("a plain session does not require additional environments", !plain.requires.includes("additionalEnvironments"));
@@ -133,11 +133,11 @@ async function main(): Promise<void> {
 
     check(
       "a bad environment name is a configuration error",
-      await rejectsWith(harness.createSession({ workDir: local, bindings: { environment: localEnv, additionalEnvironments: { "Build Box": buildEnv } } }), HarnessConfigError),
+      await rejectsWith(harness.sessions.create({ workDir: local, bindings: { environment: localEnv, additionalEnvironments: { "Build Box": buildEnv } } }), HarnessConfigError),
     );
     check(
       "reusing the root's name is a configuration error",
-      await rejectsWith(harness.createSession({ workDir: local, bindings: { environment: localEnv, additionalEnvironments: { main: buildEnv } } }), HarnessConfigError),
+      await rejectsWith(harness.sessions.create({ workDir: local, bindings: { environment: localEnv, additionalEnvironments: { main: buildEnv } } }), HarnessConfigError),
     );
     await harness.close();
   } finally {

@@ -44,7 +44,7 @@ const harness = await createLocalHarness({
     },
   },
 });
-const session = await harness.createSession();
+const session = await harness.sessions.create();
 
 // 1. Human-in-the-loop: decide each tool call. In a real UI this awaits a click.
 session.setApprovalHandler((req: ApprovalRequest): ApprovalResponse => {

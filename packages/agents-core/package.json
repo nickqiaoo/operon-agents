@@ -1,6 +1,6 @@
 {
   "name": "operon-agents-core",
-  "version": "0.1.0-alpha.47",
+  "version": "0.1.0-alpha.48",
   "description": "Internal engine for operon-agents. Prefer operon-agents for application code.",
   "type": "module",
   "engines": {
@@ -78,14 +78,15 @@
     "clean": "rm -rf dist *.tsbuildinfo",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "for f in src/test/e2e*.ts; do echo \"\\n\u25b6 $f\"; node --experimental-strip-types --no-warnings \"$f\" || exit 1; done",
+    "test": "node ../../scripts/run-tests.mjs src/test",
     "evals": "node --experimental-strip-types --no-warnings evals/run.ts",
     "evals:selftest": "node --experimental-strip-types --no-warnings evals/selftest.ts",
     "prepack": "pnpm build"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.7.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/core": "2.6.0",
     "@opentelemetry/api": "^1.9.0",
     "acorn": "^8.17.0",
     "ajv": "^8.20.0",
@@ -101,13 +102,14 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "@opentelemetry/sdk-trace-base": "^1.30.0",
     "@types/js-yaml": "^4.0.9",
     "@types/nunjucks": "^3.2.6",
     "@types/ssh2": "^1.15.5",
     "ioredis": "^5.11.1",
     "ioredis-mock": "^8.13.1",
-    "pg": "^8.21.0",
-    "pg-mem": "^3.0.14"
+    "pg": "^8.21.0"
   }
 }

@@ -63,7 +63,7 @@ const open = () =>
 try {
   // ── One run after another ──
   let harness = open();
-  current = await harness.createSession({ workDir: home });
+  current = await harness.sessions.create({ workDir: home });
   const id = current.id;
   watch(current);
   faux.setResponses([stop("one"), stop("two"), stop("three")]);
@@ -74,7 +74,7 @@ try {
 
   // ── Closed and brought back in the same process ──
   await current.close();
-  current = await harness.resumeSession(id);
+  current = await harness.sessions.resume(id);
   watch(current);
   faux.setResponses([fauxAssistantMessage(fauxToolCall("squash", {}), { stopReason: "toolUse" }), stop("four"), stop("five")]);
   await current.prompt("fourth, and compact");
@@ -88,7 +88,7 @@ try {
   const turnRecords = tails.filter((record) => record.type === "event.lifecycle" && record.event.type === "turn.started");
   check("the reopen reads only the one turn after the checkpoint", tails[0]?.type === "context.apply_compaction" && turnRecords.length === 1, `${turnRecords.length} of 5`);
   harness = open();
-  current = await harness.resumeSession(id);
+  current = await harness.sessions.resume(id);
   watch(current);
   faux.setResponses([stop("six")]);
   await current.prompt("sixth");

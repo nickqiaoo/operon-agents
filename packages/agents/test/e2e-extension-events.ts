@@ -49,7 +49,7 @@ async function main(): Promise<void> {
 
   const model = faux.getChatModel()!;
   const helper = defineAgent({ name: "helper", model, instructions: "Help." });
-  const session = await harness.createSession({
+  const session = await harness.sessions.create({
     bindings: { agent: defineAgent({ name: "main", model, instructions: "Coordinate.", subagents: [helper] }) }
   });
   faux.setResponses([

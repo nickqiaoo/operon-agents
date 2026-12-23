@@ -372,6 +372,9 @@ export class MemoryStore extends LogSessionStore {
   async putState(key: StateKey, value: unknown): Promise<void> {
     this.kv.set(key, clone(value));
   }
+  async putSessionSettings(values: Readonly<Record<string, unknown>>): Promise<void> {
+    for (const [key, value] of Object.entries(clone(values))) this.kv.set(key, value);
+  }
   async deleteState(key: StateKey): Promise<void> {
     this.kv.delete(key);
   }
@@ -404,13 +407,13 @@ export function pageRecords(
   };
 }
 
-function assertPageLimit(limit: number): void {
+export function assertPageLimit(limit: number): void {
   if (!Number.isSafeInteger(limit) || limit < 1) {
     throw new Error("record page limit must be a positive integer");
   }
 }
 
-function parseSequence(value: string): bigint {
+export function parseSequence(value: string): bigint {
   if (!/^[1-9]\d*$/.test(value)) throw new Error(`invalid record sequence "${value}"`);
   return BigInt(value);
 }
