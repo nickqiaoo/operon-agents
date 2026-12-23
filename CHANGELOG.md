@@ -7,6 +7,186 @@ version and are released together, so this file covers all of them.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.48] — 2026-12-23
+
+### Added
+
+- `modelSettings.providerOptions` selects typed pi options by API id for agents, sessions and
+  `config.toml`. Both streaming and completion calls keep common reasoning and token settings
+  when adding native options such as `serviceTier`, `reasoningSummary` and `thinkingDisplay`.
+- `createManagedServer(options)` wires the API and a worker over one set of stores. A distributed
+  deployment must pass a cross-process broadcaster.
+- `harness.ready()` settles once the infrastructure and by-value extension services are up, and
+  rejects with what failed.
+- `session.withdrawSteer(steerId)` takes back a message sent with `steer` or `followUp` that the
+  model has not seen. It returns `false` when it is too late.
+
+- MCP servers can speak protocol version 2026-07-28, through `@modelcontextprotocol/client` 2.6.0. A
+  server's `protocol` is `auto` (default: ask, then fall back), `legacy` or `2026-07-28`. With `auto`
+  a stdio server is started twice, once to ask and once to use; `legacy` starts it once.
+
+### Security
+
+- **Breaking** Which Bash commands run without asking is now an allow list down to their options.
+  It used to list what to refuse, so `env rm -rf x`, `git branch -D main` or `ls 2>file` ran
+  unasked. Anything not recognised in full asks: variables, substitutions, redirections, unknown
+  options, `git -c`, unlisted environment prefixes. So do `git` and `gh` inside a planted bare
+  repository. A local `.git/config` that already names a program to run is still trusted.
+
+### Fixed
+
+- A workflow step whose agent does not finish (a model error, a timeout, a guardrail, a pause for an
+  approval) now fails with that reason. Without a `schema` it returned empty or partial text as a
+  success, which a resumed run then reused; with one it asked for the answer again and reported
+  that `StructuredOutput` was not called.
+- A workflow step with a `schema` keeps its agent's `deferTools` setting instead of falling back
+  to the default.
+- A background task's completion goes to the agent that started it, which waits for it before
+  finishing: up to 10 minutes for a command or MCP call, as long as it takes for an agent or
+  workflow, not at all for a monitor. If that agent is gone, the notice goes to the nearest one
+  still running and says so. It used to go to the root agent only.
+- Resuming a subagent counts toward the concurrency limit, can run in the background, and is
+  refused while that agent is still running.
+- A session whose worker crashes, or whose attempts fail, no longer retries forever. After
+  `maxAttempts` (default 10) in a row its pending inputs settle as `failed` and the turn ends with
+  a `retries_exhausted` error. The next message starts over. Stopping a worker no longer counts
+  as a failure or delays the next one.
+- Resuming a workflow no longer depends on which agent finished first. An unchanged `pipeline()`
+  is a full hit, and editing one item re-runs that item and what follows the pipeline.
+- A tool built with `defineTool` accepts arguments whose intent is clear: `null` for an omitted
+  field, a quoted number or boolean, one value for a list, a list or object as JSON text.
+- A goal's time budget counts the time agents ran for it, not pauses, idle time or closed sessions.
+- A goal's token and time budgets stop a turn at the step that reaches them. They were checked only
+  between turns, so one long turn could spend any amount. What a cancelled, failed or handed-off
+  turn spent now counts too. `Capability` gains `accountUsage`, `accountTurn` is also told about
+  turns that did not complete, and `GoalStore.accountTurn` no longer takes the usage.
+- The limit on auto-mode blocks counts per agent. Parallel subagents no longer add up to a prompt,
+  or reset the count of one that is stuck.
+
+- A failure during model resolution or turn setup now terminates the consumed message.
+  Its caller cannot answer a later prompt's approval request.
+- Managed SSE subscriptions close during handshake, shutdown and pending reads.
+  The SDK sends large sets of parallel answers in batches of up to 50.
+- `session.promptStream()` throws at once when the session is waiting for an answer, as `prompt()`
+  already refused to run.
+- A managed child session stopped by its deadline tells its parent `Deadline exceeded`, no longer
+  `Cancelled`.
+- Code Mode tells the model when its program only defined a function and ran nothing, instead of
+  reporting that it completed with no output.
+- Code Mode's `maxParallel` holds when a finished call and a new one compete for the same place.
+- A subagent whose compaction keeps failing no longer turns compaction off for the whole session,
+  and switching to a model with a smaller window compacts in time.
+- Context overflow is recognised for every provider pi knows, instead of about half of them.
+- A compaction that fails for another reason, such as a rejected key, is not sent again with fewer
+  messages. A history larger than the window can now be compacted: the oldest messages are left out.
+- Clearing old tool results (`micro`) works on a conversation picked up after a pause, and no longer
+  clears recent ones after a full compaction.
+- Token estimates count Chinese, Japanese and Korean text at about its real size, four times the
+  previous estimate, and an image at 1,600 tokens.
+- After a stopped run the note about calls without a result goes at the end of the request. The
+  system prompt stays as it was, so the provider's cache still applies.
+
+### Changed
+
+- **Breaking** In `operon-agents-core`, the `SessionPort` type is renamed `RunSession` and no longer
+  has `store`.
+- **Breaking** `runTurn`, `executeStep`, `runToolCallBatch` and their types are no longer exported
+  from `operon-agents-core/internal`. A turn and a step now belong to the run they are part of; use
+  `Runner`. The unused type `OutputGuardrailMonitorFactory` is gone too.
+- **Breaking** `RunnerConfig.lock` is removed, with `SessionLock`, `MemorySessionLock` and
+  `AcquireLeaseOptions`. `Runner` never renewed the lease it took, so a run longer than its lifetime
+  (30 seconds by default) lost it to the next request. A host that runs one session from several
+  processes must hold its own lease around the run, or use `operon-managed-agents`, which does.
+- **Breaking** `Agent.outputType`, `RunResult.outputParsed`, `RunResult.outputParseError` and the
+  `OutputSchema` type are gone. The schema never reached the model, so nothing made it answer in
+  that shape. For structured output on an OpenAI-style API, pass the provider's own format in
+  `modelSettings.samplingParams` (`text.format` or `response_format`) and parse `output`; on any
+  model, give the agent a tool that takes the answer. A workflow's `agent(prompt, { schema })` is
+  unchanged. `Agent`, `RunResult`, `Harness`, `HarnessSession`, `SessionManager` and
+  `SessionAccess` lose their output type parameter.
+- pi is 1.11.0 (was 1.7.0). Its catalogs gain Claude Opus 5.6 and Sonnet 5.6, GPT-6.3 Astra and
+  Gemini Helium. Its OpenRouter chat-completions image API is now `openrouter-chat-images`;
+  `openrouter-images` names OpenRouter's `/images` endpoint. `providerOptions` accepts
+  `google-interactions`.
+- **Breaking** `maxContextTokens` is optional and no longer defaults to 200,000: the model's own
+  window decides. A session on a model with a 1M window now compacts near 1M. Set it to keep the
+  earlier, cheaper limit.
+- **Breaking** An extension's `tool.call` or `tool.authorize` handler that throws or times out blocks
+  the call; it used to run. At its deadline a handler's `signal` is aborted. Every `run.settled`
+  handler now runs, also after one asked to continue. `CompactionGateContext` and
+  `compaction.before` carry the `address` of the agent being compacted.
+- **Breaking** A response cut off at the output limit is continued, up to three times in a row, and
+  `RunResult.output` joins the pieces. It used to end the run as `completed`. An answer that still
+  does not end is reported as `error` with the partial output. `maxTokens` limits one response.
+- **Breaking** A native hook that times out, cannot connect or replies with nonsense blocks at a
+  blocking event, as a nonzero exit already did. Set `onFailure: "continue"` for the old behaviour.
+  Hooks in the nested settings format still continue by default.
+- **Breaking** Long command output keeps its beginning and its end. Any tool result over 120,000
+  characters is written to a file in full and the model gets both ends and the path.
+  `MCP_MAX_OUTPUT_CHARS` is removed.
+- **Breaking** `WorkLease.reschedule()` takes `"failure"` or `"handoff"`. Custom work tables report
+  `failures` on a lease and count a lapsed lease as one. `retry` means the work was handed back.
+- **Breaking** `DeriveOptions.steer` is removed: every child frame has its own inbox. Goals and
+  workflow journals stored by earlier versions are not picked up.
+- The skill catalog in the context is limited to 16,000 characters. Descriptions shorten first;
+  every name stays. An active goal is stated in full once, then one progress line per turn.
+- `tool.result` events come as soon as a call finishes, no longer when its whole batch has.
+  `ProjectedToolCall.result` holds one until the batch's messages arrive.
+- The compaction summary request repeats the system prompt, tools and settings of the conversation,
+  so the provider reads the history from its cache. A second compaction updates the first summary.
+  `completeWithRetry` takes `responseRetries` to ask again after a response broke off.
+
+- Session and file configuration now validate common `modelSettings` fields and API ids.
+  Move native settings into the matching `providerOptions` entry and transport settings to
+  the model manager's `connection` before reopening sessions with custom top-level fields.
+- **Breaking** Harness session operations now live on `harness.sessions`. Use
+  `sessions.get(id)` for one open instance and `sessions.loaded` for a snapshot.
+  The deprecated Harness methods and Map interface have been removed.
+- **Breaking** Custom Managed stores commit delivery receipts with the batch, implement
+  `settleInputs` and `processedInput`, and publish settled results under the lease.
+  The separate idempotency cache and `acknowledge` fallback have been removed.
+  Remote refreshes are grouped under the optional `work.refreshes` interface.
+  Stores that supply `work.tasks` must implement `deferDelivery`, `deferExpiry`
+  and `cancelRoot`.
+- **Breaking** Replace `resolveSession` with `resolveBindings` and return `SessionBindings` directly.
+  `ResolveBindingsRequest.config` is a read-only snapshot of the effective settings. Move configuration
+  to harness defaults or pass it on create, fork or cold resume. The server preset enforces the owner
+  requirement independently of the resolver.
+- **Breaking** Use `sessions.resume(id, { replaceConfig })` for a full replacement on cold
+  open. Empty options now attach. The server preset requires an owner in the creation types.
+  Use `sessions.for(ownerKey)` for requests and `sessions.loaded` for iteration.
+- **Breaking** `defaultCapabilities(ctx, options)` takes the session context first. What the session
+  decides (`mcp`, `skills`, `hooks`, credentials, isolation) and what the harness shares are read
+  from it, so `session`, `shared`, `mcp`, `skills`, `mcpServers`, `sessionMcpServers` and
+  `ownEnvironment` are no longer options. `workspaceMcp.workDir` is gone too: it is the session's.
+  To build for something else, pass an adjusted copy of `ctx`. A harness that builds this bundle
+  itself now runs the hooks in `config.hooks`. Restrict MCP transports with
+  `config.policy.allowedMcpTransports`.
+- **Breaking** `SessionCapabilityContext` drops `ownEnvironment`, `mcpCredentials` and
+  `strictIsolation`; read `bindings` and `policy`. `isolatedFromProcess(ctx)` says whether the
+  session may use what the process shares.
+- **Breaking** A tool moves work to the background through `ctx.runTask(options)`. This replaces
+  `ctx.detachSignal` and `BackgroundSpawner.runCommandAttached`.
+- **Breaking** `BackgroundManager.requestDetach()` also takes the `executionId` from `tool.detachable`, so
+  a late request cannot move a later call that reuses the tool call id.
+- **Breaking** `Harness.processSharedParts()` is removed; use `harness.ready()`. Leased opens are
+  internal to managed workers.
+- **Breaking** `localHarnessOptions()` refuses `sessionIdleTimeoutMs`, which only
+  `createLocalHarness()` can act on.
+- **Breaking** `createSession` and `forkSession` called from an extension's session half accept only
+  `title` and `config`, and reject any other key instead of ignoring it.
+- **Breaking** `SessionServiceOptions.metadataStore` is required, and `ManagedHarnessOptions` is
+  removed in favour of `createManagedServer`. Use `service.for(ownerKey)` for one owner's view.
+- `RedisClient` no longer needs `del`, `srem`, `hdel` or `zrem`. Postgres and Redis session stores
+  write through one fenced statement or script each.
+- Harness defaults, policy and the effective session configuration are deeply read-only.
+  Session assembly stages settings through listener completion and skips unchanged writes.
+- Permission rules follow the source tool through MCP wire aliases. Session grants are bound
+  to the contract. Existing unversioned MCP grants require fresh approval.
+- Execution usage counts child model calls, including reviews, once across resumes.
+  Tool discovery runs once per request. Disk transcript pages seek by sequence and hydrate
+  only records in the requested page.
+
 ## [0.1.0-alpha.47] — 2026-12-11
 
 ### Added
