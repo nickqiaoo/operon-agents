@@ -194,8 +194,25 @@ export const SkillsConfigSchema = z.union([
 /** `false` turns subagents (and the Agent/Workflow tools) off for the session. */
 export const SubagentsConfigSchema = z.union([
   z.literal(false),
-  z.strictObject({ workflowTool: z.boolean().optional(), maxConcurrent: z.number().int().positive().optional() }),
+  z.strictObject({
+    workflowTool: z.boolean().optional(),
+    maxConcurrent: z.number().int().positive().optional(),
+  }),
 ]);
+
+/**
+ * How instructions that changed since a conversation started reach the model: the date, AGENTS.md
+ * files and `appendSystemPrompt`. The system prompt is the front of every request, so changing it
+ * makes the provider process the whole conversation again instead of reading it from its cache.
+ *
+ * - `append` (default): keep the prompt the conversation started with and say what changed in a
+ *   message. The next compaction, which starts a new prefix anyway, moves the change into the prompt.
+ * - `replace`: change the prompt. The old version is gone, at the price of one uncached request.
+ * - `keep`: keep the old version until the next compaction, and say nothing.
+ */
+export const InstructionUpdatesSchema = z.enum(["append", "replace", "keep"]);
+
+export type InstructionUpdates = z.output<typeof InstructionUpdatesSchema>;
 
 /**
  * What no session configuration can override: the host's statement about every session it opens.
@@ -232,6 +249,7 @@ export const AgentFrameworkConfigSchema = z.object({
   /** Tools sessions never offer by default (see `SessionConfig.disabledTools`). */
   disabledTools: z.array(z.string().min(1)).optional(),
   appendSystemPrompt: z.string().optional(),
+  instructionUpdates: InstructionUpdatesSchema.optional(),
   /** Per-extension session parameters by extension id; `false` skips that extension. */
   extensions: z.record(z.string(), z.unknown()).optional(),
   skills: SkillsConfigSchema.optional(),

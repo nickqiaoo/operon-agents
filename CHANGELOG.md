@@ -7,6 +7,43 @@ version and are released together, so this file covers all of them.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.49] — 2026-12-23
+
+### Added
+
+- `SessionConfig.instructionUpdates` chooses what happens when instructions differ from what a
+  restored conversation started with: `append` (default), `replace` or `keep`.
+
+- `ToolProvider.whyMissing(name)` (optional) says why a tool listed earlier is away for now. The MCP
+  providers implement it.
+
+### Changed
+
+- A conversation keeps the tool definitions it has already sent, stored with the session as the
+  prompt snapshot. When an MCP server drops, reconnects or is not up yet on resume, the request stays
+  the same and its cache holds; a call to one of its tools gets the reason. New tools go at the end.
+  A tool that was removed, disabled or filtered out is dropped at once, and a compaction starts over
+  with the tools as they are. Models that defer tools were not affected.
+- A new version of the framework's own prompt template reaches an existing conversation at its next
+  compaction.
+- Reopening a session no longer changes its system prompt when the date, an AGENTS.md file or
+  `appendSystemPrompt` changed. That made the provider process the whole conversation again. The
+  conversation keeps the prompt it started with, a message tells the model what changed, and the next
+  compaction moves the change into the prompt. Set `instructionUpdates: "replace"` for the old
+  behaviour. A change to the agent itself still applies at once.
+- The request right after a compaction uses the re-read AGENTS.md. It used to reach the prompt only
+  on the next turn.
+- The descriptions of `Agent` and `Workflow` no longer list the agent types. A message does, and later
+  ones say what was added, changed or removed, so a new type no longer invalidates the cache.
+  `workflowPrompt()` takes no arguments.
+
+### Fixed
+
+- An AGENTS.md that cannot be read, such as in a sandbox that does not answer, no longer counts as
+  deleted. The conversation keeps the copy it has.
+- A custom MCP server (`mcpCapability`) that dropped mid-session failed every later run. Its tools are
+  now away until it is back.
+
 ## [0.1.0-alpha.48] — 2026-12-23
 
 ### Added

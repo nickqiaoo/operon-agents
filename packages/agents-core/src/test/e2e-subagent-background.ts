@@ -33,7 +33,8 @@ async function setup(options: { child: Reply; main: Reply; commandWaitMs?: numbe
   const dir = mkdtempSync(join(tmpdir(), "e2e-subagent-background-"));
   const faux = registerFauxProvider();
   faux.setResponses(Array.from({ length: 30 }, () => (context: { messages: readonly Message[] }) => {
-    const messages = context.messages.filter((m) => (m as { role: string }).role !== "system");
+    // The list of agent types follows the first prompt. The scripts go by what was asked.
+    const messages = context.messages.filter((m) => (m as { role: string }).role !== "system" && !text(m).includes("Available agent types"));
     return (text(messages[0]).includes("CHILD") ? options.child : options.main)(messages);
   }) as never);
   const model = faux.getChatModel()!;

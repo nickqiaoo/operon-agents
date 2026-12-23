@@ -29,6 +29,8 @@ export {
   SESSION_THINKING_KEY,
   SESSION_USAGE_KEY,
   SESSION_ENVIRONMENTS_KEY,
+  promptContentKey,
+  promptSnapshotKey,
 } from "./store.ts";
 export { CheckpointingSessionStore } from "./checkpointing-store.ts";
 export { SessionBusyError } from "./lock.ts";

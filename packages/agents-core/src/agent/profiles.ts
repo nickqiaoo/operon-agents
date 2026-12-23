@@ -46,6 +46,15 @@ export type RawSubagentProfile = z.infer<typeof SubagentRefSchema>;
 
 export type SystemPromptRenderer = (context: SystemPromptContext) => string;
 
+/** The renderers of the profiles that ship with the framework. A host's edited copy has another one. */
+const builtinRenderers = new WeakSet<SystemPromptRenderer>();
+
+/** @internal */
+export function markBuiltinProfiles(profiles: Record<string, ResolvedAgentProfile>): Record<string, ResolvedAgentProfile> {
+  for (const profile of Object.values(profiles)) builtinRenderers.add(profile.systemPrompt);
+  return profiles;
+}
+
 /** A profile with `extends` merged and its system prompt exposed as a context-driven renderer. */
 export interface ResolvedAgentProfile {
   name: string;
@@ -236,11 +245,9 @@ export async function buildAgentFromProfile<TContext = unknown>(
       if (runContext.resolveSystemPromptContext === undefined) {
         throw new Error(`profile agent "${profile.name}" requires a runtime Session to render its system prompt`);
       }
-      const context = await runContext.resolveSystemPromptContext();
-      return profile.systemPrompt({
-        ...context,
-        ...(roleAdditional !== undefined ? { roleAdditional } : {}),
-      });
+      const builtin = builtinRenderers.has(profile.systemPrompt) ? profile.name : undefined;
+      const context = await runContext.resolveSystemPromptContext({ roleAdditional, ...(builtin !== undefined ? { builtin } : {}) });
+      return profile.systemPrompt("roleAdditional" in context ? context : { ...context, roleAdditional });
     },
     model,
     tools: toolset,

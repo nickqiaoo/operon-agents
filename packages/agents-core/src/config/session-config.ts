@@ -29,6 +29,7 @@ import {
   PermissionRuleConfigSchema,
   type SessionPolicy,
   SkillsConfigSchema,
+  InstructionUpdatesSchema,
   SubagentsConfigSchema,
   parseConfig,
 } from "./schema.ts";
@@ -75,7 +76,12 @@ export const SessionConfigSchema = z.strictObject({
    *  tool is left out of every request and cannot be called, from a program either; the permission
    *  mode does not bring it back. Applies to the session's subagents too. */
   disabledTools: z.array(z.string().min(1)).optional(),
+  /** Text at the end of the default agent's system prompt. A session's own replaces the harness
+   *  default, which is never stored with a session: each open runs on the current one. An empty
+   *  string leaves the default out. */
   appendSystemPrompt: z.string().optional(),
+  /** What a restored conversation does when its instructions are no longer what it started with. */
+  instructionUpdates: InstructionUpdatesSchema.optional(),
   mcp: SessionMcpConfigSchema.optional(),
   skills: SkillsConfigSchema.optional(),
   hooks: HooksConfigSchema.optional(),
@@ -228,6 +234,7 @@ export function normalizeHarnessConfig(raw: unknown): HarnessConfig {
     tools: file.tools,
     disabledTools: file.disabledTools,
     appendSystemPrompt: file.appendSystemPrompt,
+    instructionUpdates: file.instructionUpdates,
     thinking: thinkingLevelOf(file.thinking),
     mcp: Object.keys(file.mcpServers).length > 0 ? { servers: file.mcpServers } : undefined,
     skills: file.skills,

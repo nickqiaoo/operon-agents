@@ -38,6 +38,9 @@ export interface InjectionOrigin {
   readonly injectorId?: string;
   /** The emitted form/state (e.g. "full", "sparse", "todo_reminder"). */
   readonly variant: string;
+  /** On a note about instructions or agent types: a digest of each part it gives, `null` for a
+   *  removed one. Says what the model was last told. */
+  readonly digests?: Readonly<Record<string, string | null>>;
 }
 
 export interface BackgroundTaskOrigin {

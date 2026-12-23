@@ -158,8 +158,7 @@ export function buildAgentTool<TContext>(
     "",
     backgroundNote,
     "",
-    "Available agent types (pass via subagent_type):",
-    ...spawner.available.map((a) => `- ${a.name}${a.description ? `: ${a.description}` : ""}`),
+    "The available agent types (pass via subagent_type) are listed in system reminders in this conversation.",
   ].join("\n");
 
   const input = z.preprocess(

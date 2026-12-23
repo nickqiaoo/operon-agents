@@ -172,6 +172,7 @@ async function connect<C>(args: AssembleArgs<C>, host: AssemblyHost<C>, setup: S
     environmentName: bindings.environmentName,
     subagentEnvironmentAccess: bindings.subagentEnvironmentAccess,
     readProjectInstructions: !strict && (readLocal === undefined || ((frame, path, read) => frame === environment ? readLocal(path, read) : read())),
+    instructionUpdates: setup.effective.instructionUpdates,
     preloadedLog: log,
     preloadedSettings: settings,
     // A fresh session has an empty log; anything else is a reopen. Telemetry is the only reader.

@@ -31,6 +31,7 @@ export {
   loadHarnessConfig,
 } from "./session-config.ts";
 export type { HarnessConfig, SessionConfig, SessionMcpConfig, SessionPermissionConfig, SessionLimits } from "./session-config.ts";
+export type { InstructionUpdates } from "./schema.ts";
 export { SessionPolicySchema, SkillsConfigSchema, SubagentsConfigSchema } from "./schema.ts";
 export type { SessionPolicy, SkillsConfig, SubagentsConfig } from "./schema.ts";
 

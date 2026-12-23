@@ -206,7 +206,7 @@ export function buildWorkflowTool<TContext>(
     name: "Workflow",
     description: executor
       ? "Run an inline deterministic workflow. Use agent(prompt, {agentType}) for a text result. Each step runs in a separate session. Only inline script, args, tokenBudget and resumeFromRunId are supported."
-      : workflowPrompt(spawner.available.map((a) => a.name)),
+      : workflowPrompt(),
     parameters: executor ? input.omit({ scriptPath: true, name: true, run_in_background: true }).strict() : input,
     resolve: (args: z.infer<typeof input>) => ({
       approvalRule: "Workflow",

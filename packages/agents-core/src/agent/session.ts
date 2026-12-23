@@ -60,7 +60,9 @@ import { CapabilityData } from "../capabilities/capability-data.ts";
 import { DurableStateWriter } from "./durable-state.ts";
 import { SteerBus, type SteerContent, type SteerOptions, type SteerOrigin, type SteerReceipt } from "../conversation/steer.ts";
 import type { Capability, CapabilityDiagnostic, SessionControls } from "../capabilities/capability.ts";
-import { type ProjectInstructions, SystemPromptContextCache, type SystemPromptContext } from "./instruction-context.ts";
+import { type ProjectInstructions, type SessionPromptContext, SystemPromptContextCache } from "./instruction-context.ts";
+import type { InstructionUpdates } from "../config/schema.ts";
+import { PromptSnapshots } from "./prompt-snapshot.ts";
 import type { GoalStore } from "../capabilities/goal/goal-store.ts";
 import type { PlanMode } from "../capabilities/plan/plan-mode.ts";
 import type { TodoStore } from "../capabilities/todo/todo-store.ts";
@@ -135,6 +137,8 @@ export function newSessionId(): string {
 export interface SessionOpenOptions {
   /** Allow profile prompts to discover AGENTS.md in the frame environment. Disabled for fileless hosts. */
   readonly readProjectInstructions?: ProjectInstructions;
+  /** What to do when instructions differ from what this conversation started with. Default `append`. */
+  readonly instructionUpdates?: InstructionUpdates;
   readonly capabilities?: readonly Capability[];
   /**
    * This session's id. Defaults to a fresh one.
@@ -319,7 +323,10 @@ export interface RunSession {
    *  capability's manager, or the session's in-memory fallback) — all the kernel's `Workflow`
    *  tool needs; the manager itself stays behind `session.workflow`. */
   newWorkflowJournal(runId: string, parentToolCallId?: string): WorkflowJournal;
-  resolveSystemPromptContext(environment: Environment): Promise<SystemPromptContext>;
+  resolveSystemPromptContext(environment: Environment): Promise<SessionPromptContext>;
+  readonly instructionUpdates: InstructionUpdates;
+  /** What the requests of each conversation start with. */
+  readonly promptSnapshots: PromptSnapshots;
   /** The environment status note `address` has not seen yet (multi-environment sessions). */
   takeEnvironmentNotice?(address: string): string | undefined;
   recordContextBreakdown(breakdown: ContextBreakdown): void;
@@ -394,6 +401,8 @@ export class Session implements RunSession {
   // Runtime prompt data is live-Session state, not Agent state: environment identity + cwd isolate
   // root/subagent/worktree frames, and the date stays fixed for the Session's lifetime.
   private readonly systemPromptContexts: SystemPromptContextCache;
+  readonly promptSnapshots: PromptSnapshots;
+  readonly instructionUpdates: InstructionUpdates;
   // Live in-memory conversation context per address, kept across turns so a long-lived session
   // appends instead of replaying the whole log each turn. Invalidated when the log is rewritten.
   private readonly liveContexts = new Map<string, ConversationContext>();
@@ -449,6 +458,7 @@ export class Session implements RunSession {
     this.signal = signal;
     this.ownController = ownController;
     this.systemPromptContexts = new SystemPromptContextCache(new Date(), opts.readProjectInstructions);
+    this.instructionUpdates = opts.instructionUpdates ?? "append";
     this.environmentTable = environments;
     this.environment = environments.root.environment;
     this.sandboxTtlMs = opts.sandboxTtlMs ?? 600_000;
@@ -459,6 +469,7 @@ export class Session implements RunSession {
     // checkpointing wrapper, so every history checkpoint carries the shard's lifecycle — it sees
     // the lifecycle records the publisher journals, too.
     this.store = this.eventPublisher.store;
+    this.promptSnapshots = new PromptSnapshots(this.store);
     this.checkpointing = checkpointing;
     this.events = this.eventPublisher;
     this.tracing = opts.tracing;
@@ -1395,7 +1406,7 @@ export class Session implements RunSession {
   }
 
   /** Resolve environment + AGENTS.md for the active runtime frame, cached for this Session. */
-  resolveSystemPromptContext(environment: Environment): Promise<SystemPromptContext> {
+  resolveSystemPromptContext(environment: Environment): Promise<SessionPromptContext> {
     return this.systemPromptContexts.resolve(environment, this.compactionView?.revision ?? 0);
   }
 

@@ -13,8 +13,13 @@ export interface AgentRunContext<TContext = unknown> {
   readonly context?: TContext;
   /** Environment of the current runtime frame (root/subagent/worktree), never captured by Agent. */
   readonly environment?: Environment;
-  /** Lazily resolves Session-cached environment + AGENTS.md data for this runtime frame. */
-  readonly resolveSystemPromptContext?: () => Promise<SystemPromptContext>;
+  /**
+   * Lazily resolves Session-cached environment + AGENTS.md data for this runtime frame. What it
+   * returns may be the version this conversation started with (see `InstructionUpdates`). Pass the
+   * agent's own additions to have them treated the same way: they come back as `roleAdditional`.
+   * `builtin` names the framework's own template, when that is what will be rendered.
+   */
+  readonly resolveSystemPromptContext?: (own?: { readonly roleAdditional?: string; readonly builtin?: string }) => Promise<SystemPromptContext>;
 }
 
 export interface AgentGuardrails<TContext = unknown> {
