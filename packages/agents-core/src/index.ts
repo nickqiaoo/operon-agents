@@ -21,8 +21,9 @@ export type {
   AssistantMessageEventStream,
 } from "./protocol/index.ts";
 export * from "./llm/index.ts";
+export { addUsage, emptyUsage, subtractUsage } from "./llm/usage.ts";
 export * from "./tool/index.ts";
-export * from "./loop/index.ts";
+export * from "./conversation/index.ts";
 export * from "./permission/index.ts";
 export * from "./events/index.ts";
 export * from "./store/index.ts";
@@ -65,7 +66,8 @@ export type {
 } from "./plugins/index.ts";
 // The per-workspace MCP capability, exposed so `defaultCapabilities` can build it from
 // workspace + plugin servers (it lives under the ./mcp subtree, not the main capabilities barrel).
-export { mcpServersCapability, createMcpServers, assertMcpTransportsPermitted, McpOAuthService, JsonFileStore, MemoryMcpCredentialStore, McpTransportNotPermittedError } from "./mcp/index.ts";
+export type { McpSessionService, McpRuntimeOptions, McpEventOccurrence, McpClient, McpSubscription, McpTaskSnapshot } from "./mcp/index.ts";
+export { mcpServersCapability, createMcpServers, composeMcpServers, mcpConfigFingerprint, assertMcpTransportsPermitted, McpOAuthService, JsonFileStore, MemoryMcpCredentialStore, McpTransportNotPermittedError } from "./mcp/index.ts";
 export type { McpServersCapabilityOptions, McpToolCallOptions, McpOAuthServiceOptions, McpCredentialStore, McpTransportKind, McpServersHandle, McpServerView, McpCredential, McpCredentialProvider, McpCredentialRequest } from "./mcp/index.ts";
 
 export type { CommandResult } from "./commands/index.ts";

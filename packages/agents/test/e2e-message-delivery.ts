@@ -62,7 +62,7 @@ async function holdableSession(answers: readonly string[], agentOf?: (model: Ret
     extensions: [gating],
     config: { defaults: { ...faux.harnessModel().config.defaults } }
   });
-  const session = await harness.createSession(agentOf !== undefined ? { bindings: { agent: agentOf(faux.getChatModel()) } } : {});
+  const session = await harness.sessions.create(agentOf !== undefined ? { bindings: { agent: agentOf(faux.getChatModel()) } } : {});
   const events: AgentEvent[] = [];
   session.onEvent((event) => void events.push(event));
   const hold = (): { entered: Promise<void>; release: () => void } => {
@@ -136,7 +136,7 @@ async function refusalsAreTyped(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "manual" } } }
   });
-  const paused = await harness.createSession();
+  const paused = await harness.sessions.create();
   const result = await paused.prompt("run it");
   check("interrupted: the run stopped for approval", result.status === "interrupted");
   check("interrupted: steer refuses", throwsAs(SessionInterruptedError.name, () => paused.steer("x")));
@@ -185,6 +185,44 @@ async function cancelDropsWhatTheUserQueued(): Promise<void> {
   await finish();
 }
 
+async function withdrawTakesBackOneMessage(): Promise<void> {
+  const { session, events, hold, said, finish } = await holdableSession(["answer to A", "answer to the steer", "answer to the follow-up"]);
+  const gate = hold();
+  const running = session.prompt("A");
+  await gate.entered;
+  const dropped = [session.steer("dropped steer"), session.followUp("dropped follow-up")];
+  const kept = session.steer("kept steer");
+  session.followUp("kept follow-up");
+  check("withdraw: a queued steer and follow-up can be taken back", dropped.every((receipt) => session.withdrawSteer(receipt.steerId)));
+  check("withdraw: only once", !session.withdrawSteer(dropped[0]!.steerId));
+  gate.release();
+  await running;
+  await until(() => said("assistant").includes("answer to the follow-up"));
+  const users = said("user").join("\n");
+  check("withdraw: the model never sees them", !users.includes("dropped") && users.includes("kept steer") && users.includes("kept follow-up"));
+  check("withdraw: each is closed", events.filter((event) => event.type === "steer.discarded" && event.reason === "withdrawn").length === 2);
+  check("withdraw: a message the model has seen stays", !session.withdrawSteer(kept.steerId));
+  await finish();
+}
+
+/** Nothing may be withdrawn from under a run that exists only to read it. */
+async function withdrawLeavesAWakeRunItsInput(): Promise<void> {
+  const { session, hold, said, finish } = await holdableSession(["1", "2", "3", "4"]);
+  const idle = session.followUp("starts a run");
+  check("withdraw: too late once it starts a run", !session.withdrawSteer(idle.steerId));
+  await until(() => said("assistant").length === 1);
+  const gate = hold();
+  const running = session.prompt("A");
+  await gate.entered;
+  const ahead = session.followUp("ahead of B");
+  const queued = session.prompt("B");
+  check("withdraw: too late once a prompt waits behind it", !session.withdrawSteer(ahead.steerId));
+  gate.release();
+  await Promise.all([running, queued]);
+  check("withdraw: every run had something to read", said("assistant").length === 4 && said("user").some((text) => text.includes("ahead of B")));
+  await finish();
+}
+
 async function harnessDefaultsAndConflicts(): Promise<void> {
   const faux = registerFauxProvider();
   const model = faux.getChatModel()!;
@@ -194,9 +232,9 @@ async function harnessDefaultsAndConflicts(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults } }
   });
-  const session = await plain.createSession();
+  const session = await plain.sessions.create();
   check("permission: defaults to workspace", session.permissionMode === "workspace");
-  check("agent conflict: a session's agent refuses its default-agent options", await plain.createSession({
+  check("agent conflict: a session's agent refuses its default-agent options", await plain.sessions.create({
     bindings: { agent: agent, tools: tools }
   }).then(() => false, (error: Error) => error instanceof HarnessConfigError && error.message.includes("tools")));
   check("agent conflict: a harness's agent refuses them at construction", throwsAs(HarnessConfigError.name, () => createHarness({
@@ -209,7 +247,7 @@ async function harnessDefaultsAndConflicts(): Promise<void> {
     config: { defaults: { ...faux.harnessModel().config.defaults, agent: "default" } },
     registry: { agents: { default: agent } }
   });
-  check("agent conflict: a harness's agent refuses them on a session", await withAgent.createSession({
+  check("agent conflict: a harness's agent refuses them on a session", await withAgent.sessions.create({
     config: { modelSettings: { maxTokens: 10 } }
   }).then(() => false, (error: Error) => error instanceof HarnessConfigError));
   await session.close();
@@ -224,6 +262,8 @@ await arrivalOrderHolds();
 await refusalsAreTyped();
 await guardrailsCoverQueuedMessages();
 await cancelDropsWhatTheUserQueued();
+await withdrawTakesBackOneMessage();
+await withdrawLeavesAWakeRunItsInput();
 await harnessDefaultsAndConflicts();
 
 const failed = checks.filter(([, ok]) => !ok).length;

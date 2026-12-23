@@ -69,7 +69,7 @@ async function main(): Promise<void> {
     infrastructure: () => ({ sessionRepository: new DiskSessionRepository(home) }),
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    const s1 = await h1.createSession();
+    const s1 = await h1.sessions.create();
     s1.setModel(model); // real consumers (e.g. operon) set the session model; subagents inherit it
     await s1.prompt("hello");
     const tools1 = offered[0] ?? [];
@@ -93,7 +93,7 @@ async function main(): Promise<void> {
     infrastructure: () => ({ sessionRepository: new DiskSessionRepository(home) }),
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    const s2 = await h2.createSession();
+    const s2 = await h2.sessions.create();
     s2.setModel(model); // so the modelless builtin coder profile inherits the session model
     const r2 = await s2.prompt("run the demo workflow");
     check("workflow run completes through the harness", r2.status === "completed", r2.status);
@@ -114,7 +114,7 @@ async function main(): Promise<void> {
     infrastructure: () => ({ sessionRepository: new DiskSessionRepository(home) }),
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" }, subagents: false } }
   });
-    const s3 = await h3.createSession();
+    const s3 = await h3.sessions.create();
     s3.setModel(model);
     await s3.prompt("hello");
     const tools3 = offered[0] ?? [];
@@ -133,7 +133,7 @@ async function main(): Promise<void> {
     infrastructure: () => ({ sessionRepository: new DiskSessionRepository(home) }),
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" }, subagents: { workflowTool: false } } }
   });
-    const s4 = await h4.createSession();
+    const s4 = await h4.sessions.create();
     s4.setModel(model);
     await s4.prompt("hello");
     const tools4 = offered[0] ?? [];

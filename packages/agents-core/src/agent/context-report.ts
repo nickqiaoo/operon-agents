@@ -9,10 +9,13 @@
  * Before any usage is available (or after history replacement), the total is estimated too.
  */
 import type { ChatModel } from "../llm/define-model.ts";
+import type { LlmRequest } from "../llm/model.ts";
+import type { ConversationContext } from "../conversation/context.ts";
 import type { Message } from "../protocol/index.ts";
 import type { Tool } from "../tool/types.ts";
-import { estimateTokens, estimateTokensForMessages } from "../capabilities/compaction/tokens.ts";
-import { isMcpToolName } from "../mcp/tool-naming.ts";
+import { estimateTokens, estimateTokensForMessages } from "../llm/tokens.ts";
+import { isMcpToolName } from "../tool/mcp-naming.ts";
+import type { RunState } from "./runner.ts";
 
 /** Estimated attribution of occupancy; normalised to the provider total when available. */
 export interface ContextSlice {
@@ -143,4 +146,60 @@ export function computeContextBreakdown(input: ComputeContextBreakdownInput): Co
     free: slice(free),
     capturedAt: input.capturedAt,
   };
+}
+
+/** Keeps the session's breakdown current through one turn. */
+export class ContextReporter<TContext> {
+  /** Estimated tokens each turn-boundary injector added, to tell them from the conversation. */
+  injectionTokens: ReadonlyMap<string, number> = new Map();
+  private readonly state: RunState<TContext>;
+  private readonly context: ConversationContext;
+  private readonly model: ChatModel;
+  private last: Pick<ComputeContextBreakdownInput, "system" | "tools" | "messages"> | undefined;
+  private measured = false;
+
+  constructor(state: RunState<TContext>, context: ConversationContext, model: ChatModel) {
+    this.state = state;
+    this.context = context;
+    this.model = model;
+  }
+
+  /** Takes the request as it goes to the model, after compaction and every hook. */
+  requestPrepared(request: LlmRequest): void {
+    this.measured = false;
+    this.last = {
+      system: request.systemPrompt,
+      tools: (request.tools ?? []).map((schema) => ({ schema })),
+      messages: [...request.messages],
+    };
+    this.record(this.last);
+  }
+
+  responseReceived(): void {
+    this.measured = this.observed() !== undefined;
+    if (this.last) this.record(this.last);
+  }
+
+  /** A compaction after the last response leaves what was measured for it out of date. */
+  turnEnded(): void {
+    if (this.measured && this.observed() === undefined && this.last) {
+      this.record({ ...this.last, messages: this.context.messages });
+    }
+  }
+
+  private observed(): number | undefined {
+    return this.context.observedInputTokens(this.model);
+  }
+
+  private record(request: Pick<ComputeContextBreakdownInput, "system" | "tools" | "messages">): void {
+    const { session } = this.state.run;
+    session.recordContextBreakdown(computeContextBreakdown({
+      model: this.model,
+      ...request,
+      injectionTokens: this.injectionTokens,
+      observedInputTokens: this.observed(),
+      compactBufferTokens: session.compactionView?.reservedContextTokens ?? 0,
+      capturedAt: Date.now(),
+    }));
+  }
 }

@@ -6,8 +6,8 @@
  */
 import { z } from "zod";
 import type { AgentEventBody } from "../events/events.ts";
-import { runCalls, type ToolCallStepContext } from "../loop/tool-call.ts";
-import type { LoopHooks } from "../loop/types.ts";
+import { runCalls, type ToolCallStepContext } from "../tool/execution/tool-call.ts";
+import type { LoopHooks } from "../conversation/types.ts";
 import { ToolAccesses } from "../tool/access.ts";
 import { defineTool } from "../tool/define.ts";
 import { NullEnvironment } from "../tool/environment-null.ts";
@@ -83,14 +83,16 @@ async function main(): Promise<void> {
   const run = async (calls: Array<{ name: string; args?: Record<string, unknown> }>, hooks?: Partial<LoopHooks>) => {
     const events: AgentEventBody[] = [];
     const step: ToolCallStepContext = {
-      turnId: "t1",
+      input: {
+        turnId: "t1",
+        signal: new AbortController().signal,
+        model: faux.getChatModel(),
+        environment: new NullEnvironment(),
+        hooks: hooks as LoopHooks | undefined,
+        dispatchEvent: (event) => events.push(event),
+      },
       stepNumber: 1,
-      signal: new AbortController().signal,
-      model: faux.getChatModel(),
-      environment: new NullEnvironment(),
       tools,
-      hooks: hooks as LoopHooks | undefined,
-      dispatchEvent: (event) => events.push(event),
     };
     const batch = await runCalls(step, [{ type: "toolCall", id: "call_1", name: "Outer", arguments: { calls } }]);
     return { batch, events, result: batch.results[0] };
@@ -105,11 +107,13 @@ async function main(): Promise<void> {
       execute: () => "ran",
     });
     const step: ToolCallStepContext = {
-      turnId: "t1",
+      input: {
+        turnId: "t1",
+        signal: new AbortController().signal,
+        model: faux.getChatModel(),
+        environment: new NullEnvironment(),
+      },
       stepNumber: 1,
-      signal: new AbortController().signal,
-      model: faux.getChatModel(),
-      environment: new NullEnvironment(),
       tools: new Map([["Strict", strict]]),
     };
     const batch = await runCalls(step, [{ type: "toolCall", id: "call_bad", name: "Strict", arguments: { count: "1", either: "x" } }]);
@@ -187,22 +191,24 @@ async function main(): Promise<void> {
     withReporter.set("Reporter", reporter);
     const runReporter = async (approval?: "approved" | "rejected") => {
       const step: ToolCallStepContext = {
-        turnId: "t2",
-        stepNumber: 1,
-        signal: new AbortController().signal,
-        model: faux.getChatModel(),
-        environment: new NullEnvironment(),
-        tools: withReporter,
-        answers,
-        hooks: {
-          // Mirrors buildAuthorizer: an answer on file wins; otherwise Inner needs an approval nobody can give.
-          authorizeToolExecution: async (ctx) => {
-            const answer = answers[ctx.toolCall.id];
-            if (answer !== undefined) return answer.decision === "approved" ? undefined : { block: true, reason: "rejected by the user" };
-            if (ctx.toolCall.name !== "Inner") return undefined;
-            return { interrupt: { kind: "approval", toolCallId: ctx.toolCall.id, toolName: "Inner", approvalRule: "Inner", policyName: "fallback-ask", display: { title: "run Inner" } } };
+        input: {
+          turnId: "t2",
+          signal: new AbortController().signal,
+          model: faux.getChatModel(),
+          environment: new NullEnvironment(),
+          answers,
+          hooks: {
+            // Mirrors buildAuthorizer: an answer on file wins; otherwise Inner needs an approval nobody can give.
+            authorizeToolExecution: async (ctx) => {
+              const answer = answers[ctx.toolCall.id];
+              if (answer !== undefined) return answer.decision === "approved" ? undefined : { block: true, reason: "rejected by the user" };
+              if (ctx.toolCall.name !== "Inner") return undefined;
+              return { interrupt: { kind: "approval", toolCallId: ctx.toolCall.id, toolName: "Inner", approvalRule: "Inner", policyName: "fallback-ask", display: { title: "run Inner" } } };
+            },
           },
         },
+        stepNumber: 1,
+        tools: withReporter,
       };
       const batch = await runCalls(step, [{ type: "toolCall", id: "call_9", name: "Reporter", arguments: approval ? { approval } : {} }]);
       return JSON.parse(text(batch.results[0]!)) as { text: string; isError: boolean; interrupt: { toolCallId: string; toolName: string; approvalRule: string; policyName?: string; display?: unknown } | null };

@@ -166,7 +166,7 @@ async function testFinalStepSteerStaysInTurn(environment: LocalEnvironment): Pro
   });
 
   // The regression: a user steer that lands DURING the terminal step must be answered in the
-  // same turn (runTurn re-drains before breaking), NOT bounced to a fresh turn like a follow-up.
+  // same turn (AgentTurn drains again before stopping), NOT bounced to a fresh turn like a follow-up.
   const cap = oneShotAfterStepCapability({ kind: "user" }, "late steer: one more thing");
   const runner = testRunner({ environment, events, capabilities: [cap], permission: { mode: "yolo" }, maxTurns: 10 });
   const result = await runner.run(agent, "go");

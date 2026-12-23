@@ -45,7 +45,7 @@ type Faux = ReturnType<typeof registerFauxProvider>;
 /** Form a team, spawn a teammate, message it — identical on both channels. */
 async function exercise(harness: Harness, faux: Faux, label: string) {
   let leadTools: string[] = [];
-  const lead = await harness.createSession();
+  const lead = await harness.sessions.create();
   faux.setResponses([
     (context) => {
       leadTools = offeredToolNames(context);
@@ -66,7 +66,7 @@ async function exercise(harness: Harness, faux: Faux, label: string) {
   check(`${label}: the lead joined the roster by creating the team`, roster.some((r) => r.agentId === lead.id));
   const dba = roster.find((r) => r.name === "dba");
   check(`${label}: the teammate is a real session the harness half spawned`, dba?.kind === "session" && dba.sessionId !== undefined && dba.sessionId !== "dba");
-  const member = dba?.sessionId !== undefined ? harness.getSession(dba.sessionId) : undefined;
+  const member = dba?.sessionId !== undefined ? harness.sessions.get(dba.sessionId) : undefined;
   const memberSaw: string[] = [];
   member?.onEvent((event) => {
     if (event.type === "message.appended") memberSaw.push(JSON.stringify(event));

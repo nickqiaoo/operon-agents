@@ -4,8 +4,7 @@ import { testRunner, openTestSession } from "./faux.ts";
  *
  *  A. tool calls and their results replay into the next request
  *  B. a durable interrupt raised in one request resumes in another, re-running nothing
- *  C. two concurrent requests for one session fork their views when no lock is configured
- *  D. the same race with `RunnerConfig.lock` — the loser is rejected, not admitted
+ *  C. two concurrent requests for one session fork their views: exclusion is the host's job
  *
  * See `e2e-stateless-server.ts` for the basic shape this builds on.
  */
@@ -17,7 +16,6 @@ import { z } from "zod";
 import {
   defineAgent,
   defineTool,
-  MemorySessionLock,
   filesystemTools,
   getInterruptionState,
   DiskSessionRepository,
@@ -143,15 +141,12 @@ async function interruptAcrossRequests(): Promise<void> {
 
 // ── C. two concurrent requests, same session id ──────────────────────────────────
 /**
- * Without a lock this forks, and that is not a bug in the store — `withRunLock` guards ONE
+ * This forks, and that is not a bug in the store — `withRunLock` guards ONE
  * Session object, and per-request Runners each build their own, so both runs proceed and each
  * replays history from before the other's write. Nothing is lost; the two views simply diverge.
- *
- * `RunnerConfig.lock` is the fix, and this covers both halves: the fork is still what happens
- * when no lock is configured (so the default path is pinned, not accidentally changed), and a
- * lock turns the loser into a `SessionBusyError` instead.
+ * A host that can receive both must own the session id itself (managed workers claim a lease).
  */
-async function concurrentRequestsForkWithoutALock(): Promise<void> {
+async function concurrentRequestsFork(): Promise<void> {
   const id = await newSession();
   const agent = defineAgent({ name: "c", instructions: "x", model });
   faux.setResponses([() => fauxAssistantMessage("seeded", { stopReason: "stop" })]);
@@ -170,7 +165,7 @@ async function concurrentRequestsForkWithoutALock(): Promise<void> {
   ]);
   assert.ok(
     outcomes.every((o) => o.status === "fulfilled"),
-    "C: with no lock configured, both runs are expected to be admitted",
+    "C: both runs are expected to be admitted",
   );
   assert.ok(
     views.every((v) => !(v.includes("concurrent-A") && v.includes("concurrent-B"))),
@@ -183,56 +178,7 @@ async function concurrentRequestsForkWithoutALock(): Promise<void> {
   await reopened!.store.close?.();
   const users = page.data.filter((r) => (r.record as Rec).message?.role === "user").length;
   assert.equal(users, 3, `C: expected all 3 user turns durable, saw ${users}`);
-  console.log("C OK — without a lock, concurrent requests fork the view but lose no writes");
-}
-
-// ── D. the same race, with a lock configured ─────────────────────────────────────
-async function aLockSerializesTheSameRace(): Promise<void> {
-  const id = await newSession();
-  const agent = defineAgent({ name: "d", instructions: "x", model });
-  // One lock instance shared by both "requests" — the single-process stand-in for a lease table.
-  const lock = new MemorySessionLock();
-  const locked = async <T>(fn: (runner: Runner) => Promise<T>): Promise<T> => {
-    const opened = await repository.open(id);
-    if (!opened) throw new Error(`no such session: ${id}`);
-    try {
-      return await fn(testRunner({
-        store: opened.store,
-        environment: new LocalEnvironment(opened.workDir),
-        permission: { mode: "yolo" },
-        lock,
-      }));
-    } finally {
-      await opened.store.close?.();
-    }
-  };
-
-  const views: string[][] = [];
-  const capture = (label: string): FauxResponseStep => (context) => {
-    views.push(context.messages.map((m) => (m.role === "user" ? userText(m) : m.role)));
-    return fauxAssistantMessage(label, { stopReason: "stop" });
-  };
-  faux.setResponses([capture("A"), capture("B")]);
-
-  const outcomes = await Promise.allSettled([
-    locked((runner) => runner.run(agent, "locked-A", { sessionId: id })),
-    locked((runner) => runner.run(agent, "locked-B", { sessionId: id })),
-  ]);
-  const rejected = outcomes.filter((o) => o.status === "rejected");
-  assert.equal(rejected.length, 1, `D: expected exactly one loser, got ${JSON.stringify(outcomes.map((o) => o.status))}`);
-  const reason = (rejected[0] as PromiseRejectedResult).reason as Error;
-  assert.equal(reason.name, "SessionBusyError", `D: loser rejected with ${reason.name}, not SessionBusyError`);
-
-  // Exactly one run reached the model, so no view could fork.
-  assert.equal(views.length, 1, `D: expected one run to reach the model, saw ${views.length}`);
-
-  // And the loser wrote nothing: the log holds only the winner's turn.
-  const reopened = await repository.open(id);
-  const page = await reopened!.store.readRecordPage({ limit: 200 });
-  await reopened!.store.close?.();
-  const users = page.data.filter((r) => (r.record as Rec).message?.role === "user").length;
-  assert.equal(users, 1, `D: expected only the winner's turn durable, saw ${users}`);
-  console.log("D OK — with a lock, the loser gets SessionBusyError and writes nothing");
+  console.log("C OK — concurrent requests fork the view but lose no writes");
 }
 
 interface Rec {
@@ -251,8 +197,7 @@ function userText(m: { readonly content?: unknown }): string {
 
 await toolsAcrossRequests();
 await interruptAcrossRequests();
-await concurrentRequestsForkWithoutALock();
-await aLockSerializesTheSameRace();
+await concurrentRequestsFork();
 
 faux.unregister();
 rmSync(root, { recursive: true, force: true });

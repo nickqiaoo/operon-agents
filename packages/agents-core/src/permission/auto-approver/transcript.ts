@@ -1,3 +1,4 @@
+import { isHumanOrigin, type PromptOrigin } from "../../store/origin.ts";
 import type { AssistantMessage, Message, ToolCall, ToolResultMessage } from "../../protocol/index.ts";
 import type { Tool } from "../../tool/types.ts";
 import type { AutoApprovalEnvironments } from "../types.ts";
@@ -31,7 +32,7 @@ export function projectToolCall(name: string, args: unknown, tool: Tool | undefi
 
 /** Keys the transcript format gives a meaning of its own. A tool that happens to bear one is
  *  printed bracketed, so `{"user": …}` can only ever be a real user turn. */
-const RESERVED_KEYS = new Set(["user", "assistant", "outcome", "id", "meta", "tool_result", "omitted"]);
+const RESERVED_KEYS = new Set(["constraint", "user", "assistant", "outcome", "id", "meta", "tool_result", "omitted"]);
 
 export function transcriptKey(toolName: string): string {
   return RESERVED_KEYS.has(toolName.trim().toLowerCase()) ? `[${toolName}]` : toolName;
@@ -135,6 +136,7 @@ function outcomeOf(message: ToolResultMessage): string {
 /**
  * Build the compact transcript the classifier reads as context, one JSONL line per entry:
  *
+ * - `{"constraint": …}` — a summary can preserve restrictions, never grant permission.
  * - `{"user": …}` — the user's own text.
  * - `{"assistant": …}` — the agent's latest prose before a user message: what a terse "yes" in
  *   that message is replying to. Only prose a user then answered is included; the agent's narration
@@ -151,12 +153,21 @@ export function buildTranscriptText(
   lookup: ToolLookup,
   excludeToolCallId?: string,
   environments?: AutoApprovalEnvironments,
+  originOf?: (message: Message) => PromptOrigin | undefined,
 ): string {
   let out = "";
   let pendingAssistant: string | undefined;
   const emitted = new Set<string>();
   for (const message of messages) {
     if (message.role === "user") {
+      const origin = originOf?.(message);
+      // A standalone caller without an origin provider supplies its own trusted transcript.
+      // With a provider, an unknown source (legacy record, delegated task) cannot authorize.
+      if (originOf && !isHumanOrigin(origin)) {
+        if (origin?.kind === "compaction_summary") out += line({ constraint: userText(message) });
+        pendingAssistant = undefined;
+        continue;
+      }
       const text = userText(message);
       if (text.length === 0) continue;
       if (pendingAssistant !== undefined) out += line({ assistant: clipTail(pendingAssistant, MAX_ASSISTANT_CHARS) });

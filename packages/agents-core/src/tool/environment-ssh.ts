@@ -17,6 +17,7 @@ import { BaseEnvironment, type SpawnedProcess } from "./environment-base.ts";
 import { proxyEnv } from "./shell-env.ts";
 
 const FALLBACK_SFTP_STATUS = {
+  EOF: 1,
   NO_SUCH_FILE: 2,
   PERMISSION_DENIED: 3,
   NO_CONNECTION: 6,
@@ -319,16 +320,25 @@ function sftpOpen(sftp: SFTPWrapper, path: string, flags: OpenMode): Promise<Buf
 
 /** Reads at most `length` bytes starting at `offset` — a genuine windowed read, not a
  *  whole-file transfer that gets sliced afterwards. */
-function sftpReadHandle(sftp: SFTPWrapper, handle: Buffer, offset: number, length: number): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const buf = Buffer.alloc(length);
-    sftp.read(handle, buf, 0, length, offset, (err, bytesRead) => {
-      // EOF before `length` bytes arrives as an error on some servers; an empty read is
-      // the honest answer there, not a failure.
-      if (err) return bytesRead ? resolve(buf.subarray(0, bytesRead)) : resolve(Buffer.alloc(0));
-      resolve(buf.subarray(0, bytesRead));
+async function sftpReadHandle(sftp: SFTPWrapper, handle: Buffer, offset: number, length: number): Promise<Buffer> {
+  const buf = Buffer.alloc(length);
+  let filled = 0;
+  while (filled < length) {
+    const count = await new Promise<number>((resolve, reject) => {
+      sftp.read(handle, buf, filled, length - filled, offset + filled, (err, bytesRead) => {
+        if (err && (err as { code?: unknown }).code !== sftpStatusCode().EOF) {
+          reject(mapSftpError("read", err));
+          return;
+        }
+        resolve(bytesRead ?? 0);
+      });
     });
-  });
+    // SFTP may send short packets before EOF. A reader must not skip the rest
+    // of a command's last window, or turn a failed connection into a clean EOF.
+    if (count === 0) break;
+    filled += count;
+  }
+  return buf.subarray(0, filled);
 }
 
 function sftpClose(sftp: SFTPWrapper, handle: Buffer): Promise<void> {
@@ -396,6 +406,7 @@ async function probeRemoteOsInfo(client: Client): Promise<OsInfo> {
 }
 
 export class SshEnvironment extends BaseEnvironment {
+  readonly fileSystemId?: string;
   readonly name: string;
   readonly osInfo: OsInfo;
   private readonly client: Client;
@@ -406,6 +417,7 @@ export class SshEnvironment extends BaseEnvironment {
   private readonly extraDirs: readonly string[];
 
   private constructor(args: {
+    fileSystemId?: string;
     client: Client;
     sftp: SFTPWrapper;
     home: string;
@@ -416,6 +428,7 @@ export class SshEnvironment extends BaseEnvironment {
     additionalDirs: readonly string[];
   }) {
     super();
+    this.fileSystemId = args.fileSystemId;
     this.client = args.client;
     this.sftp = args.sftp;
     this.home = args.home;
@@ -427,6 +440,7 @@ export class SshEnvironment extends BaseEnvironment {
   }
 
   static fromConnection(args: {
+    fileSystemId?: string;
     client: Client;
     sftp: SFTPWrapper;
     home: string;
@@ -437,6 +451,7 @@ export class SshEnvironment extends BaseEnvironment {
     additionalDirs?: readonly string[];
   }): SshEnvironment {
     return new SshEnvironment({
+      fileSystemId: args.fileSystemId,
       client: args.client,
       sftp: args.sftp,
       home: args.home,
@@ -480,7 +495,11 @@ export class SshEnvironment extends BaseEnvironment {
       }
       const osInfo = await probeRemoteOsInfo(client);
       const injectedEnv = options.forwardProxyEnv === false ? {} : proxyEnv();
-      return new SshEnvironment({ client, sftp, home, cwd, osInfo, name: options.name ?? `ssh:${options.host}`, injectedEnv, additionalDirs: options.additionalDirs ?? [] });
+      return new SshEnvironment({
+        client, sftp, home, cwd, osInfo, name: options.name ?? `ssh:${options.host}`,
+        fileSystemId: JSON.stringify(["ssh", options.host, options.port ?? 22, options.username]),
+        injectedEnv, additionalDirs: options.additionalDirs ?? [],
+      });
     } catch (error) {
       client.end();
       throw error;
@@ -533,6 +552,7 @@ export class SshEnvironment extends BaseEnvironment {
     // Share this connection's client/sftp — only the cwd differs. Never close the
     // clone independently; the connection is owned by whoever opened this environment.
     const clone = SshEnvironment.fromConnection({
+      fileSystemId: this.fileSystemId,
       client: this.client,
       sftp: this.sftp,
       home: this.home,
@@ -562,9 +582,6 @@ export class SshEnvironment extends BaseEnvironment {
     }
   }
 
-  /** Streamed via SFTP + the shared scanner: bounded memory ("read the last 10 lines"
-   *  no longer pulls the whole file into a Buffer), same range/byte-cap semantics as
-   *  LocalEnvironment's streaming path — replaces the whole-file BaseEnvironment composition. */
   async writeBytes(path: string, data: Buffer): Promise<void> {
     await sftpWriteFile(this.sftp, this.resolvePath(path), data);
   }

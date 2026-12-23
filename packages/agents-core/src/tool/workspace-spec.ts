@@ -206,12 +206,6 @@ function requireReader(options: MaterializeOptions, path: string): HostReader {
   return options.hostReader;
 }
 
-function parentOf(environment: Environment, path: string): string {
-  const sep = environment.pathClass() === "win32" ? "\\" : "/";
-  const cut = path.lastIndexOf(sep);
-  return cut <= 0 ? path : path.slice(0, cut);
-}
-
 /**
  * Join and verify the result stays under `root`. Entry paths often come from user config, so
  * `../` escaping the workspace must be refused rather than normalized away silently.

@@ -2,7 +2,7 @@
  * One way to open a session, whichever entry point asks.
  *
  * A session's setup is data (`SessionConfig`) stored with it; the live objects it runs on
- * (`SessionBindings`) are provided again on every open, by the caller or by `resolveSession`. This
+ * (`SessionBindings`) are provided again on every open, by the caller or by `resolveBindings`. This
  * walks the whole contract on one harness: two sessions that see different MCP servers, closed,
  * restored and forked; what a failed open leaves behind (nothing); when a host's wiring runs
  * (before the first run); what a restore may not quietly widen or replace (permission, a sandbox);
@@ -29,9 +29,10 @@ import {
   type ExtensionDefinition,
   type HarnessConfig,
   type SessionConfig,
+  type ResolveBindingsRequest,
   type SessionOpenInfo,
 } from "../src/index.ts";
-import { createMcpServers, defaultCapabilities, MemorySessionRepository, type HarnessInfrastructure, type McpServerConfig } from "../src/advanced.ts";
+import { createMcpServers, defaultCapabilities, MemorySessionRepository, type McpServerConfig } from "../src/advanced.ts";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -66,39 +67,32 @@ async function differentMcpPerSession(): Promise<void> {
   const defaults = (parseSessionConfig({
     mcp: { servers: { docs: { transport: "http", url: "http://docs.example" }, search: { transport: "http", url: "http://search.example" } } },
   }).mcp as { servers: Record<string, McpServerConfig> }).servers;
-  let infrastructure: HarnessInfrastructure = {};
   const harness = createHarness({
     ...faux.harnessModel(),
     infrastructure: async () => {
       const servers = createMcpServers(defaults, { transportFactory: transport("shared_tool", shared) });
       await servers.connect({ sessionId: "" });
-      infrastructure = { mcpServers: servers, mcpServerConfigs: defaults, close: () => servers.shutdown() };
-      return infrastructure;
+      return { mcpServers: servers, mcpServerConfigs: defaults, close: () => servers.shutdown() };
     },
-    sessionCapabilities: (ctx) => defaultCapabilities({
-      shared: infrastructure,
-      ownEnvironment: ctx.ownEnvironment,
-      ...(ctx.config.mcp !== undefined ? { mcp: ctx.config.mcp } : {}),
-      mcpTransportFactory: transport("own_tool", own),
-    }),
+    sessionCapabilities: (ctx) => defaultCapabilities(ctx, { mcpTransportFactory: transport("own_tool", own) }),
     config: { ...{ defaults: { mcp: { servers: defaults } } }, defaults: { ...({ defaults: { mcp: { servers: defaults } } }).defaults, ...faux.harnessModel().config.defaults } }
   });
 
-  const plain = await harness.createSession();
+  const plain = await harness.sessions.create();
   check("mcp: a session that names nothing sees the harness's default set", names(plain) === "docs,search");
   check("mcp: …over the process's connections, not its own", shared.connects === 2 && own.connects === 0);
 
-  const custom = await harness.createSession({
+  const custom = await harness.sessions.create({
     config: { mcp: { servers: { docs: defaults["docs"]!, notes: { transport: "http", url: "http://notes.example" } } } },
   });
   check("mcp: a session that names its servers sees exactly those", names(custom) === "docs,notes");
   check("mcp: the server it shares with the harness is the shared connection", (await custom.mcp!.listTools("docs")).some((tool) => tool.name === "shared_tool"));
   check("mcp: the one it alone names is its own connection", own.connects === 1 && (await custom.mcp!.listTools("notes")).some((tool) => tool.name === "own_tool"));
 
-  const renamed = await harness.createSession({ config: { mcp: { servers: { docs: { transport: "http", url: "http://other-docs.example" } } } } });
+  const renamed = await harness.sessions.create({ config: { mcp: { servers: { docs: { transport: "http", url: "http://other-docs.example" } } } } });
   check("mcp: the same name with another configuration is not the shared server", (await renamed.mcp!.listTools("docs")).some((tool) => tool.name === "own_tool"));
-  const none = await harness.createSession({ config: { mcp: false } });
-  const empty = await harness.createSession({ config: { mcp: { servers: {} } } });
+  const none = await harness.sessions.create({ config: { mcp: false } });
+  const empty = await harness.sessions.create({ config: { mcp: { servers: {} } } });
   check("mcp: `false` and an empty set both mean no servers", names(none) === "" && names(empty) === "");
   check("mcp: one session's choice does not reach another", names(plain) === "docs,search");
 
@@ -107,11 +101,11 @@ async function differentMcpPerSession(): Promise<void> {
   check("close: the session's own connection goes down with it", own.closes === ownBefore + 1);
   check("close: the shared connections stay up for everyone else", shared.closes === 0 && (await plain.mcp!.listTools("docs")).some((tool) => tool.name === "shared_tool"));
 
-  const restored = await harness.resumeSession(custom.id);
+  const restored = await harness.sessions.resume(custom.id);
   check("restore: no options, and the session sees its own set again", restored !== custom && names(restored) === "docs,notes");
-  const fork = await harness.forkSession(custom.id);
+  const fork = await harness.sessions.fork(custom.id);
   check("fork: the setup is copied with the history", names(fork) === "docs,notes");
-  const narrowed = await harness.forkSession(custom.id, { config: { mcp: { servers: { notes: { transport: "http", url: "http://notes.example" } } } } });
+  const narrowed = await harness.sessions.fork(custom.id, { config: { mcp: { servers: { notes: { transport: "http", url: "http://notes.example" } } } } });
   check("fork: a field given replaces the source's", names(narrowed) === "notes");
   await fork.close();
   await narrowed.close();
@@ -130,9 +124,9 @@ async function failedOpenLeavesNothing(): Promise<void> {
   let resolverReleases = 0;
   const harness = createHarness({
     ...faux.harnessModel(),
-    resolveSession: () => {
+    resolveBindings: () => {
       if (failAt === "resolver") throw new Error("resolver refused");
-      return { bindings: { release: () => { resolverReleases += 1; } } };
+      return { release: () => { resolverReleases += 1; } };
     },
     sessionCapabilities: () => {
       if (failAt === "capabilities") throw new Error("capabilities failed");
@@ -140,41 +134,54 @@ async function failedOpenLeavesNothing(): Promise<void> {
     },
     config: { defaults: { ...faux.harnessModel().config.defaults } }
   });
-  harness.onSessionOpened(() => {
+  harness.sessions.onOpened(() => {
     if (failAt === "listener") throw new Error("listener refused");
   });
 
   for (const stage of ["resolver", "capabilities", "listener"] as const) {
     failAt = stage;
     let released = 0;
-    const before = (await harness.listSessions()).length;
+    const before = (await harness.sessions.list()).length;
     const resolverBefore = resolverReleases;
-    const failed = await harness.createSession({ bindings: { release: () => { released += 1; } } }).then(() => undefined, (error: unknown) => error);
+    const failed = await harness.sessions.create({ bindings: { release: () => { released += 1; } } }).then(() => undefined, (error: unknown) => error);
     check(`failure at ${stage}: the open is refused with that error`, failed instanceof Error && failed.message.includes(stage === "capabilities" ? "capabilities failed" : `${stage} refused`));
     check(`failure at ${stage}: the caller's resources are released exactly once`, released === 1);
     check(`failure at ${stage}: what the host resolved is released too`, resolverReleases === resolverBefore + (stage === "resolver" ? 0 : 1));
-    check(`failure at ${stage}: no record and no instance remain`, (await harness.listSessions()).length === before && harness.sessions.size === 0);
+    check(`failure at ${stage}: no record and no instance remain`, (await harness.sessions.list()).length === before && harness.sessions.loaded.size === 0);
   }
 
   failAt = undefined;
   let released = 0;
-  const session = await harness.createSession({ bindings: { release: () => { released += 1; } } });
+  const session = await harness.sessions.create({ bindings: { release: () => { released += 1; } } });
   check("success: nothing is released while the session is open", released === 0);
+  let early = 0;
+  const offered = () => ({ release: () => { early++; } });
+  for (const refused of [
+    () => harness.sessions.create({ id: session.id, bindings: offered() }),
+    () => harness.sessions.resume(session.id, { bindings: offered() }),
+    () => harness.sessions.create({ config: { unknown: true } as never, bindings: offered() }),
+    () => harness.sessions.fork(session.id, { id: session.id, bindings: offered() }),
+    () => harness.sessions.resume("missing", { bindings: offered() }),
+  ]) {
+    const before = early;
+    check("early refusal releases the offered bindings exactly once", await refused().then(() => false, () => true) && early === before + 1);
+  }
+  check("refused bindings never release the live session", released === 0);
   failAt = "listener";
-  const forksBefore = (await harness.listSessions()).length;
-  check("failure on fork: refused", await harness.forkSession(session.id).then(() => false, () => true));
-  check("failure on fork: the copy is removed, the source is untouched", (await harness.listSessions()).length === forksBefore && harness.getSession(session.id) === session);
+  const forksBefore = (await harness.sessions.list()).length;
+  check("failure on fork: refused", await harness.sessions.fork(session.id).then(() => false, () => true));
+  check("failure on fork: the copy is removed, the source is untouched", (await harness.sessions.list()).length === forksBefore && harness.sessions.get(session.id) === session);
   failAt = undefined;
   await session.close();
   await session.close();
   check("close: released exactly once", released === 1);
 
   failAt = "capabilities";
-  check("failure on restore: refused", await harness.resumeSession(session.id).then(() => false, () => true));
-  check("failure on restore: the record stays — it was not this open's to remove", (await harness.listSessions()).some((summary) => summary.id === session.id));
-  check("failure on restore: a setup that could not be assembled does not replace the stored one", await harness.resumeSession(session.id, { config: { limits: { maxTurns: 2 } } }).then(() => false, () => true));
+  check("failure on restore: refused", await harness.sessions.resume(session.id).then(() => false, () => true));
+  check("failure on restore: the record stays — it was not this open's to remove", (await harness.sessions.list()).some((summary) => summary.id === session.id));
+  check("failure on restore: a setup that could not be assembled does not replace the stored one", await harness.sessions.resume(session.id, { replaceConfig: { limits: { maxTurns: 2 } } }).then(() => false, () => true));
   failAt = undefined;
-  const retried = await harness.resumeSession(session.id);
+  const retried = await harness.sessions.resume(session.id);
   check("failure on restore: it can be retried", retried.id === session.id && retried.config.limits?.maxTurns === undefined);
   await harness.close();
   faux.unregister();
@@ -197,9 +204,9 @@ async function wiredBeforeTheFirstRun(): Promise<void> {
   const cleaned: string[] = [];
   let ranBeforeWired = false;
   let visibleBeforeWired = false;
-  harness.onSessionOpened(async (session, info) => {
+  harness.sessions.onOpened(async (session, info) => {
     opened.push({ id: session.id, info });
-    visibleBeforeWired ||= harness.sessions.has(session.id) || harness.getSession(session.id) !== undefined;
+    visibleBeforeWired ||= harness.sessions.loaded.has(session.id) || harness.sessions.get(session.id) !== undefined;
     if (info.operation === "create" && info.origin.kind === "host") {
       // A message accepted while the session is still being wired must wait for the wiring.
       session.followUp("queued during the open");
@@ -212,27 +219,27 @@ async function wiredBeforeTheFirstRun(): Promise<void> {
     return () => { off(); cleaned.push(session.id); };
   });
 
-  const session = await harness.createSession({ ownerKey: "tenant-a" });
+  const session = await harness.sessions.create({ ownerKey: "tenant-a" });
   await new Promise((resolve) => setTimeout(resolve, 0));
   await session.whenIdle();
   check("wiring: an unfinished instance is not public", !visibleBeforeWired);
   check("wiring: no run starts before the open listeners are done", !ranBeforeWired);
   check("wiring: the listener saw the first event of the run that was waiting", events.get(session.id)!.some((event) => event.type === "agent.started"));
 
-  await harness.resumeSession(session.id);
+  await harness.sessions.resume(session.id);
   check("wiring: attaching to a loaded session does not wire it again", opened.length === 1);
 
   const child = await actions!.createSession({ title: "child" });
   const created = opened.find((entry) => entry.id === child.id);
   check("wiring: a session an extension creates is wired like any other", created?.info.origin.kind === "extension" && created.info.origin.extensionId === "probe" && created.info.source?.id === session.id);
-  const childSession = harness.getSession(child.id)!;
+  const childSession = harness.sessions.get(child.id)!;
   check("extension create: it takes its creator's directory and owner", childSession.workDir === session.workDir && childSession.ownerKey === "tenant-a");
   const forked = await actions!.forkSession({ title: "fork" });
   check("wiring: so is one it forks", opened.some((entry) => entry.id === forked.id && entry.info.operation === "fork" && entry.info.origin.kind === "extension"));
 
   await session.close();
   check("wiring: the listener's cleanup runs when that instance closes", cleaned.length === 1 && cleaned[0] === session.id);
-  const reopened = await harness.resumeSession(session.id);
+  const reopened = await harness.sessions.resume(session.id);
   check("wiring: a reopened session is a new instance, wired again", opened.filter((entry) => entry.id === session.id).length === 2 && reopened !== session);
   await harness.close();
   check("wiring: every cleanup ran by the time the harness closed", new Set(cleaned).size === 3 && cleaned.length === 4);
@@ -257,23 +264,23 @@ async function permissionIsNotWidened(): Promise<void> {
       policy: { permission: { allowedModes: ["manual", "workspace"], rules: [pinned] } },
     }).defaults, ...faux.harnessModel().config.defaults } }
   });
-  const session = await harness.createSession({ config: { permission: { mode: "manual" } } });
+  const session = await harness.sessions.create({ config: { permission: { mode: "manual" } } });
   check("permission: the session's mode applies", session.permissionMode === "manual");
   check("permission: overriding the mode keeps the harness's rules", session.config.permission?.rules?.some((rule) => rule.pattern === deny.pattern) === true);
   await session.close();
-  const restored = await harness.resumeSession(session.id);
+  const restored = await harness.sessions.resume(session.id);
   check("permission: a restore with no options keeps the mode it was created with", restored.permissionMode === "manual");
   await restored.setPermissionMode("workspace");
   await restored.close();
-  check("permission: a mode set at runtime is what the next restore uses", (await harness.resumeSession(session.id)).permissionMode === "workspace");
+  check("permission: a mode set at runtime is what the next restore uses", (await harness.sessions.resume(session.id)).permissionMode === "workspace");
 
-  const before = (await harness.listSessions()).length;
-  const refused = await harness.createSession({ config: { permission: { mode: "yolo" } } }).then(() => undefined, (error: unknown) => error);
+  const before = (await harness.sessions.list()).length;
+  const refused = await harness.sessions.create({ config: { permission: { mode: "yolo" } } }).then(() => undefined, (error: unknown) => error);
   check("policy: a mode outside the allowed ones is refused, not downgraded", refused instanceof SessionPolicyViolationError && refused.field === "permission.mode");
-  check("policy: the refused session left no record", (await harness.listSessions()).length === before);
-  const switched = await harness.resumeSession(session.id);
+  check("policy: the refused session left no record", (await harness.sessions.list()).length === before);
+  const switched = await harness.sessions.resume(session.id);
   check("policy: it holds for a running session too — a runtime switch outside it is refused", await rejectsWith(switched.setPermissionMode("yolo"), SessionPolicyViolationError) && switched.permissionMode === "workspace");
-  const own = await harness.createSession({ config: { permission: { rules: [] } } });
+  const own = await harness.sessions.create({ config: { permission: { rules: [] } } });
   check("policy: a session can replace its rules, never the policy's", own.config.permission?.rules?.length === 0);
   await harness.close();
 
@@ -283,7 +290,7 @@ async function permissionIsNotWidened(): Promise<void> {
     infrastructure: () => ({ sessionRepository: repository }),
     config: { ...{ defaults: { permission: { mode: "workspace" }, limits: { maxTurns: 9 } } }, defaults: { ...({ defaults: { permission: { mode: "workspace" }, limits: { maxTurns: 9 } } }).defaults, ...faux.harnessModel().config.defaults } }
   });
-  const followed = await later.resumeSession(own.id);
+  const followed = await later.sessions.resume(own.id);
   check("defaults: a field the session never set follows the harness's current value", followed.config.limits?.maxTurns === 9);
   check("defaults: a field it did set stays its own", followed.config.permission?.rules?.length === 0);
   await later.close();
@@ -304,19 +311,19 @@ async function liveObjectsAreProvidedAgain(): Promise<void> {
     config: { defaults: { ...faux.harnessModel().config.defaults } }
   });
     const sandbox = new LocalEnvironment(dir);
-    const session = await bare.createSession({ bindings: { environment: sandbox } });
+    const session = await bare.sessions.create({ bindings: { environment: sandbox } });
     check("requires: a session remembers which kinds of live object it runs on", session.requires.includes("environment") && session.environment === sandbox);
 
-    const before = (await bare.listSessions()).length;
+    const before = (await bare.sessions.list()).length;
     const fromExtension = await actions!.createSession().then(() => undefined, (error: unknown) => error);
     check("extension create: from a sandboxed session, without one, is refused", fromExtension instanceof SessionDependencyMissingError && fromExtension.missing.includes("environment"));
     check("extension fork: likewise — it never lands on the harness's own filesystem", await rejectsWith(actions!.forkSession(), SessionDependencyMissingError));
-    check("fork: the host forking it without a sandbox is refused too", await rejectsWith(bare.forkSession(session.id), SessionDependencyMissingError));
-    check("refused opens leave no record", (await bare.listSessions()).length === before);
+    check("fork: the host forking it without a sandbox is refused too", await rejectsWith(bare.sessions.fork(session.id), SessionDependencyMissingError));
+    check("refused opens leave no record", (await bare.sessions.list()).length === before);
 
     await session.close();
-    check("restore: without the sandbox it is refused", await rejectsWith(bare.resumeSession(session.id), SessionDependencyMissingError));
-    const again = await bare.resumeSession(session.id, { bindings: { environment: sandbox } });
+    check("restore: without the sandbox it is refused", await rejectsWith(bare.sessions.resume(session.id), SessionDependencyMissingError));
+    const again = await bare.sessions.resume(session.id, { bindings: { environment: sandbox } });
     check("restore: with it, the session is back where it ran", again.environment === sandbox);
     await bare.close();
 
@@ -324,22 +331,21 @@ async function liveObjectsAreProvidedAgain(): Promise<void> {
     actions = undefined;
     const resolved: string[] = [];
     const hosted = createHarness<{ readonly user: string }>({
-    ...faux.harnessModel(),
-    extensions: [probe],
-    resolveSession: ({ operation, origin, session: identity, source }) => {
+      ...faux.harnessModel(),
+      extensions: [probe],
+      resolveBindings: ({ operation, origin, session: identity, source }) => {
         resolved.push(`${operation}:${origin.kind}:${source?.id ?? "-"}`);
-        return { bindings: { environment: new LocalEnvironment(identity.workDir), context: { user: identity.ownerKey ?? "nobody" } } };
+        return { environment: new LocalEnvironment(identity.workDir), context: { user: identity.ownerKey ?? "nobody" } };
       },
-    config: { defaults: { ...faux.harnessModel().config.defaults } }
-  });
-    const first = await hosted.createSession({ workDir: dir, ownerKey: "alice" });
+    });
+    const first = await hosted.sessions.create({ workDir: dir, ownerKey: "alice" });
     check("resolver: supplies the sandbox and the context on create", first.requires.includes("environment") && first.context?.user === "alice");
     const spawned = await actions!.createSession();
-    check("resolver: is asked for what an extension creates, with its source", resolved.includes(`create:extension:${first.id}`) && hosted.getSession(spawned.id)?.context?.user === "alice");
+    check("resolver: is asked for what an extension creates, with its source", resolved.includes(`create:extension:${first.id}`) && hosted.sessions.get(spawned.id)?.context?.user === "alice");
     const forked = await actions!.forkSession();
-    check("resolver: and for what it forks", resolved.includes(`fork:extension:${first.id}`) && hosted.getSession(forked.id) !== undefined);
+    check("resolver: and for what it forks", resolved.includes(`fork:extension:${first.id}`) && hosted.sessions.get(forked.id) !== undefined);
     await first.close();
-    const restored = await hosted.resumeSession(first.id);
+    const restored = await hosted.sessions.resume(first.id);
     check("resolver: a restore needs no options", restored.context?.user === "alice" && resolved.includes("restore:host:-"));
     await hosted.close();
 
@@ -348,8 +354,8 @@ async function liveObjectsAreProvidedAgain(): Promise<void> {
     sessionCapabilities: () => [],
     config: { ...{ defaults: {}, policy: { strictIsolation: true } }, defaults: { ...({ defaults: {}, policy: { strictIsolation: true } }).defaults, ...faux.harnessModel().config.defaults } }
   });
-    check("policy: an isolating host refuses a session without its own environment", await rejectsWith(isolated.createSession(), SessionPolicyViolationError));
-    check("policy: and opens one that brings it", (await isolated.createSession({ bindings: { environment: sandbox } })).environment === sandbox);
+    check("policy: an isolating host refuses a session without its own environment", await rejectsWith(isolated.sessions.create(), SessionPolicyViolationError));
+    check("policy: and opens one that brings it", (await isolated.sessions.create({ bindings: { environment: sandbox } })).environment === sandbox);
     await isolated.close();
   } finally {
     faux.unregister();
@@ -459,20 +465,20 @@ async function namesAndForkedParameters(): Promise<void> {
   });
 
   // The default agent's profile names its tools; a session's `tools` narrows what those resolve to.
-  const picked = await harness.createSession({ config: { tools: ["Read"], extensions: { seat: { number: 7 }, label: { text: "blue" } } } });
+  const picked = await harness.sessions.create({ config: { tools: ["Read"], extensions: { seat: { number: 7 }, label: { text: "blue" } } } });
   await picked.prompt("hi");
   check("names: a session's tools are the registered ones it names", offered.includes("Read") && !offered.includes("Bash"));
-  check("names: an unregistered tool is an error that says which", await harness.createSession({ config: { tools: ["Gamma"] } }).then(() => false, (error: unknown) => error instanceof HarnessConfigError && error.message.includes("Gamma")));
-  const reviewing = await harness.createSession({ config: { agent: "reviewer" } });
+  check("names: an unregistered tool is an error that says which", await harness.sessions.create({ config: { tools: ["Gamma"] } }).then(() => false, (error: unknown) => error instanceof HarnessConfigError && error.message.includes("Gamma")));
+  const reviewing = await harness.sessions.create({ config: { agent: "reviewer" } });
   check("names: an agent is run by its registered name", (await reviewing.prompt("look")).finalAgent === "reviewer");
-  check("names: an unregistered agent is an error", await rejectsWith(harness.createSession({ config: { agent: "nobody" } }), HarnessConfigError));
-  check("names: an agent beside options that only shape the default one is refused", await rejectsWith(harness.createSession({ config: { agent: "reviewer", tools: ["Read"] } }), HarnessConfigError));
+  check("names: an unregistered agent is an error", await rejectsWith(harness.sessions.create({ config: { agent: "nobody" } }), HarnessConfigError));
+  check("names: an agent beside options that only shape the default one is refused", await rejectsWith(harness.sessions.create({ config: { agent: "reviewer", tools: ["Read"] } }), HarnessConfigError));
 
-  const fork = await harness.forkSession(picked.id);
+  const fork = await harness.sessions.fork(picked.id);
   check("fork: parameters that identify one session are not copied", fork.config.extensions?.["seat"] === undefined);
   check("fork: ordinary parameters are", JSON.stringify(fork.config.extensions?.["label"]) === JSON.stringify({ text: "blue" }));
   await picked.close();
-  const restored = await harness.resumeSession(picked.id);
+  const restored = await harness.sessions.resume(picked.id);
   check("restore: the session's own parameters come back with it", JSON.stringify(restored.config.extensions?.["seat"]) === JSON.stringify({ number: 7 }));
 
   const secret = { mcp: { servers: { vault: { transport: "http", url: "http://vault.example", headers: { Authorization: "Bearer s3cret" } } } } } satisfies SessionConfig as SessionConfig;
@@ -481,49 +487,103 @@ async function namesAndForkedParameters(): Promise<void> {
     sessionCapabilities: () => [],
     config: { defaults: { ...faux.harnessModel().config.defaults } }
   });
-  const stored = await strictHarness.createSession({ config: secret }).then(() => undefined, (error: unknown) => error);
+  const stored = await strictHarness.sessions.create({ config: secret }).then(() => undefined, (error: unknown) => error);
   check("secrets: a session's setup is not stored with a secret written into it", stored instanceof HarnessConfigError && stored.message.includes("mcp.servers.vault.headers"));
   const trusting = createHarness({
     ...faux.harnessModel(),
     sessionCapabilities: () => [],
     config: { ...{ defaults: {}, policy: { allowInlineMcpSecrets: true } }, defaults: { ...({ defaults: {}, policy: { allowInlineMcpSecrets: true } }).defaults, ...faux.harnessModel().config.defaults } }
   });
-  check("secrets: unless the host says its session store is as trusted as its config file", (await trusting.createSession({ config: secret })).config.mcp !== undefined);
+  check("secrets: unless the host says its session store is as trusted as its config file", (await trusting.sessions.create({ config: secret })).config.mcp !== undefined);
 
-  // A configuration the host resolves is final, and is the host's to keep: nothing is stored.
-  let turns = 5;
-  const managed = createHarness({
-    ...faux.harnessModel(),
-    resolveSession: () => ({ config: { limits: { maxTurns: turns } } }),
-    config: { defaults: { ...faux.harnessModel().config.defaults } }
-  });
-  const first = await managed.createSession({ config: { limits: { maxTurns: 99 } } });
-  check("resolver config: what the host returns is what the session runs on", first.config.limits?.maxTurns === 5);
-  await first.close();
-  turns = 6;
-  check("resolver config: the next open asks again — the harness kept no copy", (await managed.resumeSession(first.id)).config.limits?.maxTurns === 6);
-
-  // What a create was asked for is stored even when the host resolves the open: the next open's
-  // `stored` carries it, so a host layering its own setup over it keeps the caller's.
-  const seenStored: Array<SessionConfig | undefined> = [];
-  const layering = createHarness({
-    ...faux.harnessModel(),
-    resolveSession: (request) => {
-      seenStored.push(request.stored);
-      return { config: { ...(request.operation === "create" ? request.requested.config : request.stored), limits: { maxTurns: 3 } } };
-    },
-    config: { defaults: { ...faux.harnessModel().config.defaults } }
-  });
-  const asked = await layering.createSession({ config: { appendSystemPrompt: "ASKED", limits: { maxTurns: 99 } } });
-  check("resolver config: a create runs on the host's config", asked.config.appendSystemPrompt === "ASKED" && asked.config.limits?.maxTurns === 3);
-  await asked.close();
-  await layering.resumeSession(asked.id);
-  const restoredFrom = seenStored.at(-1);
-  check("resolver config: what the create asked for is what the next open finds stored", restoredFrom?.appendSystemPrompt === "ASKED" && restoredFrom.limits?.maxTurns === 99);
-  await layering.close();
-
-  await Promise.all([harness.close(), strictHarness.close(), trusting.close(), managed.close()]);
+  await Promise.all([harness.close(), strictHarness.close(), trusting.close()]);
   void params;
+  faux.unregister();
+}
+
+async function effectiveBindingConfig(): Promise<void> {
+  const faux = registerFauxProvider();
+  const seen: ResolveBindingsRequest[] = [];
+  const repository = new MemorySessionRepository();
+  const defaults = { ...faux.harnessModel().config.defaults, limits: { maxStepsPerTurn: 12 }, disabledTools: ["Write"] };
+  const managed = createHarness<string>({
+    ...faux.harnessModel(),
+    config: { defaults },
+    infrastructure: () => ({ sessionRepository: repository }),
+    resolveBindings: request => {
+      seen.push(request);
+      return { context: "bound-" + seen.length };
+    },
+  });
+  const first = await managed.sessions.create({
+    config: { appendSystemPrompt: "ASKED", limits: { maxTurns: 99 }, extensions: { label: { text: "blue" } } },
+    bindings: { context: "direct" },
+  });
+  const initial = seen[0]!;
+  check("bindings: the resolver sees effective settings only", initial.config.limits?.maxTurns === 99 && initial.config.limits.maxStepsPerTurn === 12
+    && initial.config.model === defaults.model && !("requested" in initial) && !("stored" in initial));
+  check("bindings: the snapshot is deeply read-only", Object.isFrozen(initial.config) && Object.isFrozen(initial.config.extensions?.label)
+    && !Reflect.set(initial.config.limits!, "maxTurns", 1) && !Reflect.set(initial.config.disabledTools!, 0, "Read"));
+  check("bindings: no references to caller defaults are frozen", !Object.isFrozen(defaults.disabledTools) && Object.isFrozen(managed.defaults.disabledTools) && initial.config === first.config);
+  check("bindings: host keys take precedence", first.context === "bound-1" && first.config.limits?.maxTurns === 99);
+  check("bindings: a warm resume skips resolution", await managed.sessions.resume(first.id) === first && seen.length === 1);
+  first.setThinking("high");
+  await first.close();
+  const setup = await (await repository.open(first.id))!.store.getState("session:config") as { config: SessionConfig };
+  check("bindings: only explicit settings persist", setup.config.limits?.maxTurns === 99 && setup.config.limits.maxStepsPerTurn === undefined
+    && setup.config.disabledTools === undefined && !JSON.stringify(setup).includes("bound-1"));
+  const again = await managed.sessions.resume(first.id);
+  check("bindings: cold restore sees stored settings and runtime changes", again.context === "bound-2" && seen[1]?.config.thinking === "high"
+    && seen[1]?.config.appendSystemPrompt === "ASKED" && seen[1]?.config.limits?.maxTurns === 99);
+  const branch = await managed.sessions.fork(first.id, { config: { limits: { maxTurns: 7 } } });
+  check("bindings: fork sees inherited settings and overrides", branch.context === "bound-3" && seen[2]?.source?.id === first.id
+    && seen[2]?.config.appendSystemPrompt === "ASKED" && seen[2]?.config.limits?.maxTurns === 7 && seen[2]?.config.thinking === "high");
+  await again.close();
+  const changed = await managed.sessions.resume(first.id, { replaceConfig: { limits: { maxTurns: 6 } } });
+  check("bindings: explicit cold restore replaces old setup", seen[3]?.config.appendSystemPrompt === undefined
+    && seen[3]?.config.thinking === "high" && seen[3]?.config.limits?.maxTurns === 6 && changed.config.limits?.maxTurns === 6);
+  await changed.close();
+  await managed.sessions.resume(first.id);
+  check("bindings: successful replacement persists", seen[4]?.config.appendSystemPrompt === undefined && seen[4]?.config.limits?.maxTurns === 6);
+
+  await managed.close();
+  faux.unregister();
+}
+
+async function bindingResolution(): Promise<void> {
+  const faux = registerFauxProvider({ provider: "faux", models: [{ id: "main" }, { id: "other" }] });
+  const releases: string[] = [];
+  const release = () => { releases.push("shared"); };
+  const seen: Array<string | undefined> = [];
+  const bound = createHarness({
+    ...faux.harnessModel(),
+    resolveBindings: ({ config }) => {
+      seen.push(config.model);
+      return { model: faux.getChatModel(config.model!.split("/")[1]!)!, release };
+    },
+  });
+  try {
+    const session = await bound.sessions.create({ config: { model: "faux/other" }, bindings: { release } });
+    await session.close();
+    check("bindings: a shared cleanup runs once", releases.join() === "shared");
+    const restored = await bound.sessions.resume(session.id, { bindings: { release() { releases.push("caller"); } } });
+    check("bindings: a live model preserves its configured id on restore", seen[1] === "faux/other" && restored.config.model === "faux/other");
+    await restored.close();
+    check("bindings: independent cleanups run in reverse order", releases.join() === "shared,shared,caller");
+    await bound.sessions.fork(session.id);
+    check("bindings: a fork resolves the same model id", seen[2] === "faux/other");
+  } finally { await bound.close(); }
+
+  for (const oldShape of [{ config: { tools: [] } }, { bindings: { release } }]) {
+    const malformed = createHarness({ ...faux.harnessModel(), resolveBindings: () => oldShape as never });
+    try {
+      const before = releases.length;
+      const error = await malformed.sessions.create().then(() => undefined, (error: unknown) => error);
+      check("bindings: a wrapped result fails loudly", error instanceof HarnessConfigError && error.message.includes("resolveBindings"));
+      check("bindings: a wrapped result leaves no record or resource", (await malformed.sessions.list()).length === 0
+        && releases.length === before + ("bindings" in oldShape ? 1 : 0));
+    } finally { await malformed.close(); }
+  }
   faux.unregister();
 }
 
@@ -536,23 +596,23 @@ async function lifecycleRegressions(): Promise<void> {
   let pause = false;
   const harness = createHarness({
     ...faux.harnessModel(),
-    resolveSession: async () => {
-    if (pause) { entered(); await resolverGate; }
-  },
+    resolveBindings: async () => {
+      if (pause) { entered(); await resolverGate; }
+    },
     config: { defaults: { ...faux.harnessModel().config.defaults } }
   });
-  const session = await harness.createSession({ config: { thinking: "low", permission: { mode: "manual" } } });
+  const session = await harness.sessions.create({ config: { thinking: "low", permission: { mode: "manual" } } });
   session.setThinking("high");
   await session.setPermissionMode("workspace");
   await session.close();
-  const restored = await harness.resumeSession(session.id);
+  const restored = await harness.sessions.resume(session.id);
   check("runtime thinking survives restore", restored.thinkingSetting === "high");
   check("runtime permission survives restore", restored.permissionMode === "workspace");
   await restored.close();
   pause = true;
-  const first = harness.resumeSession(session.id);
+  const first = harness.sessions.resume(session.id);
   await enteredResolver;
-  const second = harness.resumeSession(session.id).then((value) => value, (error: unknown) => error);
+  const second = harness.sessions.resume(session.id).then((value) => value, (error: unknown) => error);
   unblock();
   check("external resume joins while the resolver awaits", await first === await second);
   await harness.close();
@@ -565,7 +625,7 @@ async function inheritedBindingsAndStoredKeys(): Promise<void> {
   let actions!: ExtensionActions;
   const h = createHarness({ ...faux.harnessModel(), infrastructure: () => ({ sessionRepository: repository }),
     extensions: [{ id: "credential-owner", session(api) { actions = api.actions; } }] });
-  const parent = await h.createSession({ config: { thinking: "low", permission: { mode: "manual" } }, bindings: { mcpCredentials: { credentialsFor: () => undefined } } });
+  const parent = await h.sessions.create({ config: { thinking: "low", permission: { mode: "manual" } }, bindings: { mcpCredentials: { credentialsFor: () => undefined } } });
   const error = await actions.createSession().catch((cause: unknown) => cause);
   check("extension create inherits credential requirements too", error instanceof SessionDependencyMissingError && error.missing.includes("mcpCredentials"));
   const handle = await repository.open(parent.id);
@@ -594,6 +654,8 @@ async function removedOptionsAndOlderSessions(): Promise<void> {
       return error;
     }
   };
+  const resolver = flat({ resolveSession: () => ({}) });
+  check("removed options: the old resolver points to resolveBindings", resolver instanceof HarnessConfigError && resolver.message.includes("resolveBindings"));
   const moved = flat({ permission: { mode: "manual" }, strictIsolation: true });
   check("removed options: a flat harness option is an error, not a no-op", moved instanceof HarnessConfigError);
   check("removed options: the error says where each one lives now", moved instanceof HarnessConfigError && moved.message.includes("config.defaults.permission") && moved.message.includes("config.policy.strictIsolation"));
@@ -609,12 +671,12 @@ async function removedOptionsAndOlderSessions(): Promise<void> {
     infrastructure: () => ({ sessionRepository: repository }),
     extensions: [{ id: "label", session(_api, ctx) { seen.push(ctx.params); } }],
   });
-  const older = await harness.createSession();
+  const older = await harness.sessions.create();
   await older.close();
   const handle = await repository.open(older.id);
   check("older session: one created with no configuration stores no setup", await handle!.store.getState("session:config") === null);
   await handle!.store.putState("extensions:params", { label: { text: "green" } });
-  const reopened = await harness.resumeSession(older.id);
+  const reopened = await harness.sessions.resume(older.id);
   check("older session: its extension parameters are read from where they were stored", JSON.stringify(reopened.config.extensions?.["label"]) === JSON.stringify({ text: "green" }) && JSON.stringify(seen.at(-1)) === JSON.stringify({ text: "green" }));
   check("older session: it has no record of what it ran on, so nothing is demanded of it", reopened.requires.length === 0);
   await harness.close();
@@ -631,12 +693,12 @@ async function removedOptionsAndOlderSessions(): Promise<void> {
       config: { workDir: home, policy: { strictIsolation: true }, defaults: { ...model.config.defaults } },
     });
     const sandbox = new LocalEnvironment(home);
-    const shared = await local.createSession({
+    const shared = await local.sessions.create({
       bindings: { environment: sandbox },
       config: { mcp: { servers: { api: { transport: "http", url: "http://127.0.0.1:1/mcp", bearerTokenEnvVar: "SHARED_TOKEN" } } } },
     }).then(() => undefined, (error: unknown) => error);
     check("local preset: isolation reaches the session's capabilities", shared instanceof HarnessConfigError && shared.message.includes("bearerTokenEnvVar"));
-    check("local preset: the refused session left no record", (await local.listSessions()).length === 0);
+    check("local preset: the refused session left no record", (await local.sessions.list()).length === 0);
     await local.close();
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -646,6 +708,8 @@ async function removedOptionsAndOlderSessions(): Promise<void> {
 
 await removedOptionsAndOlderSessions();
 await inheritedBindingsAndStoredKeys();
+await effectiveBindingConfig();
+await bindingResolution();
 await lifecycleRegressions();
 await differentMcpPerSession();
 await failedOpenLeavesNothing();

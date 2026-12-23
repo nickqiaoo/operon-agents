@@ -1,4 +1,4 @@
-import { wrapForTaskLog, attachFileOutput } from './environment-output.ts';
+import { prepareFileCommand, attachFileOutput } from './environment-output.ts';
 import { commandLine } from './environment-commands.ts';
 /**
  * Implementer-side base for Environment backends.
@@ -166,13 +166,9 @@ export abstract class BaseEnvironment implements Environment {
   };
   protected async startCommand(command: Command, options: CommandStartOptions): Promise<CommandHandle> {
     if (!this.spawn) throw new Error(`${this.name}: backend must implement startCommand`);
-    const output = options.outputFile;
-    if (output) {
-      await this.files.write(output, '');
-      await this.files.remove(`${output}.exit`);
-      if (options.stderrFile) await this.files.write(options.stderrFile, '');
-      command = wrapForTaskLog(commandLine(command), output, options.stderrFile);
-    }
+    const paths = this.pathClass() === "win32" ? win32 : posix;
+    const output = options.outputFile ? paths.resolve(this.getcwd(), options.outputFile) : undefined;
+    if (output) command = await prepareFileCommand(this.files, commandLine(command), output, options.stderrFile);
     const proc = await this.spawn(this.withCwdArgv(commandArgv(command, this.osInfo), options.cwd), options.env);
     const handle = await this.processTable.start(proc, command, options, () => this.escalatingKill(proc));
     if (output) {

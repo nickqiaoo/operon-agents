@@ -1,16 +1,25 @@
-import type { AssistantMessage, Message } from "../../protocol/index.ts";
+import { isHumanOrigin } from "../../store/origin.ts";
+import type { AssistantMessage, Message, TextContent } from "../../protocol/index.ts";
 import type { ChatModel } from "../../llm/define-model.ts";
-import { completeWithRetry } from "../../llm/retry.ts";
+import { isContextOverflowResponse } from "../../llm/errors.ts";
+import type { LlmRequest, ModelSettings } from "../../llm/model.ts";
+import { completeWithRetry, DEFAULT_MAX_RETRIES_PER_STEP } from "../../llm/retry.ts";
 import { type Logger, logDataPolicy, noopLogger } from "../../logging/index.ts";
-import { type ConversationContext, summaryMessage } from "../../loop/context.ts";
+import { type ConversationContext, summaryMessage } from "../../conversation/context.ts";
 import type { InjectionManager } from "../injection.ts";
 import type { CompactionGate } from "../capability.ts";
 import { systemReminder } from "../injection.ts";
+import { composeCompactionGates } from "./gates.ts";
 import { compactionInstruction } from "./instruction.ts";
-import { estimateTokens, estimateTokensForMessages } from "./tokens.ts";
-import type { CompactionStrategy } from "./strategy.ts";
+import { estimateTokensForMessage, estimateTokensForMessages } from "../../llm/tokens.ts";
+import { canSplitAfter, type CompactionStrategy } from "./strategy.ts";
+import { withToolLoads } from "../../tool/search/loaded.ts";
+import type { AgentEventBody } from "../../events/index.ts";
 
-export const MAX_COMPACTION_RETRY_ATTEMPTS = 5;
+/** How often the kept tail may grow to make the summary request smaller. */
+const MAX_TAIL_REDUCTIONS = 2;
+/** After that the oldest messages are left out, keeping these shares of what did not fit. */
+const OMISSION_RATIOS = [0.7, 0.5, 0.35] as const;
 
 export interface FullCompactionDeps {
   readonly messages: readonly Message[];
@@ -24,10 +33,42 @@ export interface FullCompactionDeps {
   readonly injection?: InjectionManager;
   readonly context: ConversationContext;
   readonly address: string;
-  readonly emit?: (event: import("../../events/index.ts").AgentEventBody) => void;
+  readonly emit?: (event: AgentEventBody) => void;
   readonly logger?: Logger;
   /** Capability gates to consult before compacting. See `CapabilityGates`. */
   readonly gates?: readonly CompactionGate[];
+}
+
+// Retain whole, text-only user prompts from the removed prefix. Preserve the opening
+// request even if it exceeds the 2k head allowance, then the newest requests in order.
+// Never fill the next compaction window or spend more than half the savings.
+function retainedPrompts(deps: FullCompactionDeps, count: number, savings: number, baseTokens: number): number[] {
+  const { strategy, messages, context } = deps;
+  let remaining = Math.floor(Math.min(
+    20_000, strategy.effectiveWindow * 0.1, strategy.compactThreshold - baseTokens - 1, savings / 2,
+  ));
+  if (remaining <= 0) return [];
+  const candidates: { index: number; tokens: number }[] = [];
+  for (let index = 0; index < count; index++) {
+    const message = messages[index]!;
+    if (message.role !== "user" || !isHumanOrigin(context.originOf(message))) continue;
+    if (typeof message.content !== "string" && !message.content.every((part) => part.type === "text")) continue;
+    candidates.push({ index, tokens: estimateTokensForMessage(message) });
+  }
+  const selected = new Set<number>();
+  let head = Math.min(2_000, Math.floor(remaining / 2));
+  for (const { index, tokens } of candidates) {
+    if (tokens > remaining || (selected.size > 0 && tokens > head)) break;
+    selected.add(index);
+    remaining -= tokens;
+    head -= tokens;
+  }
+  for (const { index, tokens } of candidates.reverse()) {
+    if (selected.has(index) || tokens > remaining) continue;
+    selected.add(index);
+    remaining -= tokens;
+  }
+  return [...selected].sort((a, b) => a - b);
 }
 
 export async function runFullCompaction(deps: FullCompactionDeps): Promise<number> {
@@ -38,7 +79,17 @@ export async function runFullCompaction(deps: FullCompactionDeps): Promise<numbe
 
   // Ask before acting. Compaction is self-initiated, so this is the only chance another
   // capability gets to veto it or to supply the summary itself.
-  const verdict = await consultGates(deps, initialCount);
+  const verdict = deps.gates === undefined || deps.gates.length === 0 ? undefined : await composeCompactionGates(
+    deps.gates,
+    (error) => logger.log("warn", "compaction gate failed; ignored", { reason: error instanceof Error ? error.message : String(error) }),
+  )({
+    address: deps.address,
+    reason: deps.trigger === "manual" ? "manual" : "auto",
+    messages,
+    customInstruction: deps.customInstruction,
+    compactCount: initialCount,
+    signal: deps.signal,
+  });
   if (verdict?.cancel === true) {
     logger.log("debug", "compaction cancelled by a capability gate", { count: initialCount });
     return 0;
@@ -53,15 +104,13 @@ export async function runFullCompaction(deps: FullCompactionDeps): Promise<numbe
     ? { summary: verdict.replacement.summary, count: clampCount(verdict.replacement.count ?? initialCount, messages.length) }
     : await summarize(deps, initialCount);
 
-  // Token estimate of the post-splice list (summary + kept tail), before mutating.
-  const tokensAfter = estimateTokensForMessages([summaryMessage(summary), ...messages.slice(count)]);
+  const baseTokens = estimateTokensForMessages([summaryMessage(summary), ...messages.slice(count)]);
+  const retained = retainedPrompts(deps, count, tokensBefore - baseTokens, baseTokens);
+  const tokensAfter = baseTokens + estimateTokensForMessages(retained.map((index) => messages[index]!));
 
-  // Replace the oldest `count` messages with one summary AND append the compaction entry, in order —
-  // one journaled operation, mirrored by replay's applyCompaction.
-  deps.context.applyCompaction({ summary, compactedCount: count, tokensBefore, tokensAfter });
-
-  // Rebuild reminders whose prior append-only copies were removed by compaction.
-  deps.injection?.onContextCompacted(count);
+  // One checkpoint. Retained prompts are never delivered or journaled as new inputs.
+  deps.context.applyCompaction({ summary, compactedCount: count, tokensBefore, tokensAfter, retained });
+  deps.injection?.onContextCompacted(count, retained.length);
   if (deps.injection) {
     deps.injection.runAtTurnBoundary(
       {
@@ -87,42 +136,8 @@ export async function runFullCompaction(deps: FullCompactionDeps): Promise<numbe
   }
 
   logger.log("debug", "compaction done", { trigger, tokensBefore, tokensAfter, compactedCount: count });
-  deps.emit?.({ type: "compaction.completed", tokensBefore, tokensAfter, compactedCount: count });
+  deps.emit?.({ type: "compaction.completed", trigger, summary, tokensBefore, tokensAfter, compactedCount: count });
   return count;
-}
-
-/**
- * Run every registered compaction gate in order. First `cancel` wins and stops the pass; first
- * `replacement` wins and is used verbatim. A gate that throws is skipped — a broken arbiter must
- * not be able to wedge compaction shut, or the context would grow until the window blows.
- */
-async function consultGates(
-  deps: FullCompactionDeps,
-  compactCount: number,
-): Promise<{ cancel?: boolean; replacement?: { summary: string; count?: number } } | undefined> {
-  const gates = deps.gates ?? [];
-  if (gates.length === 0) return undefined;
-  const logger = deps.logger ?? noopLogger;
-  let replacement: { summary: string; count?: number } | undefined;
-  for (const gate of gates) {
-    let result: Awaited<ReturnType<typeof gate>>;
-    try {
-      result = await gate({
-        reason: deps.trigger === "manual" ? "manual" : "auto",
-        messages: deps.messages,
-        compactCount,
-        signal: deps.signal,
-      });
-    } catch (error) {
-      logger.log("warn", "compaction gate failed; ignored", {
-        reason: error instanceof Error ? error.message : String(error),
-      });
-      continue;
-    }
-    if (result?.cancel === true) return { cancel: true };
-    if (result?.replacement !== undefined && replacement === undefined) replacement = result.replacement;
-  }
-  return replacement ? { replacement } : undefined;
 }
 
 /** A gate-supplied count must still be a valid splice point, or `applyCompaction` corrupts history. */
@@ -131,53 +146,156 @@ function clampCount(count: number, total: number): number {
   return Math.min(count, total);
 }
 
+/** What one summary request covers: `messages[from, count)`, plus an earlier summary at 0. */
+interface Selection {
+  readonly count: number;
+  readonly from: number;
+}
+
+/**
+ * Ask the model for the summary. Only a request that is too big, or an answer that ran out of
+ * room, is worth asking again with less: any other failure has already been retried by
+ * `completeWithRetry` and would fail the same way whatever the size, so it is thrown.
+ */
 async function summarize(deps: FullCompactionDeps, initialCount: number): Promise<{ summary: string; count: number }> {
   const logger = deps.logger ?? noopLogger;
-  const instruction = compactionInstruction(deps.customInstruction);
-  let count = initialCount;
-  let attempt = 0;
+  const updating = startsWithSummary(deps);
+  const instruction = compactionInstruction(deps.customInstruction, updating);
+  let withTools = true;
+  let askedTwice = false;
+  let selection: Selection = { count: initialCount, from: 0 };
 
-  while (true) {
+  for (let attempt = 0; ; attempt++) {
     deps.signal.throwIfAborted();
-    const prefix = deps.messages.slice(0, count);
-    const request = {
-      systemPrompt: deps.system,
-      messages: [...prefix, instructionUserMessage(instruction)],
-      tools: undefined,
-    };
-
+    const request = summaryRequest(deps, selection, instruction, withTools);
+    const { count } = selection;
     logger.log("debug", "compaction llm request", logDataPolicy.dontLogModelData
-      ? { model: deps.model.id, attempt, count, messages: request.messages.length }
-      : { model: deps.model.id, attempt, count, system: request.systemPrompt, messages: request.messages });
+      ? { model: deps.model.id, attempt, ...selection, messages: request.messages.length }
+      : { model: deps.model.id, attempt, ...selection, system: request.systemPrompt, messages: request.messages });
 
-    let summaryText = "";
-    let truncatedOrError = false;
-    try {
-      const message = await completeWithRetry(deps.model, request, { signal: deps.signal }, undefined, logger);
-      if (message.stopReason === "error") throw new Error(message.errorMessage ?? "compaction stream error");
-      summaryText = textOf(message);
-      if (message.stopReason === "length" || summaryText.trim().length === 0) truncatedOrError = true;
-      logger.log("debug", "compaction llm response", logDataPolicy.dontLogModelData
-        ? { model: deps.model.id, attempt, stopReason: message.stopReason, truncatedOrError, usage: message.usage }
-        : { model: deps.model.id, attempt, stopReason: message.stopReason, truncatedOrError, summary: summaryText, usage: message.usage });
-    } catch (error) {
-      if (deps.signal.aborted) throw error;
-      truncatedOrError = true;
-      logger.log("warn", "compaction llm error", { model: deps.model.id, attempt, reason: error instanceof Error ? error.message : String(error) });
+    const message = await completeWithRetry(
+      deps.model, request, { signal: deps.signal, responseRetries: DEFAULT_MAX_RETRIES_PER_STEP }, undefined, logger,
+    );
+    deps.signal.throwIfAborted();
+    const summary = textOf(message);
+    logger.log("debug", "compaction llm response", logDataPolicy.dontLogModelData
+      ? { model: deps.model.id, attempt, stopReason: message.stopReason, usage: message.usage }
+      : { model: deps.model.id, attempt, stopReason: message.stopReason, summary, usage: message.usage });
+
+    const overflow = isContextOverflowResponse(message, deps.model.contextWindow);
+    if (!overflow && message.stopReason !== "length") {
+      if (message.stopReason !== "stop" && message.stopReason !== "toolUse") {
+        throw new Error(`Compaction request failed: ${message.errorMessage ?? message.stopReason}`);
+      }
+      if (message.stopReason === "stop" && summary.trim().length > 0) return { summary, count };
+      // It called a tool, or said nothing. Take the tools away and ask once more before
+      // concluding that the size is the problem.
+      withTools = false;
+      if (!askedTwice) {
+        askedTwice = true;
+        continue;
+      }
     }
 
-    if (!truncatedOrError) return { summary: summaryText, count };
-
-    attempt += 1;
-    if (attempt >= MAX_COMPACTION_RETRY_ATTEMPTS) {
-      throw new Error("Compaction failed to produce a complete summary after retries.");
-    }
-    // Truncated/overflowed → compact a bit more and retry (compact-and-retry, not #8).
-    const nextCount = deps.strategy.reduceCompactOnOverflow(deps.messages.slice(0, count));
-    logger.log("warn", "compaction retry", { attempt, maxAttempts: MAX_COMPACTION_RETRY_ATTEMPTS, count, nextCount });
-    count = nextCount;
-    if (count === 0) throw new Error("Compaction could not reduce the prefix further.");
+    const next = narrow(deps, initialCount, selection, attempt, overflow);
+    if (next === undefined) throw new Error("Compaction failed to produce a complete summary after retries.");
+    logger.log("warn", "compaction retry", { attempt: attempt + 1, overflow, stopReason: message.stopReason, ...next });
+    selection = next;
   }
+}
+
+/**
+ * The next smaller request. First keep more of the recent messages verbatim, which loses nothing.
+ * When that cannot be enough, leave out the oldest ones: the user's own words among them are
+ * retained by `retainedPrompts`, and without this step a history larger than the window (after
+ * switching to a smaller model, say) could never be compacted at all.
+ */
+function narrow(
+  deps: FullCompactionDeps, initialCount: number, last: Selection, attempt: number, overflow: boolean,
+): Selection | undefined {
+  const prefix = deps.messages.slice(0, initialCount);
+  const size = estimateTokensForMessages(prefix);
+  const window = deps.strategy.effectiveWindow;
+  const hopeless = overflow && window > 0 && size > window;
+  if (last.from === 0 && !hopeless && attempt < MAX_TAIL_REDUCTIONS) {
+    const count = deps.strategy.reduceCompactOnOverflow(deps.messages.slice(0, last.count));
+    if (count > 0 && count < last.count) return { count, from: 0 };
+  }
+  for (const ratio of OMISSION_RATIOS) {
+    const from = omitOldest(prefix, startsWithSummary(deps), (window > 0 ? Math.min(window, size) : size) * ratio);
+    if (from > last.from) return { count: initialCount, from };
+  }
+  return undefined;
+}
+
+/** Where the longest valid suffix of `prefix` within `budget` starts, or the shortest one if none fits. */
+function omitOldest(prefix: readonly Message[], keepFirst: boolean, budget: number): number {
+  let used = keepFirst ? estimateTokensForMessage(prefix[0]!) : 0;
+  const first = keepFirst ? 1 : 0;
+  let best = 0;
+  for (let i = prefix.length - 1; i > first; i--) {
+    used += estimateTokensForMessage(prefix[i]!);
+    if (used > budget && best > 0) break;
+    if (canStartAt(prefix, i)) best = i;
+  }
+  return best;
+}
+
+/** A request may not open on a tool result, nor on anything that belongs to the call before it. */
+function canStartAt(messages: readonly Message[], index: number): boolean {
+  return messages[index]!.role === "user" || canSplitAfter(messages, index - 1);
+}
+
+function startsWithSummary(deps: FullCompactionDeps): boolean {
+  const first = deps.messages[0];
+  return first !== undefined && deps.context.originOf(first)?.kind === "compaction_summary";
+}
+
+/**
+ * The conversation exactly as the last step sent it, with the instruction added at the end: same
+ * system prompt, tools and settings, so the provider reads the history from its cache. Only a
+ * context that has not been sent to this model yet is summarized without them.
+ */
+function summaryRequest(deps: FullCompactionDeps, selection: Selection, instruction: string, withTools: boolean): LlmRequest {
+  const { from, count } = selection;
+  const last = deps.context.requestPrefix(deps.model);
+  const tools = withTools ? last?.tools : undefined;
+  const kept = from === 0
+    ? deps.messages.slice(0, count)
+    : [...(startsWithSummary(deps) ? deps.messages.slice(0, 1) : []), omissionNote(from), ...deps.messages.slice(from, count)];
+  const history = last?.deferEnabled && tools !== undefined
+    ? withToolLoads({ messages: kept, originOf: (m) => deps.context.originOf(m) }, new Set(tools.map((tool) => tool.name)))
+    : kept;
+  const params = last?.params === undefined ? undefined : withoutAnswerLimits(last.params);
+  return {
+    systemPrompt: last?.systemPrompt ?? deps.system,
+    messages: [...history, instructionUserMessage(instruction)],
+    ...(tools !== undefined ? { tools } : {}),
+    ...(params !== undefined ? { params } : {}),
+    ...(last?.sessionId !== undefined ? { providerOptions: { sessionId: last.sessionId } } : {}),
+  };
+}
+
+/** The agent's output limit and forced tool choice are about its own answers, not this one. */
+function withoutAnswerLimits(params: ModelSettings): ModelSettings {
+  const drop = (options: object): Record<string, unknown> =>
+    Object.fromEntries(Object.entries(options).filter(([key]) => !ANSWER_LIMITS.has(key)));
+  const { providerOptions, ...common } = params;
+  return {
+    ...drop(common),
+    ...(providerOptions !== undefined
+      ? { providerOptions: Object.fromEntries(Object.entries(providerOptions).map(([api, options]) => [api, drop(options ?? {})])) }
+      : {}),
+  } as ModelSettings;
+}
+
+const ANSWER_LIMITS: ReadonlySet<string> = new Set(["maxTokens", "toolChoice"]);
+
+function omissionNote(from: number): Message {
+  return instructionUserMessage(
+    `[Messages before this point (up to message ${String(from)}) were left out because the conversation no longer fits. `
+    + "Say in the briefing that they were not seen, and do not guess what they contained.]",
+  );
 }
 
 function instructionUserMessage(text: string): Message {
@@ -186,7 +304,7 @@ function instructionUserMessage(text: string): Message {
 
 function textOf(message: AssistantMessage): string {
   return message.content
-    .filter((p): p is import("../../protocol/index.ts").TextContent => p.type === "text")
+    .filter((p): p is TextContent => p.type === "text")
     .map((p) => p.text)
     .join("");
 }

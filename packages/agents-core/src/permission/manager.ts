@@ -1,16 +1,20 @@
-import type { AuthorizeToolExecutionResult, ResolvedToolExecutionHookContext } from "../loop/types.ts";
+import { sourceNameOf } from "../tool/identity.ts";
+import type { AuthorizeToolExecutionResult, ResolvedToolExecutionHookContext } from "../conversation/types.ts";
 import type { Message } from "../protocol/index.ts";
 import type { PathClass } from "../tool/policies/path-access.ts";
 import type { Tool } from "../tool/types.ts";
 import type { GitWorkTreeEnvironment } from "../tool/support/git-worktree.ts";
 import type { Logger } from "../logging/index.ts";
 import { createPolicies, type PermissionState } from "./policies.ts";
-import { permissionPatternError } from "./matches-rule.ts";
+import { PermissionRuleConfigSchema } from "./rule-schema.ts";
+import { matchPermissionRule } from "./matches-rule.ts";
 import { permissionDenialDetails } from "./denial.ts";
-import { sessionGrantKey } from "./environment-scope.ts";
-import type { ToolCallEnvironment } from "../loop/types.ts";
+import { DEFAULT_ADDRESS } from "../store/index.ts";
+import { grantSubject, ruleAppliesTo, sessionGrantKey } from "./environment-scope.ts";
+import type { ToolCallEnvironment } from "../conversation/types.ts";
 import type {
   AutoApprovalEnvironments,
+  AutoApprovalInput,
   AutoApprovalVerdict,
   AutoApprover,
   PermissionMode,
@@ -25,12 +29,17 @@ import type {
  * refused with its reason so the agent can take another route; but an agent that keeps hitting
  * blocks — the same thing three times running, or twenty times in all — needs a human to look,
  * so that block becomes an approval prompt and both counts start over. Any call that goes ahead
- * resets the consecutive count.
+ * resets the consecutive count. Each agent is counted on its own.
  */
 export const AUTO_MODE_DENIAL_LIMITS = { maxConsecutive: 3, maxTotal: 20 } as const;
 
 function withEnvironments(environments: AutoApprovalEnvironments | undefined): { environments?: AutoApprovalEnvironments } {
   return environments === undefined ? {} : { environments };
+}
+
+interface BlockCount {
+  consecutive: number;
+  total: number;
 }
 
 /** What the model reads when the judge blocks a call: the reason, and what to do instead. */
@@ -41,9 +50,11 @@ function autoModeBlockMessage(reason: string): string {
   ].join("\n");
 }
 
-export interface PermissionManagerOptions {
+export interface PermissionManagerOptions extends AuthorizeProviders {
   readonly mode?: PermissionMode;
   readonly rules?: readonly PermissionRule[];
+  /** Harness policy. Its deny and ask constraints also apply to cached grants and yolo. */
+  readonly hostRules?: readonly PermissionRule[];
   readonly responder?: Responder;
   readonly cwd?: string;
   readonly pathClass?: PathClass;
@@ -56,15 +67,7 @@ export interface PermissionManagerOptions {
   readonly policyOverrides?: ReadonlyMap<string, PermissionPolicy>;
   /** The `auto`-mode judge. Consulted for would-prompt actions when `mode === "auto"`. */
   readonly autoApprover?: AutoApprover;
-  /** Supplies the live conversation to the judge (the authorize ctx carries no transcript).
-   *  Standalone default; a frame-scoped authorizer (`authorizerFor`) overrides it. */
-  readonly getTranscript?: () => readonly Message[];
-  /** Supplies the tool registry to the judge so it can project prior tool calls faithfully.
-   *  Standalone default; a frame-scoped authorizer (`authorizerFor`) overrides it. */
-  readonly getTools?: () => readonly Tool[];
-  /** Optional diagnostics sink: load-time warnings (a malformed rule pattern silently never
-   *  matches — fail-open for `deny` — so such rules are flagged as they enter the manager)
-   *  and `auto`-mode judge outcomes (verdict/reason/duration per consult, judge errors). */
+  /** Diagnostics for auto-mode judge outcomes and errors. */
   readonly logger?: Logger;
 }
 
@@ -75,6 +78,10 @@ export interface PermissionManagerOptions {
  * therefore never stored on the manager: each frame binds its own via `authorizerFor`.
  */
 export interface AuthorizeProviders {
+  /** The frame's address, which its auto-mode blocks count under. Default: the root agent. */
+  readonly address?: string;
+  readonly originOf?: AutoApprovalInput["originOf"];
+  readonly onUsage?: AutoApprovalInput["onUsage"];
   readonly getTranscript?: () => readonly Message[];
   readonly getTools?: () => readonly Tool[];
   /** The frame's environments, for the judge (multi-environment sessions only). */
@@ -83,6 +90,7 @@ export interface AuthorizeProviders {
 
 export class PermissionManager {
   private currentMode: PermissionMode;
+  private readonly hostRules: readonly PermissionRule[];
   private readonly ruleList: PermissionRule[];
   private readonly sessionPatterns = new Set<string>();
   private readonly responder: Responder | undefined;
@@ -92,25 +100,28 @@ export class PermissionManager {
   private readonly rootEnvironmentName: string | undefined;
   private readonly policies: PermissionPolicy[];
   private readonly autoApprover: AutoApprover | undefined;
-  private readonly getTranscript: (() => readonly Message[]) | undefined;
-  private readonly getTools: (() => readonly Tool[]) | undefined;
+  private readonly defaults: AuthorizeProviders;
   private readonly logger: Logger | undefined;
-  private consecutiveBlocks = 0;
-  private totalBlocks = 0;
+  /** Auto-mode blocks per agent. One agent's progress says nothing about another one that is stuck. */
+  private readonly blocks = new Map<string, BlockCount>();
 
   constructor(options: PermissionManagerOptions = {}) {
     this.currentMode = options.mode ?? "manual";
-    this.ruleList = [...(options.rules ?? [])];
+    this.hostRules = (options.hostRules ?? []).map((rule) => PermissionRuleConfigSchema.parse(rule));
+    // An explicit allow remains in the ordinary allow tier, below all denials and asks.
+    this.ruleList = [
+      ...(options.rules ?? []).map((rule) => PermissionRuleConfigSchema.parse(rule)),
+      ...this.hostRules.filter((rule) => rule.decision === "allow"),
+    ];
     this.responder = options.responder;
     this.cwd = options.cwd ?? "";
     this.pathClass = options.pathClass ?? "posix";
     this.environment = options.environment;
     this.rootEnvironmentName = options.rootEnvironmentName;
     this.autoApprover = options.autoApprover;
-    this.getTranscript = options.getTranscript;
-    this.getTools = options.getTools;
+    const { getTranscript, getTools, originOf, onUsage, getEnvironments } = options;
+    this.defaults = { getTranscript, getTools, originOf, onUsage, getEnvironments };
     this.logger = options.logger;
-    for (const rule of this.ruleList) this.warnIfMalformed(rule);
 
     const state: PermissionState = {
       mode: () => this.currentMode,
@@ -135,21 +146,9 @@ export class PermissionManager {
     this.currentMode = mode;
   }
   addRule(rule: PermissionRule): void {
-    this.warnIfMalformed(rule);
-    this.ruleList.push(rule);
+    this.ruleList.push(PermissionRuleConfigSchema.parse(rule));
   }
 
-  /** A malformed pattern makes the rule silently never match — fail-open for `deny`. Surface
-   *  it once, when the rule enters the manager, rather than swallowing it on every match. */
-  private warnIfMalformed(rule: PermissionRule): void {
-    const error = permissionPatternError(rule.pattern);
-    if (error === undefined) return;
-    this.logger?.log(
-      "warn",
-      `Permission rule with malformed pattern ${JSON.stringify(rule.pattern)} (decision "${rule.decision}") will never match — for a deny rule this fails open. ${error}`,
-      { pattern: rule.pattern, decision: rule.decision },
-    );
-  }
   /**
    * Bind frame-scoped judge context (this frame's live transcript + tool registry) to an
    * authorizer. Shared session state (mode/rules/approval memory) stays on the manager;
@@ -157,18 +156,34 @@ export class PermissionManager {
    * each other's.
    */
   authorizerFor(providers: AuthorizeProviders): (ctx: ResolvedToolExecutionHookContext) => Promise<AuthorizeToolExecutionResult | undefined> {
-    return (ctx) => this.authorizeWith(ctx, providers);
+    const frame = { ...this.defaults, ...providers };
+    return (ctx) => this.authorizeWith(ctx, frame);
   }
 
   /** Standalone authorize: judge context falls back to the constructor-supplied providers. */
   readonly authorize = async (
     ctx: ResolvedToolExecutionHookContext,
-  ): Promise<AuthorizeToolExecutionResult | undefined> => this.authorizeWith(ctx, undefined);
+  ): Promise<AuthorizeToolExecutionResult | undefined> => this.authorizeWith(ctx, this.defaults);
+
+  /** Recheck on resume too, as the host policy may have changed since interruption. */
+  hostConstraint(ctx: ResolvedToolExecutionHookContext): PermissionRule | undefined {
+    let ask: PermissionRule | undefined;
+    for (const rule of this.hostRules) {
+      if (rule.decision === "allow" || !ruleAppliesTo(rule, ctx.environment, this.rootEnvironmentName)) continue;
+      if (!matchPermissionRule({ rule, toolName: sourceNameOf(ctx), execution: ctx.plan })) continue;
+      if (rule.decision === "deny") return rule;
+      ask ??= rule;
+    }
+    return ask;
+  }
 
   private async authorizeWith(
     ctx: ResolvedToolExecutionHookContext,
-    providers: AuthorizeProviders | undefined,
+    providers: AuthorizeProviders,
   ): Promise<AuthorizeToolExecutionResult | undefined> {
+    const address = providers.address ?? DEFAULT_ADDRESS;
+    const constraint = this.hostConstraint(ctx);
+    if (constraint?.decision === "deny") return hostDenial(ctx, constraint);
     let result: PermissionPolicyResult | undefined;
     let policyName: string | undefined;
     for (const policy of this.policies) {
@@ -179,7 +194,17 @@ export class PermissionManager {
       }
     }
 
-    if (!result || result.kind === "approve") return this.proceed();
+    // An explicit hook ask still respects hard denials. An allow can only replace
+    // the ordinary fallback prompt, never a rule, mode guard or protected path.
+    if (constraint?.decision === "ask" && result?.kind !== "deny") {
+      result = { kind: "ask", classifierApprovable: false };
+      policyName = "host-ask";
+    } else if (ctx.permissionDecision === "ask" && result?.kind !== "deny") {
+      result = { kind: "ask", classifierApprovable: false };
+      policyName = "hook-ask";
+    }
+    if (ctx.permissionDecision === "allow" && policyName === "fallback-ask") return this.proceed(address);
+    if (!result || result.kind === "approve") return this.proceed(address);
     if (result.kind === "deny") {
       return { block: true, reason: result.message ?? "Denied by permission policy.", blockDetails: permissionDenialDetails("blocked-by-permissions") };
     }
@@ -196,10 +221,12 @@ export class PermissionManager {
       try {
         verdict = await this.autoApprover.classify({
           ctx,
-          transcript: (providers?.getTranscript ?? this.getTranscript)?.() ?? [],
+          originOf: providers.originOf,
+          onUsage: providers.onUsage,
+          transcript: providers.getTranscript?.() ?? [],
           approvalRule: ctx.plan.approvalRule,
-          tools: (providers?.getTools ?? this.getTools)?.(),
-          ...withEnvironments(providers?.getEnvironments?.()),
+          tools: providers.getTools?.(),
+          ...withEnvironments(providers.getEnvironments?.()),
         });
         // Without this trail, a mis-tuned or dead judge is indistinguishable from "auto
         // mode just always asks" — every escalation looks like a normal approval prompt.
@@ -221,13 +248,15 @@ export class PermissionManager {
       } finally {
         ctx.onReview?.("ended");
       }
-      if (verdict?.decision === "allow") return this.proceed(); // judge cleared it → no prompt
+      if (verdict?.decision === "allow") return this.proceed(address); // judge cleared it → no prompt
       if (verdict?.decision === "block") {
         const reason = verdict.reason ?? "Blocked by the auto-approval judge.";
-        this.consecutiveBlocks += 1;
-        this.totalBlocks += 1;
+        const blocks = this.blocks.get(address) ?? { consecutive: 0, total: 0 };
+        this.blocks.set(address, blocks);
+        blocks.consecutive += 1;
+        blocks.total += 1;
         const limits = AUTO_MODE_DENIAL_LIMITS;
-        if (this.consecutiveBlocks < limits.maxConsecutive && this.totalBlocks < limits.maxTotal) {
+        if (blocks.consecutive < limits.maxConsecutive && blocks.total < limits.maxTotal) {
           return {
             block: true,
             reason: autoModeBlockMessage(reason),
@@ -237,12 +266,11 @@ export class PermissionManager {
         this.logger?.log("warn", "auto-mode denial limit reached; asking for approval instead", {
           toolName: ctx.toolCall.name,
           approvalRule: ctx.plan.approvalRule,
-          consecutiveBlocks: this.consecutiveBlocks,
-          totalBlocks: this.totalBlocks,
+          consecutiveBlocks: blocks.consecutive,
+          totalBlocks: blocks.total,
           reason,
         });
-        this.consecutiveBlocks = 0;
-        this.totalBlocks = 0;
+        this.blocks.delete(address);
       }
       // escalate, or a block past the denial limit → the responder / interrupt handling below
     }
@@ -278,8 +306,8 @@ export class PermissionManager {
       return { block: true, reason: resolved.message ?? "Denied.", blockDetails: permissionDenialDetails("blocked-by-permissions") };
     }
     if (response.decision === "approved") {
-      if (response.scope === "session") this.sessionPatterns.add(sessionGrantKey(ctx.plan.approvalRule, ctx.environment));
-      return this.proceed();
+      if (response.scope === "session" && !constraint) this.sessionPatterns.add(sessionGrantKey(grantSubject(ctx), ctx.environment));
+      return this.proceed(address);
     }
     return {
       block: true,
@@ -289,8 +317,9 @@ export class PermissionManager {
   }
 
   /** The call goes ahead: the agent made progress, so its run of auto-mode blocks is over. */
-  private proceed(): undefined {
-    this.consecutiveBlocks = 0;
+  private proceed(address: string): undefined {
+    const blocks = this.blocks.get(address);
+    if (blocks) blocks.consecutive = 0;
     return undefined;
   }
 
@@ -317,4 +346,13 @@ export class PermissionManager {
     }
     return false;
   }
+}
+
+export function hostDenial(ctx: ResolvedToolExecutionHookContext, rule: PermissionRule): AuthorizeToolExecutionResult {
+  const suffix = rule.reason ? ` Reason: ${rule.reason}` : "";
+  return {
+    block: true,
+    reason: `Tool "${ctx.toolCall.name}" was denied by host permission rule.${suffix}`,
+    blockDetails: permissionDenialDetails("blocked-by-permissions"),
+  };
 }

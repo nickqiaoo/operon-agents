@@ -16,7 +16,7 @@ import { DiskSessionRepository } from "operon-agents/advanced";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "./faux.ts";
 import { SessionService } from "../src/server/session-service.ts";
 import { SessionWorker } from "../src/server/session-worker.ts";
-import { MemoryManagedSessionMetadataStore } from "../src/server/metadata.ts";
+import { MemoryManagedSessionStore } from "../src/server/metadata.ts";
 import { MemorySessionWork } from "../src/server/work-memory.ts";
 import type { ManagedEnvironmentRegistry } from "../src/server/registries.ts";
 
@@ -32,7 +32,7 @@ async function main(): Promise<void> {
   mkdirSync(work);
   const faux = registerFauxProvider();
   const repository = new DiskSessionRepository(join(root, "sessions"));
-  const metadataStore = new MemoryManagedSessionMetadataStore();
+  const metadataStore = new MemoryManagedSessionStore();
   const environments: ManagedEnvironmentRegistry = { resolve: () => ({ workDir: work }) };
   const harness = createHarness({
     infrastructure: () => ({ sessionRepository: repository, environment: new LocalEnvironment(work) }),
@@ -42,7 +42,7 @@ async function main(): Promise<void> {
   const sessionWork = new MemorySessionWork();
   const service = new SessionService({ metadataStore, work: sessionWork });
   const worker = new SessionWorker({
-    profile: "single-tenant", harness, repository, metadataStore, environments, work: sessionWork,
+    profile: "single-tenant", harness, metadataStore, environments, work: sessionWork,
     renewIntervalMs: 30, claimIntervalMs: 20, inputPollIntervalMs: 20,
   });
   const answers = async (id: string): Promise<string[]> =>

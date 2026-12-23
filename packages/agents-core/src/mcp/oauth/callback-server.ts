@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 
 export interface CallbackResult {
   readonly code: string;
+  readonly iss?: string;
   readonly state: string | undefined;
 }
 
@@ -137,7 +138,7 @@ export async function startCallbackServer(options: CallbackServerOptions = {}): 
     const state = url.searchParams.get("state") ?? undefined;
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(SUCCESS_HTML);
     settle(() => {
-      resolveCode?.({ code, state });
+      resolveCode?.({ code, state, iss: url.searchParams.get("iss") ?? undefined });
     });
   }
 

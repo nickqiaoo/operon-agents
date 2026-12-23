@@ -15,6 +15,7 @@
 import { compileScriptBody, createSandboxContext, harden, runCompiled } from "./sandbox.ts";
 import { Semaphore } from "../concurrency.ts";
 import type { WorkflowJournal } from "./journal.ts";
+import { ReplayScopes } from "./replay-scope.ts";
 import {
   WORKFLOW_AGENT_CAP,
   WORKFLOW_MAX_ITEMS_PER_CALL,
@@ -68,13 +69,8 @@ interface RunWorkflowParams {
   journal: WorkflowJournal;
   /** Depth guard for nested workflow() calls. */
   depth?: number;
-  /**
-   * Resume chain state, SHARED across nested workflow() calls (a child
-   * continues the parent's key chain rather than resetting it). `prevKey` rolls per
-   * agent() in execution order; `diverged` latches true on the first cache miss so
-   * everything after the first changed/new/interrupted call re-runs (prefix model).
-   */
-  chain?: { prevKey: string; diverged: boolean };
+  /** Resume state, SHARED with nested workflow() calls: a child continues where its parent stands. */
+  scopes?: ReplayScopes;
 }
 
 export type RunWorkflowResult =
@@ -84,8 +80,7 @@ export type RunWorkflowResult =
 export async function runWorkflow(params: RunWorkflowParams): Promise<RunWorkflowResult> {
   const { meta, scriptBody, args, hooks, journal } = params;
   const depth = params.depth ?? 0;
-  // Resume chain — created at the root, shared into nested workflows.
-  const chain = params.chain ?? { prevKey: "", diverged: false };
+  const scopes = params.scopes ?? new ReplayScopes();
 
   const compiled = compileScriptBody(scriptBody);
   if (!compiled.ok) {
@@ -144,12 +139,8 @@ export async function runWorkflow(params: RunWorkflowParams): Promise<RunWorkflo
     const phase = opts.phase != null ? String(opts.phase) : undefined;
     const recordBase = { index, label, ...(phase !== undefined ? { phase } : {}) };
 
-    // Journal: chained key over (prevKey + prompt + opts), rolling in
-    // execution order. `diverged` latches the prefix model — once one call misses,
-    // every key after it changes too, so we stop consulting the cache entirely.
-    const key = journal.keyFor(chain.prevKey, prompt, opts);
-    chain.prevKey = key;
-    const cached = chain.diverged ? undefined : journal.getResult(key);
+    const key = journal.keyFor(scopes, prompt, opts);
+    const cached = scopes.diverged ? undefined : journal.getResult(key);
     if (cached !== undefined) {
       // No journal write: a resume reuses the prior run's journal address, so this result is
       // already on record — re-appending it would grow the journal by a full copy per resume.
@@ -167,7 +158,7 @@ export async function runWorkflow(params: RunWorkflowParams): Promise<RunWorkflo
     }
     // First miss → diverge. If this key has a `started` marker but no result, the
     // agent was interrupted on a prior run; we re-run it (respawn) and say so.
-    chain.diverged = true;
+    scopes.diverge();
     if (journal.wasStarted(key)) {
       hooks.emitProgress({ type: "log", message: `↻ respawning interrupted agent [${label}]` });
       void journal.recordLog(`↻ respawning interrupted agent [${label}]`);
@@ -194,6 +185,7 @@ export async function runWorkflow(params: RunWorkflowParams): Promise<RunWorkflo
       let res: WorkflowAgentRunResult;
       try {
         res = await hooks.runAgent({
+          journalKey: key,
           index,
           prompt,
           label,
@@ -218,6 +210,7 @@ export async function runWorkflow(params: RunWorkflowParams): Promise<RunWorkflo
           },
         });
       } catch (err) {
+        if (aborted()) throw new WorkflowAbortedError();
         const msg = err instanceof Error ? err.message : String(err);
         hooks.emitProgress({
           type: "agent",
@@ -253,7 +246,7 @@ export async function runWorkflow(params: RunWorkflowParams): Promise<RunWorkflo
         throw new TypeError("parallel() expects an array of functions, not promises. Wrap each call: () => agent(...)");
       }
     }
-    const settled = await Promise.allSettled((thunks as (() => Promise<unknown>)[]).map((t) => t()));
+    const settled = await scopes.fork(thunks as (() => Promise<unknown>)[]);
     // Aborted mid-flight: propagate so the script unwinds instead of continuing
     // past the (now meaningless) results into another agent() that would throw.
     if (aborted()) throw new WorkflowAbortedError();
@@ -280,8 +273,8 @@ export async function runWorkflow(params: RunWorkflowParams): Promise<RunWorkflo
       }
     }
     const stageFns = stages as ((prev: unknown, item: unknown, index: number) => Promise<unknown>)[];
-    const settled = await Promise.allSettled(
-      items.map(async (item, index) => {
+    const settled = await scopes.fork(
+      items.map((item, index) => async () => {
         let value: unknown = item;
         for (const stage of stageFns) {
           if (value === null) break;
@@ -363,10 +356,7 @@ export async function runWorkflow(params: RunWorkflowParams): Promise<RunWorkflo
       hooks,
       journal,
       depth: depth + 1,
-      // Share the chain: the child continues the parent's key chain,
-      // so a nested workflow whose first agent() shares a prompt with the parent's
-      // gets a DIFFERENT key (prevKey differs) and can't collide on the journal.
-      chain,
+      scopes,
     });
     if (!child.ok) throw new Error(`workflow('${nameOrRef}'): ${child.error}`);
     return child.result;

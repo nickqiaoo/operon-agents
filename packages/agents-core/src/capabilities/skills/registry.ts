@@ -4,7 +4,10 @@ import type { Environment } from "../../tool/environment.ts";
 import type { SkillCatalog, SkillDefinition, SkillRoot, SkillSource, SkippedSkill } from "./types.ts";
 import { isFlowSkillType, isInlineSkillType, normalizeSkillName } from "./types.ts";
 
-const LISTING_DESC_MAX = 250;
+/** Per description and per when-to-use. Tried in turn until the listing fits; 0 leaves the names. */
+const LISTING_WIDTHS = [250, 120, 60, 0] as const;
+/** The listing sits in the context for the whole session, however many skills are installed. */
+const LISTING_MAX_CHARS = 16_000;
 
 export class SkillNotFoundError extends Error {
   readonly skillName: string;
@@ -29,12 +32,12 @@ export class SkillRegistry implements SkillCatalog {
     this.onWarning = options.onWarning ?? (() => {});
   }
 
-  async loadRoots(environment: Environment, roots: readonly SkillRoot[]): Promise<void> {
+  async loadRoots(environment: Environment, roots: readonly SkillRoot[], onVisit?: (path: string) => void): Promise<void> {
     for (const root of roots) {
       if (!this.roots.includes(root.path)) this.roots.push(root.path);
     }
     const skills = await discoverSkills(environment, {
-      roots,
+      roots, onVisit,
       onWarning: this.onWarning,
       onSkippedByPolicy: (skill) => this.skipped.push(skill),
     } satisfies DiscoverSkillsOptions);
@@ -97,8 +100,14 @@ export class SkillRegistry implements SkillCatalog {
   }
 
   getModelSkillListing(): string {
-    const groups = renderGroupedSkills([...this.listInvocableSkills(), ...this.listFlowSkills()], formatModelSkill);
-    return groups.length === 0 ? "" : groups;
+    const skills = [...this.listInvocableSkills(), ...this.listFlowSkills()];
+    let listing = "";
+    for (const width of LISTING_WIDTHS) {
+      listing = renderGroupedSkills(skills, (skill) => formatModelSkill(skill, width));
+      if (listing.length <= LISTING_MAX_CHARS) break;
+    }
+    // Every name stays: a skill the model cannot see is one it cannot load.
+    return listing;
   }
 }
 
@@ -125,17 +134,18 @@ function renderGroupedSkills(
   return lines.join("\n");
 }
 
-function formatModelSkill(skill: SkillDefinition): readonly string[] {
+function formatModelSkill(skill: SkillDefinition, width: number): readonly string[] {
   const kind = isFlowSkillType(skill.metadata.type) ? " (flow)" : "";
-  const lines = [`- ${skill.name}${kind}: ${truncate(skill.description, LISTING_DESC_MAX)}`];
+  if (width === 0) return [`- ${skill.name}${kind}`];
+  const lines = [`- ${skill.name}${kind}: ${truncate(skill.description, width)}`];
   if (typeof skill.metadata.whenToUse === "string" && skill.metadata.whenToUse.length > 0) {
-    lines.push(`  When to use: ${skill.metadata.whenToUse}`);
+    lines.push(`  When to use: ${truncate(skill.metadata.whenToUse, width)}`);
   }
   return lines;
 }
 
 function truncate(value: string, max: number): string {
-  return value.length > max ? value.slice(0, max) : value;
+  return value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value;
 }
 
 function escapeXmlAttr(value: string): string {

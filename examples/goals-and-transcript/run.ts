@@ -39,7 +39,7 @@ const harness = await createLocalHarness({
     },
   },
 });
-const session = await harness.createSession();
+const session = await harness.sessions.create();
 
 // 1. Set a goal with a budget: at most 6 turns / 60k tokens.
 const goal = await session.goal.create({

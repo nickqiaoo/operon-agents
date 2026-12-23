@@ -11,9 +11,10 @@ import {
   isCheckpointRecord,
   type SessionStore,
 } from "../store/store.ts";
-import type { ToolInputRequest, ToolUpdate } from "../tool/types.ts";
-import type { PendingRunInterrupt } from "../loop/interruption.ts";
-import type { AgentEvent, EventSink, WorkflowAgentRecord } from "./events.ts";
+import type { ToolInputRequest, ToolResult, ToolUpdate } from "../tool/types.ts";
+import type { PendingRunInterrupt } from "../conversation/interruption.ts";
+import type { ExecutionUsage } from "../conversation/turn.ts";
+import type { AgentEvent, EventSink, WorkflowAgentRecord, WorkflowProgressEvent } from "./events.ts";
 import { agentEventFromRecord } from "./publisher.ts";
 
 /**
@@ -51,9 +52,13 @@ export interface ProjectedToolCall {
   readonly progress?: ToolUpdate;
   /** The call entered its detachable window (UI may offer "move to background"). */
   readonly detachable: boolean;
+  readonly executionId?: string;
   /** The call suspended awaiting caller input (`tool.suspended`); null when the
    *  suspension carried no input request. */
   readonly suspended?: ToolInputRequest | null;
+  /** The call has finished, and the calls next to it have not. Its result joins `messages` with
+   *  theirs, in the order the model made them; until then it is only here. */
+  readonly result?: ToolResult;
 }
 
 /** In-flight state of the turn currently running at an address. Everything here is
@@ -105,6 +110,8 @@ export interface AgentSnapshot {
   readonly pendingSteers: readonly ProjectedPendingSteer[];
   /** Run-total usage from the latest `usage.updated`. */
   readonly usage?: Usage;
+  /** Final budget of the settled run, cleared as soon as another run starts. */
+  readonly executionUsage?: ExecutionUsage;
   /** Wall-clock of the last event: durable record time on replay, apply time for live-only events. */
   readonly lastEventAt?: number;
 }
@@ -185,7 +192,9 @@ interface ToolCallState {
   environment?: string;
   progress?: ToolUpdate;
   detachable: boolean;
+  executionId?: string;
   suspended?: ToolInputRequest | null;
+  result?: ToolResult;
 }
 
 interface TurnState {
@@ -214,6 +223,7 @@ interface AgentState {
   turns: number;
   pendingSteers: ProjectedPendingSteer[];
   usage?: Usage;
+  executionUsage?: ExecutionUsage;
   lastEventAt?: number;
 }
 
@@ -246,6 +256,7 @@ export interface FrameCheckpoint {
   readonly turns?: number;
   readonly pendingSteers: readonly ProjectedPendingSteer[];
   readonly usage?: Usage;
+  readonly executionUsage?: ExecutionUsage;
 }
 
 export interface SessionProjectionOptions {
@@ -356,6 +367,7 @@ export class SessionProjection {
       turns: state.turns,
       pendingSteers: [...state.pendingSteers],
       ...(state.usage !== undefined ? { usage: state.usage } : {}),
+      ...(state.executionUsage ? { executionUsage: state.executionUsage } : {}),
     };
   }
 
@@ -471,7 +483,7 @@ export class SessionProjection {
 
   private foldWorkflow(
     run: WorkflowRunState,
-    step: import("./events.ts").WorkflowProgressEvent,
+    step: WorkflowProgressEvent,
     time: number | undefined,
   ): void {
     if (time !== undefined) run.lastEventAt = time;
@@ -500,11 +512,13 @@ export class SessionProjection {
     switch (event.type) {
       case "agent.started":
         state.live = true;
+        state.executionUsage = undefined;
         state.agent = event.agent;
         if (event.parentToolCallId !== undefined) state.parentToolCallId = event.parentToolCallId;
         break;
       case "agent.ended":
         state.live = false;
+        state.executionUsage = event.executionUsage;
         state.turn = undefined;
         break;
       case "turn.started":
@@ -619,7 +633,7 @@ export class SessionProjection {
         if (this.trackHistory) foldReplace(state, event.messages, event.origins);
         break;
       case "history.compacted":
-        if (this.trackHistory) foldCompaction(state, event.cutoff, event.summary, event.summaryTimestamp, event.loadedTools);
+        if (this.trackHistory) foldCompaction(state, event.cutoff, event.summary, event.summaryTimestamp, event.loadedTools, event.retained);
         break;
       case "steer.queued":
         state.pendingSteers.push({
@@ -659,18 +673,32 @@ export class SessionProjection {
       }
       case "tool.detachable": {
         const call = state.turn?.toolCalls.get(event.toolCallId);
-        if (call !== undefined) call.detachable = true;
+        if (call !== undefined) {
+          call.detachable = true;
+          call.executionId = event.executionId;
+        }
         break;
       }
       case "tool.suspended": {
         const call = state.turn?.toolCalls.get(event.toolCallId);
-        if (call !== undefined) call.suspended = event.request ?? null;
+        if (call !== undefined) {
+          call.suspended = event.request ?? null;
+          call.detachable = false;
+          delete call.executionId;
+        }
         break;
       }
       case "tool.result": {
         const turn = state.turn;
         if (turn === undefined) break;
-        turn.toolCalls.delete(event.toolCallId);
+        const call = turn.toolCalls.get(event.toolCallId);
+        // A nested call never becomes a message of its own, so nothing else would take it out.
+        if (event.parentToolCallId !== undefined) turn.toolCalls.delete(event.toolCallId);
+        else if (call !== undefined) {
+          call.result = event.result;
+          call.detachable = false;
+          delete call.executionId;
+        }
         if (turn.paused !== undefined) {
           const remaining = turn.paused.filter((pending) => pending.toolCallId !== event.toolCallId);
           turn.paused = remaining.length > 0 ? remaining : undefined;
@@ -773,6 +801,7 @@ function seedFrame(state: AgentState, frame: FrameCheckpoint | undefined): void 
   }
   state.pendingSteers = [...frame.pendingSteers];
   if (frame.usage !== undefined) state.usage = frame.usage;
+  state.executionUsage = frame.executionUsage;
 }
 
 /** A checkpoint replayed on its own: the history becomes exactly what the record holds. */
@@ -800,6 +829,7 @@ function snapshotAgent(state: AgentState, maxMessages?: number): AgentSnapshot {
     ...(state.turn !== undefined ? { turn: snapshotTurn(state.turn) } : {}),
     pendingSteers: [...state.pendingSteers],
     ...(state.usage !== undefined ? { usage: state.usage } : {}),
+    ...(state.executionUsage ? { executionUsage: state.executionUsage } : {}),
     ...(state.lastEventAt !== undefined ? { lastEventAt: state.lastEventAt } : {}),
   };
 }

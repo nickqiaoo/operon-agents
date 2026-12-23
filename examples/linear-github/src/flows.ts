@@ -2,9 +2,8 @@
 // bot. Both end in the same bridge call on the same session. Platform objects stay in src/bot.ts;
 // this file takes plain data and a Surface, which is what makes it testable without either API.
 //
-// Session identity: a Linear agent session IS the managed session -- the managed id is derived
-// from Linear's session id, so there is no mapping to store. GitHub finds the session through the
-// marker SubmitPullRequest wrote into the PR body. Restart the bot, lose nothing.
+// Managed assigns the id. Linear's session id lives in metadata, and the PR marker
+// contains the managed id. This single-bot example can recover both after restart.
 //
 // Which repository: the session's environment id is `owner/name`, decided once, when the session
 // is created, from the issue -- a label in its `repo` label group, else GITHUB_REPO. A delegation
@@ -14,7 +13,6 @@
 import { sessionOfPullRequest } from "../server/pull-request-tool.ts";
 import { answersFor } from "./answers.ts";
 import { AGENT_ID, client, deliver, ownedSession, pendingActions, resume, truncate, type Surface, type TurnOutcome } from "./bridge.ts";
-import { ManagedApiClientError } from "operon-managed-agents/client";
 
 /** The repository sessions default to when the issue names none (`owner/name`, optional). */
 export const DEFAULT_REPO = process.env.GITHUB_REPO?.trim() || undefined;
@@ -35,10 +33,24 @@ export function resolveRepo(repoLabel: string | undefined, fallback: string | un
   return repo && REPO.test(repo) ? repo : undefined;
 }
 
-export function sessionIdForLinear(agentSessionId: string): string {
-  if (!/^[A-Za-z0-9_-]{4,100}$/.test(agentSessionId)) throw new Error(`unexpected Linear agent session id "${agentSessionId}"`);
-  return `lin-${agentSessionId}`;
+// In a larger deployment keep this association in the application's own indexed store.
+export async function sessionIdForLinear(agentSessionId: string): Promise<string | undefined> {
+  if (!/^[A-Za-z0-9_-]{4,100}$/.test(agentSessionId)) throw new Error("Invalid Linear session id");
+  let page: string | undefined;
+  do {
+    const result = await client.sessions.list({ limit: 100, page });
+    const match = result.data.find(session => {
+      const linear = session.metadata.linear as { agentSessionId?: string } | undefined;
+      return session.agent.id === AGENT_ID && session.metadata.quickstart === "linear-github"
+        && linear?.agentSessionId === agentSessionId;
+    });
+    if (match) return match.id;
+    page = result.next_page ?? undefined;
+  } while (page);
+  return undefined;
 }
+
+const creating = new Map<string, Promise<string>>();
 
 export interface LinearSessionEvent {
   /** `created`: the session just started (a mention or a delegation); `prompted`: a reply in it. */
@@ -57,7 +69,6 @@ export interface LinearSessionEvent {
 }
 
 export async function onLinearSession(surface: Surface, event: LinearSessionEvent): Promise<TurnOutcome> {
-  const sessionId = sessionIdForLinear(event.agentSessionId);
   if (event.kind === "created") {
     // Linear marks a session unresponsive without a sign of life within seconds.
     await surface.ack("Reading the issue…");
@@ -70,30 +81,33 @@ export async function onLinearSession(surface: Surface, event: LinearSessionEven
       );
       return { status: "refused" };
     }
-    await ensureSession(sessionId, event, repo);
+    const key = event.agentSessionId;
+    const opening = creating.get(key) ?? ensureSession(event, repo).finally(() => creating.delete(key));
+    creating.set(key, opening);
+    const sessionId = await opening;
     return deliver(surface, sessionId, firstMessage(event, repo));
   }
   await surface.ack("Reading your reply…");
+  const sessionId = await (creating.get(event.agentSessionId) ?? sessionIdForLinear(event.agentSessionId));
+  if (!sessionId) {
+    await surface.error("This Linear session has no matching agent session. Delegate the issue again to start over.");
+    return { status: "gone" };
+  }
   return continueSession(surface, sessionId, `From ${event.author.name} on Linear:\n\n${event.text}`, event.text);
 }
 
-async function ensureSession(sessionId: string, event: LinearSessionEvent, repo: string): Promise<void> {
+async function ensureSession(event: LinearSessionEvent, repo: string): Promise<string> {
+  const existing = await sessionIdForLinear(event.agentSessionId);
+  if (existing) return existing;
   const issue = event.issue;
   const title = truncate([issue.identifier, issue.title].filter(Boolean).join(" ") || `Linear issue ${issue.id}`, 80);
-  try {
-    await client.sessions.create({
-      id: sessionId,
-      agent: AGENT_ID,
-      // The environment is the repository: the server clones it on the first open.
-      environment_id: repo,
-      title,
-      metadata: { quickstart: "linear-github", linear: { issueId: issue.id, agentSessionId: event.agentSessionId } },
-    });
-    console.log(`[flows] new session ${sessionId} for ${title} in ${repo}`);
-  } catch (err) {
-    // A redelivered webhook: the session is already there.
-    if (!(err instanceof ManagedApiClientError && err.status === 409)) throw err;
-  }
+  const session = await client.sessions.create({
+    agent: AGENT_ID,
+    environment_id: repo,
+    title,
+    metadata: { quickstart: "linear-github", linear: { issueId: issue.id, agentSessionId: event.agentSessionId } },
+  });
+  return session.id;
 }
 
 function firstMessage(event: LinearSessionEvent, repo: string): string {

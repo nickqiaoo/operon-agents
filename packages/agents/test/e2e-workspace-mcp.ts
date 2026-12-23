@@ -1,5 +1,5 @@
 /**
- * Per-directory MCP sharing (`WorkspaceMcpPool` + `defaultCapabilities({ workspaceMcp })`).
+ * Per-directory MCP sharing (`WorkspaceMcpPool` + `defaultCapabilities(ctx, { workspaceMcp })`).
  *
  * The desktop shape: one harness, many sessions, several of them in one folder. Sessions in the
  * same directory (by real path) run ONE set of connections; another directory runs its own. A
@@ -43,6 +43,10 @@ const transportFactory = (name: string, config: McpServerConfig) => {
 };
 
 const delay = (ms: number) => new Promise<void>((resolveDelay) => setTimeout(resolveDelay, ms));
+/** Wait for `done`, at most 10s; the check after it reports a miss. */
+const until = async (done: () => boolean) => {
+  for (const deadline = Date.now() + 10_000; !done() && Date.now() < deadline; ) await delay(10);
+};
 
 async function main(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "workspace-mcp-"));
@@ -63,7 +67,8 @@ async function main(): Promise<void> {
       },
     ]);
 
-    const IDLE_MS = 40;
+    // Long enough that opening a session on a busy machine still falls inside the grace period.
+    const IDLE_MS = 500;
     const pool = new WorkspaceMcpPool({ transportFactory, idleMs: IDLE_MS });
     // What the desktop's `mcp.json` would say, per directory — mutable so a test can "edit" it.
     const dirServers: Record<string, Record<string, McpServerConfig>> = {
@@ -76,13 +81,13 @@ async function main(): Promise<void> {
     ...faux.harnessModel(),
     infrastructure: () => ({ close: async () => { poolClosed += 1; await pool.close(); } }),
     sessionCapabilities: (ctx) =>
-        defaultCapabilities({ session: ctx, workspaceMcp: { pool, workDir: ctx.workDir, servers: serversFor(ctx.workDir) } }),
+        defaultCapabilities(ctx, { workspaceMcp: { pool, servers: serversFor(ctx.workDir) } }),
     config: { workDir: projA, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
 
     // ── two sessions, one directory: one connection ──
-    const s1 = await harness.createSession({ workDir: projA });
-    const s2 = await harness.createSession({ workDir: projA });
+    const s1 = await harness.sessions.create({ workDir: projA });
+    const s2 = await harness.sessions.create({ workDir: projA });
     check("share: two sessions in one directory connect the server once", count(connects, "http://ws.example") === 1);
     check("share: one directory holds one set", pool.size === 1);
     check("share: both sessions list the shared server", [s1, s2].every((s) => (s.mcp?.list() ?? []).map((v) => v.name).join(",") === "ws"));
@@ -91,11 +96,11 @@ async function main(): Promise<void> {
     check("share: the model is offered the shared tools", offered.includes("mcp__ws__ws_tool"));
 
     // ── the same directory through a symlink is the same directory ──
-    const viaLink = await harness.createSession({ workDir: linkA });
+    const viaLink = await harness.sessions.create({ workDir: linkA });
     check("key: a symlink to the directory shares its set", count(connects, "http://ws.example") === 1 && pool.size === 1);
 
     // ── another directory: its own set ──
-    const b1 = await harness.createSession({ workDir: projB });
+    const b1 = await harness.sessions.create({ workDir: projB });
     check("isolate: another directory connects its own servers", count(connects, "http://wsb.example") === 1 && pool.size === 2);
     check("isolate: and sees only those", (b1.mcp?.list() ?? []).length === 1 && (await b1.mcp?.listTools("ws") ?? []).some((t) => t.name === "wsb_tool"));
 
@@ -103,16 +108,16 @@ async function main(): Promise<void> {
     // Its own server runs on the real transport (`defaultCapabilities` injects none), against a
     // port that refuses at once: what matters is where it is listed, not that it connects.
     const ownServer = { transport: "http" as const, url: "http://127.0.0.1:1/own" };
-    const own = await harness.createSession({
+    const own = await harness.sessions.create({
       workDir: projA,
       config: { mcp: { servers: { ws: { transport: "http", url: "http://ws.example" }, own: ownServer } } },
     });
     check("complete set: the session lists the directory's server and its own", (own.mcp?.list() ?? []).map((v) => v.name).sort().join(",") === "own,ws");
     check("complete set: other sessions in the directory never see its own", (s1.mcp?.list() ?? []).map((v) => v.name).join(",") === "ws");
     check("complete set: the directory's server was borrowed, not connected again", count(connects, "http://ws.example") === 1);
-    const only = await harness.createSession({ workDir: projA, config: { mcp: { servers: { own: ownServer } } } });
+    const only = await harness.sessions.create({ workDir: projA, config: { mcp: { servers: { own: ownServer } } } });
     check("complete set: naming only its own leaves the directory's out", (only.mcp?.list() ?? []).map((v) => v.name).join(",") === "own");
-    const none = await harness.createSession({ workDir: projA, config: { mcp: false } });
+    const none = await harness.sessions.create({ workDir: projA, config: { mcp: false } });
     check("complete set: `mcp: false` gives the session no MCP at all", none.mcp === undefined);
     check("complete set: neither touched the directory's set", count(connects, "http://ws.example") === 1 && pool.size === 2);
     await own.close();
@@ -125,31 +130,30 @@ async function main(): Promise<void> {
     check("lifetime: still held by one session → nothing closed", count(closes, "http://ws.example") === 0);
     await viaLink.close();
     check("lifetime: last session out → kept for the grace period", count(closes, "http://ws.example") === 0 && pool.size === 2);
-    const back = await harness.createSession({ workDir: projA });
+    const back = await harness.sessions.create({ workDir: projA });
     check("lifetime: a session within the grace period reuses the set", count(connects, "http://ws.example") === 1);
     await back.close();
-    await delay(IDLE_MS * 3);
+    await until(() => count(closes, "http://ws.example") === 1);
     check("lifetime: after the grace period the set is closed", count(closes, "http://ws.example") === 1 && pool.size === 1);
-    const fresh = await harness.createSession({ workDir: projA });
+    const fresh = await harness.sessions.create({ workDir: projA });
     check("lifetime: the next session builds a new one", count(connects, "http://ws.example") === 2);
 
     // ── a changed configuration: new generation for new sessions, old one kept by its holders ──
     dirServers[projA] = { ws: { transport: "http", url: "http://ws.example" }, extra: { transport: "http", url: "http://extra.example" } };
-    const edited = await harness.createSession({ workDir: projA });
+    const edited = await harness.sessions.create({ workDir: projA });
     check("generation: a new config builds a new set for the new session", count(connects, "http://extra.example") === 1 && (edited.mcp?.list() ?? []).length === 2);
     check("generation: the session on the old config keeps its set", (fresh.mcp?.list() ?? []).length === 1 && count(closes, "http://ws.example") === 1);
     await fresh.close();
     check("generation: each fingerprint keeps its own idle grace", count(closes, "http://ws.example") === 1);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    check("generation: the unused fingerprint expires independently", count(closes, "http://ws.example") === 2);
+    await delay(IDLE_MS + 100); // past the grace a closed `fresh` would have started
+    check("adding an endpoint does not reconnect the unchanged one", count(connects, "http://ws.example") === 2);
+    check("the unchanged endpoint remains leased", count(closes, "http://ws.example") === 1);
     check("generation: the current one is untouched", count(closes, "http://extra.example") === 0);
 
-    // ── detaching the capability gives the lease back like a close does ──
-    await edited.core.detachCapability("mcp");
-    check("detach: the session no longer sees MCP", edited.mcp === undefined);
-    await delay(IDLE_MS * 3);
-    check("detach: its lease came back — the idle set closed", count(closes, "http://extra.example") === 1);
     await edited.close();
+    await until(() => count(closes, "http://ws.example") === 2 && count(closes, "http://extra.example") === 1);
+    check("last release closes the shared endpoint", count(closes, "http://ws.example") === 2);
+    check("close: the session returned its lease and the idle set closed", count(closes, "http://extra.example") === 1);
 
     // ── harness close: the host's `close` takes the pool down with it ──
     await harness.close();
@@ -167,7 +171,7 @@ async function main(): Promise<void> {
     const bare = new WorkspaceMcpPool({ transportFactory, idleMs: 0 });
     const cfg = { solo: { transport: "http" as const, url: "http://solo.example" } };
     const [l1, l2] = await Promise.all([bare.acquire(projB, cfg), bare.acquire(projB, cfg)]);
-    check("pool: concurrent borrows of one directory connect once", count(connects, "http://solo.example") === 1 && l1.servers === l2.servers);
+    check("pool: concurrent borrows of one directory connect once", count(connects, "http://solo.example") === 1 && l1.servers.get("solo") === l2.servers.get("solo"));
     await l1.release();
     await l1.release();
     check("pool: a double release does not drop the other borrower's hold", count(closes, "http://solo.example") === 0);

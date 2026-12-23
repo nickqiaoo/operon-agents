@@ -1,8 +1,9 @@
-import type { LoopHooks } from "../loop/types.ts";
+import type { Usage } from "../protocol/index.ts";
+import type { LoopHooks } from "../conversation/types.ts";
 import type { PermissionPolicy } from "../permission/types.ts";
 import type { Message } from "../protocol/index.ts";
 import type { Tool } from "../tool/types.ts";
-import type { Injector } from "./injection.ts";
+import type { Injector, InjectionManager } from "./injection.ts";
 import type { ToolProvider } from "./tool-provider.ts";
 import type { ChatModel } from "../llm/define-model.ts";
 import type { ThinkingLevel } from "../llm/model.ts";
@@ -12,10 +13,11 @@ import type { Environment } from "../tool/environment.ts";
 import type { EnvironmentTable } from "../tool/environment-table.ts";
 import type { EventSink } from "../events/index.ts";
 import type { AgentRecord, SessionStore } from "../store/index.ts";
-import type { SteerBus } from "../loop/steer.ts";
+import type { SteerBus } from "../conversation/steer.ts";
 import type { Logger } from "../logging/index.ts";
 import type { HeadlessCommand } from "../commands/index.ts";
 import type { CapabilityRecord, CapabilityState } from "./capability-data.ts";
+import type { BackgroundManager } from "./background/manager.ts";
 
 /**
  * The narrow slice of the owning Session a capability may ACT on (as opposed to observe).
@@ -48,9 +50,19 @@ export interface SessionControls {
  * does not have.
  */
 export interface SessionContext {
+  /** Whether the configured task manager accepts in-process tasks, regardless of open order. */
+  readonly canRunLocalTasks?: boolean;
+  /** Session-owned registrar once the background capability has opened. */
+  readonly background?: BackgroundManager;
+  /** Private state and audit namespace for a named contributor within this capability. */
+  readonly dataFor?: (owner: string) => Pick<SessionContext, "state" | "records" | "record">;
+  readonly resumed?: boolean;
+  readonly permissionMode?: () => string;
   readonly sessionId: string;
   /** The root environment. */
   readonly environment: Environment;
+  /** Where news about work started at an address goes: the frame there, else whoever took over. */
+  readonly inboxFor?: (address: string) => { readonly address: string; readonly steer: SteerBus };
   /** Every named environment of the session (root first); one entry in the usual case. */
   readonly environments?: EnvironmentTable;
   readonly store?: SessionStore;
@@ -100,7 +112,7 @@ export interface RunContext {
   readonly sessionId: string;
   /** Aborts when this RUN is cancelled (downstream of the session signal). */
   readonly signal: AbortSignal;
-  readonly injection: import("./injection.ts").InjectionManager;
+  readonly injection: InjectionManager;
   /** Gates contributed by every capability in this run, for whoever needs to consult them. */
   readonly gates: AssembledGates;
   /** Same operations as the session's controls, except `abort` is scoped to this run. */
@@ -146,6 +158,9 @@ export type ToolFilter = (tools: readonly Tool[], ctx: ToolFilterContext) => rea
  * mechanism rather than to keep extending this.
  */
 export interface CompactionGateContext {
+  /** Whose context is about to be compacted: `main`, or a subagent's address. */
+  readonly address: string;
+  readonly customInstruction?: string;
   readonly reason: "manual" | "auto";
   /** Full model-visible history at the moment compaction was triggered. */
   readonly messages: readonly Message[];
@@ -193,29 +208,13 @@ export interface CapabilityProviderHooks {
    *  replace it (an object, so that "replace with undefined" and "no change" differ). */
   payload?(payload: unknown, ctx: ProviderHookContext): { readonly payload: unknown } | undefined | void | Promise<{ readonly payload: unknown } | undefined | void>;
   /** Observe the response status and headers — after they arrive, BEFORE the body streams, so
-   *  a slow observer is latency on every token. A detachable one gets at most 1s. */
+   *  a slow observer is latency on every token. */
   response?(response: { readonly status: number; readonly headers: Record<string, string> }, ctx: ProviderHookContext): void | Promise<void>;
 }
 
 export interface CapabilityGates {
   compaction?: CompactionGate;
 }
-
-/**
- * What the engine promises a capability, and what it demands back. This is the ONE thing that
- * separates an engine part from behaviour written on top of it — not what either can reach.
- *
- *  - `invariant` — always present, never timed out, never detached; a failure fails the run.
- *    Reserved for the things whose absence is an INCIDENT rather than a missing feature:
- *    permission, compaction. Only these may contribute `policies`, and a file may not deliver
- *    one (dropping a file in a directory must not be able to rewrite the permission rules).
- *  - `detachable` — may be absent, may be hot-swapped, its hooks are timed and its failures are
- *    isolated to a log line. Almost everything is this.
- *
- * The test, in one question: if this were skipped once, is that a missing feature or an
- * incident? Missing feature → `detachable`. Incident → `invariant`.
- */
-export type CapabilityContract = "invariant" | "detachable";
 
 /**
  * How a stateful capability's current state survives a reopen: as its CURRENT VALUE in the
@@ -244,8 +243,16 @@ export interface CapabilityDurableState {
   restore(address: string, value: unknown): void;
 }
 
-/** Why `closeSession` runs: the session is closing, or the capability alone is being detached. */
-export type CloseReason = "close" | "detach";
+/** Static run contributions, evaluated in registration order. */
+export interface RunContributions {
+  readonly tools?: readonly Tool[];
+  readonly toolProviders?: readonly ToolProvider[];
+  readonly toolFilters?: readonly ToolFilter[];
+  readonly gates?: CapabilityGates;
+  readonly hooks?: Partial<LoopHooks>;
+  readonly provider?: CapabilityProviderHooks;
+  readonly injectors?: readonly Injector[];
+}
 
 /**
  * A part of the engine, assembled into one session. Two tiers of lifecycle:
@@ -254,33 +261,22 @@ export type CloseReason = "close" | "detach";
  *  - RUN — `start` / `stop`: per-run wiring, driven by the assembler.
  * Everything else (tools, hooks, injectors, policies, gates) is static contribution.
  */
-export interface Capability {
-  readonly name: string;
-  /** See {@link CapabilityContract}. Decides whether the engine may time this out, isolate its
-   *  failures, and detach it — and whether it may contribute `policies`. */
-  readonly contract: CapabilityContract;
-  readonly tools?: readonly Tool[];
-  readonly toolProviders?: readonly ToolProvider[];
-  readonly toolFilters?: readonly ToolFilter[];
-  /** Arbitration this capability wants a say in. See {@link CapabilityGates}. */
-  readonly gates?: CapabilityGates;
-  /** Permission rules. `invariant` only — a rule that can be timed out or detached is a rule
-   *  that fails OPEN, which is how a dangerous tool runs anyway. */
-  readonly policies?: readonly PermissionPolicy[];
-  readonly hooks?: Partial<LoopHooks>;
+export interface Capability extends RunContributions {
+  /** Called with each thing the root agent is billed for, as it is: model calls and reviews. */
+  readonly accountUsage?: (usage: Usage) => void;
   /**
-   * Per-call budget for each of this capability's `hooks`, `detachable` only. A hook that throws
-   * or overruns is reported as a warning and treated as having returned nothing — the run goes on
-   * as if the capability had no opinion this time. Defaults to 30s: hooks block the loop, so they
-   * get room for real work (a network call, a subprocess) but not an unbounded stall.
-   * `invariant` hooks are never wrapped — their failure IS the run's failure.
+   * Called once when a root turn ends, before deciding whether to continue. `completed` is false
+   * when it was cancelled, failed or handed off. A pause does not end a turn.
    */
-  readonly hookTimeoutMs?: number;
-  /** See {@link CapabilityProviderHooks}. Isolated like `hooks` when `detachable`. */
-  readonly provider?: CapabilityProviderHooks;
+  readonly accountTurn?: (usage: Usage, completed: boolean) => void;
+  readonly name: string;
+  /** Optional ordered groups supplied by a single session component. */
+  readonly contributions?: readonly RunContributions[];
+  readonly policies?: readonly PermissionPolicy[];
+  /** Named handles published by this component, e.g. one per loaded extension. */
+  readonly services?: ReadonlyMap<string, unknown>;
   /** Slash commands this capability adds to the session's command set. */
   readonly commands?: readonly HeadlessCommand[];
-  readonly injectors?: readonly Injector[];
   /**
    * What this capability publishes to the session, reachable as `session.service(name)` and
    * through the named accessors (`session.goal`, …). Built by `openSession`, torn down by
@@ -296,15 +292,13 @@ export interface Capability {
   /**
    * Session-lived setup: attach to the store, connect. Runs once, at `Session.open`, with
    * everything the session decided to hand out — after `durableState.restore`, so the state is
-   * already back. A `detachable` capability that throws here is absent for the session (logged,
-   * run continues); an `invariant` one fails the open.
+   * already back. A failure rolls back the session open.
    */
   openSession?(ctx: SessionContext): Promise<void> | void;
-  /** Session-lived teardown, in reverse registration order. `reason` says whether the whole
-   *  session is closing or only this capability is leaving it (`Session.detachCapability`). */
-  closeSession?(reason: CloseReason): Promise<void> | void;
+  /** Session-lived teardown, in reverse registration order. */
+  closeSession?(): Promise<void> | void;
   /** Per-run startup. `signal` aborts when the assembler's start timeout expires — the
-   *  timeout itself still wins the race (the capability is marked absent), but a
+   *  timeout itself still wins the race (assembly fails), but a
    *  signal-respecting implementation can release whatever it was holding. */
   start?(ctx: RunContext, signal?: AbortSignal): Promise<void> | void;
   /** Per-run teardown. `signal` aborts when the stop timeout expires; the run does not

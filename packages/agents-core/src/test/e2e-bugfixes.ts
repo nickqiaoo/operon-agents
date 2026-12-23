@@ -293,37 +293,6 @@ async function testRewriteMetadataAddress(): Promise<void> {
   check("rewrite: 'main' shard metadata still says main", main[0]?.type === "metadata" && main[0].address === "main");
 }
 
-// ── outputType parse failures carry the reason (were silently swallowed) ─────────────────
-
-async function testOutputParseError(environment: LocalEnvironment): Promise<void> {
-  const faux = registerFauxProvider();
-  faux.setResponses([
-    fauxAssistantMessage("not json at all", { stopReason: "stop" }),
-    fauxAssistantMessage('{"answer": 42}', { stopReason: "stop" }),
-  ]);
-  const model = faux.getChatModel()!;
-  const agent = defineAgent({ name: "typed", model, instructions: "x", outputType: z.object({ answer: z.number() }) });
-  const events = new ListenerSink();
-  const warnings: string[] = [];
-  events.subscribe((event: AgentEvent) => {
-    if (event.type === "warning") warnings.push(event.message);
-  });
-  const runner = testRunner({ environment, events });
-  const bad = await runner.run(agent, "one");
-  const good = await runner.run(agent, "two");
-  faux.unregister();
-
-  check(
-    "outputParse: schema rejection surfaces outputParseError (not a bare undefined)",
-    bad.outputParsed === undefined && typeof bad.outputParseError === "string" && bad.outputParseError.length > 0,
-  );
-  check("outputParse: rejection emits a warning event", warnings.some((w) => w.includes("outputType rejected")));
-  check(
-    "outputParse: success parses with no error set",
-    good.outputParseError === undefined && JSON.stringify(good.outputParsed) === JSON.stringify({ answer: 42 }),
-  );
-}
-
 // ── RunResult carries what each status means, and nothing from the others ───────────────
 
 async function testRunResultByStatus(environment: LocalEnvironment): Promise<void> {
@@ -332,12 +301,9 @@ async function testRunResultByStatus(environment: LocalEnvironment): Promise<voi
   const model = faux.getChatModel()!;
   const runner = testRunner({ environment, maxRetriesPerStep: 0 });
   const failed = await runner.run(defineAgent({ name: "failing", model, instructions: "x" }), "go");
-  const typed = defineAgent({ name: "typed", model, instructions: "x", outputType: z.object({ answer: z.number() }) });
-  const cutShort = await runner.run(typed, [fauxAssistantMessage('{"answer": 42}', { stopReason: "stop" })], { maxTurns: 0 });
   faux.unregister();
 
   check("runResult: an error result says why", failed.status === "error" && failed.error.message === "socket hang up");
-  check("runResult: a run cut short is not held to the schema", cutShort.status === "max_turns" && !("outputParsed" in cutShort) && !("outputParseError" in cutShort));
 }
 
 // ── provider agents shadowed by static subagents warn (were silently dropped) ────────────
@@ -390,7 +356,6 @@ async function main(): Promise<void> {
     await testMemoryForkFullState();
     await testDiskListStateKeys(dir);
     await testRewriteMetadataAddress();
-    await testOutputParseError(environment);
     await testRunResultByStatus(environment);
     await testProviderShadowWarning(environment);
   } finally {
@@ -401,7 +366,7 @@ async function main(): Promise<void> {
   const total = checks.length;
   console.log(`\n${passed}/${total} checks passed`);
   if (passed === total) {
-    console.log("✅ BUGFIXES E2E PASS — ambiguous-name fail-closed + head-cache fallback + per-instance static subagent shards + full-state memory fork + rewrite metadata address + outputParseError + provider-shadow warning");
+    console.log("✅ BUGFIXES E2E PASS — ambiguous-name fail-closed + head-cache fallback + per-instance static subagent shards + full-state memory fork + rewrite metadata address + provider-shadow warning");
   } else {
     console.log("❌ BUGFIXES E2E FAIL");
     process.exit(1);

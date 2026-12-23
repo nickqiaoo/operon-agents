@@ -1,5 +1,5 @@
 import { ToolAccesses, type Tool, type ToolPlan, type ToolResult } from "../index.ts";
-import { qualifyMcpToolName } from "./tool-naming.ts";
+import { qualifyMcpToolName } from "../tool/mcp-naming.ts";
 import { AlreadyAuthorizedError, type McpOAuthClientSettings, type McpOAuthService } from "./oauth/index.ts";
 
 const DEFAULT_AUTH_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
@@ -43,17 +43,17 @@ export function createMcpAuthTool(options: CreateMcpAuthToolOptions): Tool {
       accesses: ToolAccesses.all(),
       display: { kind: "mcp_oauth", title: name, detail: `Authenticate ${serverName}` },
       run: async (ctx): Promise<ToolResult> => {
-        const { signal, onUpdate } = ctx;
+        const { signal, output } = ctx;
         signal.throwIfAborted();
 
-        onUpdate?.({ kind: "status", text: `Discovering OAuth metadata for ${serverName}…` });
+        output.progress({ kind: "status", text: `Discovering OAuth metadata for ${serverName}…` });
 
         let flow: Awaited<ReturnType<McpOAuthService["beginAuthorization"]>>;
         try {
           flow = await oauthService.beginAuthorization(serverName, serverUrl, oauthSettings ?? {});
         } catch (error) {
           if (error instanceof AlreadyAuthorizedError) {
-            onUpdate?.({ kind: "status", text: `Already authorized; reconnecting ${serverName}…` });
+            output.progress({ kind: "status", text: `Already authorized; reconnecting ${serverName}…` });
             try {
               await reconnect(signal);
             } catch (reconnectError) {
@@ -67,12 +67,12 @@ export function createMcpAuthTool(options: CreateMcpAuthToolOptions): Tool {
         }
 
         const urlText = flow.authorizationUrl.toString();
-        onUpdate?.({
+        output.progress({
           kind: "custom",
           customKind: MCP_OAUTH_AUTHORIZATION_URL_UPDATE,
           customData: { serverName, authorizationUrl: urlText },
         });
-        onUpdate?.({
+        output.progress({
           kind: "status",
           text:
             `Open this URL in your browser to authorize "${serverName}":\n\n${urlText}\n\n` +
@@ -85,7 +85,7 @@ export function createMcpAuthTool(options: CreateMcpAuthToolOptions): Tool {
           return errorResult(serverName, error, urlText);
         }
 
-        onUpdate?.({ kind: "status", text: `Authorized — reconnecting ${serverName}…` });
+        output.progress({ kind: "status", text: `Authorized — reconnecting ${serverName}…` });
         try {
           await reconnect(signal);
         } catch (error) {

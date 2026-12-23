@@ -1,5 +1,5 @@
 /**
- * Unit-style coverage for loop/scheduler.ts (ToolScheduler) — previously zero direct test
+ * Unit-style coverage for tool/execution/scheduler.ts (ToolScheduler) — previously zero direct test
  * coverage despite being the concurrency/serialization engine for every tool-call batch.
  * Covers: non-conflicting tasks run concurrently, conflicting tasks serialize in FIFO
  * queue order, a synchronously-throwing start() rejects its own result without blocking

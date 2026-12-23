@@ -64,7 +64,7 @@ export { collectGitContext, formatGitContext, sanitizeRemoteUrl, parseProjectNam
 export type { GitContext, GitContextOptions } from "./git-context.ts";
 export { SshEnvironment } from "./environment-ssh.ts";
 export type { SshEnvironmentOptions, SshEnvironmentExtraOptions } from "./environment-ssh.ts";
-export type { BackgroundSpawner, MonitorSpawnOptions, MonitorTiming } from "./background.ts";
+export type { BackgroundSpawner, DetachResult, MonitorSpawnOptions, MonitorTiming } from "./background.ts";
 export { askUser } from "./ask.ts";
 export { defineTool } from "./define.ts";
 export { globApproval } from "./support/tool-path.ts";
@@ -104,4 +104,4 @@ export type { NodePtyModule } from './environment-pty.ts';
 
 export { EnvironmentFilesAdapter } from './environment-files.ts';
 
-export { wrapForTaskLog } from './environment-output.ts';
+export { attachFileOutput, prepareFileCommand, wrapForTaskLog } from './environment-output.ts';

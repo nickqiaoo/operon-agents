@@ -39,13 +39,12 @@ export interface ManagedSessionResource {
 }
 
 export interface CreateManagedSessionRequest {
-  /** Host extension: choose the id instead of having one minted. Letters, digits, `_` and `-`. */
-  readonly id?: string;
   readonly title?: string;
   /** An agent id, or `{ type: "agent", id, version? }` as a session resource names it. */
   readonly agent: string | (AgentRef & { readonly type?: "agent" });
   readonly environment_id: string;
-  /** Messages to queue as the session is created. Without them the session starts idle. */
+  /** One-shot submission. For retries, create an idle session, save its id,
+   * then send the messages with an idempotency key. */
   readonly initial_events?: readonly UserMessageEvent[];
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
@@ -99,11 +98,29 @@ export type ManagedInputEvent =
   | UserToolConfirmationEvent
   | UserCustomToolResultEvent;
 
+/** Trusted server input only. Deliberately excluded from ManagedInputEvent and HTTP request schemas. */
+export type ManagedExternalEvent = {
+  readonly source: string;
+  /** Retry key supplied by the producer, scoped to the owner, session, source and type. */
+  readonly event_id: string;
+} & (
+  | { readonly type: "external.message"; readonly text: string }
+  | { readonly type: "external.wake" }
+);
+
+/** A discarded or rejected message never entered the conversation. */
+export type InputDisposition = "pending" | "consumed" | "discarded" | "failed";
+
 /** A sent event as stored: `processed_at` stays null until a worker has dealt with it. */
-export type ManagedInputResource = ManagedInputEvent & {
+export type ManagedInputResource = (ManagedInputEvent | ManagedExternalEvent) & {
   readonly id: string;
   readonly processed_at: string | null;
+  /** Older servers and historical events may only supply processed_at. */
+  readonly disposition?: InputDisposition;
 };
+
+/** Upper bound for one HTTP delivery, independent of the worker's page size. */
+export const MAX_EVENTS_PER_REQUEST = 50;
 
 export interface SendManagedEventsRequest {
   readonly events: readonly ManagedInputEvent[];
@@ -111,12 +128,22 @@ export interface SendManagedEventsRequest {
 
 export interface SendManagedEventsResponse {
   readonly data: readonly ManagedInputResource[];
+  /** For a single message, an ascending events.list cursor starting at its
+   * processed echo. Empty while pending. Discarded and failed inputs have no output. */
+  readonly result_page?: string;
 }
 
 // ── Events a session emits ───────────────────────────────────────────────────────────────────
 
+export interface ManagedSessionError {
+  readonly type: string;
+  readonly message: string;
+}
+
+/** The outcome belongs to this turn. Older workers omitted it on end_turn. */
 export type ManagedStopReason =
-  | { readonly type: "end_turn" }
+  | { readonly type: "end_turn"; readonly outcome?: "completed" | "cancelled" }
+  | { readonly type: "end_turn"; readonly outcome: "failed"; readonly error: ManagedSessionError }
   | { readonly type: "requires_action"; readonly event_ids: readonly string[] };
 
 /** Tokens one model request used, as `span.model_request_end` reports them. */
@@ -158,13 +185,13 @@ export type ManagedOutputEvent =
   | { readonly type: "session.status_running" }
   | { readonly type: "session.status_idle"; readonly stop_reason: ManagedStopReason }
   | { readonly type: "session.status_rescheduled" }
-  | { readonly type: "session.error"; readonly error: { readonly type: string; readonly message: string } };
+  | { readonly type: "session.error"; readonly error: ManagedSessionError };
 
 /** One entry of a session's event history: what was sent and what the session emitted. */
-export type ManagedEventResource = (ManagedInputEvent | ManagedOutputEvent) & {
+export type ManagedEventResource = ManagedInputResource | (ManagedOutputEvent & {
   readonly id: string;
   readonly processed_at: string | null;
-};
+});
 
 export interface ListSessionEventsOptions {
   readonly limit?: number;

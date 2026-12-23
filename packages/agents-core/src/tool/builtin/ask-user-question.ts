@@ -9,7 +9,7 @@ import type {
   QuestionResponse,
   QuestionResult,
 } from "../questions.ts";
-import type { ToolResult } from "../types.ts";
+import type { Tool, ToolResult } from "../types.ts";
 
 const QUESTION_DISMISSED_MESSAGE = "User dismissed the question without answering.";
 const QUESTION_UNSUPPORTED_FAILURE_MESSAGE =
@@ -68,68 +68,76 @@ const ASK_USER_QUESTION_DESCRIPTION = [
   "- Answers come back keyed by question text with the chosen option labels as values, so keep question texts unique across the call and option labels unique within each question",
   "- You can ask 1-4 questions at a time; group related questions to minimize interruptions",
   "- If you recommend a specific option, list it first and append \"(Recommended)\" to its label",
-  "- Set background=true when you can keep working without the answer. This starts a background question task and returns a task_id immediately when background tasks are available. The answer arrives automatically in a later turn; continue with other work and never fabricate or predict the answer.",
 ].join("\n");
+const BACKGROUND_NOTE = "- Set background=true when you can keep working without the answer. This starts a background question task and returns a task_id immediately when background tasks are available. The answer arrives automatically in a later turn; continue with other work and never fabricate or predict the answer.";
 
-export const askUserQuestionTool = defineTool({
-  name: "AskUserQuestion",
-  description: ASK_USER_QUESTION_DESCRIPTION,
-  parameters: AskUserQuestionInput,
-  resolve: (args) => ({
-    approvalRule: "AskUserQuestion",
-    accesses: ToolAccesses.none(),
-    display: {
-      title: args.background === true ? "Start background question" : "Ask user question",
-      detail: questionDescription(args.questions),
-    },
-    run: async (ctx): Promise<ToolResult> => {
-      // Continuation of a durable suspension: the caller's answer arrived via Runner.resume.
-      if (ctx.resumed !== undefined) {
-        return questionResultToToolResult(ctx.resumed.answer as QuestionResult);
-      }
-      // Guard the answer-keying contract before asking: duplicate question texts or
-      // option labels make the returned answers ambiguous. Fail soft with a retry hint.
-      const uniquenessError = questionUniquenessError(args.questions);
-      if (uniquenessError !== null) return textResult(uniquenessError, true);
-      if (args.background === true) {
-        const spawnQuestion = ctx.background?.spawnQuestion?.bind(ctx.background);
-        if (spawnQuestion === undefined) {
-          return textResult("Background questions are unavailable because no BackgroundManager is attached.", true);
+function buildQuestionTool(background: boolean): Tool {
+  return defineTool({
+    name: "AskUserQuestion",
+    description: background ? ASK_USER_QUESTION_DESCRIPTION + "\n" + BACKGROUND_NOTE : ASK_USER_QUESTION_DESCRIPTION,
+    parameters: background ? AskUserQuestionInput : AskUserQuestionInput.omit({ background: true }).strict(),
+    resolve: (args: AskUserQuestionInput) => ({
+      approvalRule: "AskUserQuestion",
+      accesses: ToolAccesses.none(),
+      display: {
+        title: args.background === true ? "Start background question" : "Ask user question",
+        detail: questionDescription(args.questions),
+      },
+      run: async (ctx): Promise<ToolResult> => {
+        // Continuation of a durable suspension: the caller's answer arrived via Runner.resume.
+        if (ctx.resumed !== undefined) {
+          return questionResultToToolResult(ctx.resumed.answer as QuestionResult);
         }
-        const task = spawnQuestion(
-          (signal) => executeQuestion(ctx.responder, args, { turnId: ctx.turnId, toolCallId: ctx.toolCallId, signal }),
-          questionDescription(args.questions),
-          {
-            questionCount: args.questions.length,
-            ...(ctx.address !== undefined ? { parentAddress: ctx.address } : {}),
-            toolCallId: ctx.toolCallId,
-          },
-        );
-        return textResult(
-          [
-            `task_id: ${task.taskId}`,
-            `description: ${questionDescription(args.questions)}`,
-            `status: ${task.status}`,
-            "automatic_notification: true",
-            "next_step: Continue your current work; the answer will arrive automatically when the user responds — do not poll.",
-          ].join("\n"),
-        );
-      }
-      // No responder at all, or one that says nobody is attached (headless / durable session):
-      // suspend instead of failing — the questions surface on the paused run and the answer
-      // comes back through Runner.resume. A LIVE responder WITHOUT requestQuestion stays the
-      // soft-failure path below: that client is present but cannot render questions, so
-      // pausing durably would hang the conversation.
-      if (ctx.responder === undefined || ctx.responder.isLiveQuestioner?.() === false) {
-        ctx.suspend({ kind: "question", display: { questions: toQuestionItems(args.questions) } });
-        // suspend() must interrupt (typed `never`); a non-conforming context falling
-        // through would misreport the pause as the "unsupported" soft failure below.
-        throw new Error("ToolRunContext.suspend() returned instead of interrupting the run — non-conforming implementation.");
-      }
-      return executeQuestion(ctx.responder, args, { turnId: ctx.turnId, toolCallId: ctx.toolCallId, signal: ctx.signal });
-    },
-  }),
-});
+        // Guard the answer-keying contract before asking: duplicate question texts or
+        // option labels make the returned answers ambiguous. Fail soft with a retry hint.
+        const uniquenessError = questionUniquenessError(args.questions);
+        if (uniquenessError !== null) return textResult(uniquenessError, true);
+        if (args.background === true) {
+          const spawnQuestion = ctx.background?.spawnQuestion?.bind(ctx.background);
+          if (spawnQuestion === undefined) {
+            return textResult("Background questions are unavailable because no BackgroundManager is attached.", true);
+          }
+          const task = spawnQuestion(
+            (signal) => executeQuestion(ctx.responder, args, { turnId: ctx.turnId, toolCallId: ctx.toolCallId, signal }),
+            questionDescription(args.questions),
+            {
+              questionCount: args.questions.length,
+              ...(ctx.address !== undefined ? { parentAddress: ctx.address } : {}),
+              toolCallId: ctx.toolCallId,
+            },
+          );
+          return textResult(
+            [
+              `task_id: ${task.taskId}`,
+              `description: ${questionDescription(args.questions)}`,
+              `status: ${task.status}`,
+              "automatic_notification: true",
+              "next_step: Continue your current work; the answer will arrive automatically when the user responds — do not poll.",
+            ].join("\n"),
+          );
+        }
+        // No responder at all, or one that says nobody is attached (headless / durable session):
+        // suspend instead of failing — the questions surface on the paused run and the answer
+        // comes back through Runner.resume. A LIVE responder WITHOUT requestQuestion stays the
+        // soft-failure path below: that client is present but cannot render questions, so
+        // pausing durably would hang the conversation.
+        if (ctx.responder === undefined || ctx.responder.isLiveQuestioner?.() === false) {
+          ctx.suspend({ kind: "question", display: { questions: toQuestionItems(args.questions) } });
+          // suspend() must interrupt (typed `never`); a non-conforming context falling
+          // through would misreport the pause as the "unsupported" soft failure below.
+          throw new Error("ToolRunContext.suspend() returned instead of interrupting the run — non-conforming implementation.");
+        }
+        return executeQuestion(ctx.responder, args, { turnId: ctx.turnId, toolCallId: ctx.toolCallId, signal: ctx.signal });
+      },
+    }),
+  });
+}
+
+const localQuestion = buildQuestionTool(true);
+const foregroundQuestion = buildQuestionTool(false);
+export const askUserQuestionTool: Tool = {
+  ...localQuestion, forExecution: policy => policy.localTasks ? localQuestion : foregroundQuestion,
+};
 
 async function executeQuestion(
   responder: QuestionResponder | undefined,

@@ -16,8 +16,12 @@ export class RedactingSessionStore implements SessionStore {
   private readonly inner: SessionStore;
   private readonly options: RedactingStoreOptions;
 
+  readonly putSessionSettings?: SessionStore["putSessionSettings"];
+
   constructor(inner: SessionStore, options: RedactingStoreOptions = {}) {
     this.inner = inner;
+    if (inner.putSessionSettings) this.putSessionSettings = values =>
+      inner.putSessionSettings!(options.redactState ? redactDeep(values, options) as Record<string, unknown> : values);
     this.options = options;
   }
 
@@ -36,6 +40,10 @@ export class RedactingSessionStore implements SessionStore {
 
   async putState(key: StateKey, value: unknown): Promise<void> {
     await this.inner.putState(key, this.options.redactState ? redactDeep(value, this.options) : value);
+  }
+
+  beginStateSnapshot(): () => void {
+    return this.inner.beginStateSnapshot?.() ?? (() => {});
   }
 
   getState(key: StateKey): Promise<unknown | null> {

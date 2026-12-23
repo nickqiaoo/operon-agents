@@ -22,8 +22,9 @@ import type { ThinkingLevel } from "../llm/model.ts";
 import { ConfigError, type FileResolverOptions, formatConfigError, resolveFromFiles } from "./file-source.ts";
 import {
   type AgentFrameworkConfig,
-  HookDefConfigSchema,
+  HooksConfigSchema,
   McpServerConfigSchema,
+  ModelSettingsSchema,
   type PluginRef,
   PermissionRuleConfigSchema,
   type SessionPolicy,
@@ -61,7 +62,7 @@ export const SessionConfigSchema = z.strictObject({
   /** `provider/model` id. */
   model: z.string().min(1).optional(),
   /** How the default agent's model behaves (`maxTokens`, `temperature`, `reasoning`, …). */
-  modelSettings: z.record(z.string(), z.unknown()).optional(),
+  modelSettings: ModelSettingsSchema.optional(),
   thinking: z.string().min(1).optional(),
   /** Name of an agent registered on the harness. Omitted: the builtin default profile. */
   agent: z.string().min(1).optional(),
@@ -77,7 +78,7 @@ export const SessionConfigSchema = z.strictObject({
   appendSystemPrompt: z.string().optional(),
   mcp: SessionMcpConfigSchema.optional(),
   skills: SkillsConfigSchema.optional(),
-  hooks: z.array(HookDefConfigSchema).optional(),
+  hooks: HooksConfigSchema.optional(),
   permission: SessionPermissionConfigSchema.optional(),
   /** Per-extension parameters by extension id; `false` skips that extension for this session. */
   extensions: z.record(z.string(), z.unknown()).optional(),
@@ -168,6 +169,13 @@ export function inlineMcpSecretPaths(config: SessionConfig): string[] {
   return paths;
 }
 
+/** The MCP transports a host runs under `policy`; undefined means all of them. Tenants that share a
+ *  process never get stdio: the server would be a child of the process they share. */
+export function allowedMcpTransports(policy: { readonly strictIsolation?: boolean; readonly allowedMcpTransports?: readonly ("http" | "stdio")[] } | undefined): readonly ("http" | "stdio")[] | undefined {
+  if (policy?.strictIsolation !== true) return policy?.allowedMcpTransports;
+  return (policy.allowedMcpTransports ?? ["http"]).filter((kind) => kind === "http");
+}
+
 /** Why `config` is not allowed under `policy`, or undefined when it is. */
 export function sessionPolicyViolation(config: SessionConfig, policy: SessionPolicy | undefined): { readonly field: string; readonly reason: string } | undefined {
   if (policy === undefined) return undefined;
@@ -176,9 +184,7 @@ export function sessionPolicyViolation(config: SessionConfig, policy: SessionPol
   if (mode !== undefined && allowedModes !== undefined && !allowedModes.includes(mode)) {
     return { field: "permission.mode", reason: `permission mode "${mode}" is not allowed here (allowed: ${allowedModes.join(", ") || "none"})` };
   }
-  const transports = policy.strictIsolation === true
-    ? (policy.allowedMcpTransports ?? ["http", "stdio"]).filter((kind) => kind === "http")
-    : policy.allowedMcpTransports;
+  const transports = allowedMcpTransports(policy);
   if (transports !== undefined && config.mcp !== undefined && config.mcp !== false) {
     for (const [name, server] of Object.entries(config.mcp.servers)) {
       if (!transports.includes(server.transport)) {
@@ -189,10 +195,8 @@ export function sessionPolicyViolation(config: SessionConfig, policy: SessionPol
   return undefined;
 }
 
-function thinkingLevelOf(thinking: AgentFrameworkConfig["thinking"]): ThinkingLevel | undefined {
-  if (thinking === undefined) return undefined;
-  if (thinking.mode === "off") return "off" as ThinkingLevel;
-  return thinking.effort as ThinkingLevel | undefined;
+function thinkingLevelOf(thinking: AgentFrameworkConfig["thinking"]): ThinkingLevel | "off" | undefined {
+  return thinking?.mode === "off" ? "off" : thinking?.effort;
 }
 
 /**
@@ -219,6 +223,7 @@ export function normalizeHarnessConfig(raw: unknown): HarnessConfig {
   });
   const defaults = defined({
     model: file.model,
+    modelSettings: file.modelSettings,
     agent: file.agent,
     tools: file.tools,
     disabledTools: file.disabledTools,

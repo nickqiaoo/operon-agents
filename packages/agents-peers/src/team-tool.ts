@@ -8,8 +8,7 @@
  */
 import { z } from "zod";
 import type { Tool, ToolResult } from "operon-agents-core";
-import { defineTool } from "./define-tool.ts";
-import type { AgentRef } from "./directory.ts";
+import { defineTool, peerRow, text } from "./define-tool.ts";
 import type { PeerExtensionOptions, PeerNetworkHandle, TeamCaller } from "./network.ts";
 
 /** One spawnable teammate type as the `Team` tool advertises it: the key the model passes as
@@ -51,21 +50,6 @@ function teamInputSchema(typeDescription: string) {
     z.object({ op: z.literal("list").describe("List the members of teams you created, with their status.") }),
     z.object({ op: z.literal("inbox").describe("Read messages routed to you that never reached your conversation.") }),
   ]);
-}
-
-function memberRow(ref: AgentRef): Record<string, unknown> {
-  return {
-    name: ref.name ?? ref.agentId,
-    ...(ref.name !== undefined ? { id: ref.agentId } : {}),
-    type: ref.type,
-    status: ref.status,
-    ...(ref.description !== undefined ? { description: ref.description } : {}),
-    ...(ref.labels !== undefined && ref.labels.length > 0 ? { teams: ref.labels } : {}),
-  };
-}
-
-function text(body: string, details?: Record<string, unknown>, isError?: boolean): ToolResult {
-  return { content: [{ type: "text", text: body }], ...(details !== undefined ? { details } : {}), ...(isError === true ? { isError: true } : {}) };
 }
 
 export function buildTeamTool(network: PeerNetworkHandle, sessionIdOf: () => string | undefined, options: PeerExtensionOptions, teammateTypes: readonly TeammateTypeInfo[] = []): Tool {
@@ -154,7 +138,7 @@ export function buildTeamTool(network: PeerNetworkHandle, sessionIdOf: () => str
         if (args.op === "list") {
           const members = await network.ownedMembers(selfId);
           return text(
-            members.length === 0 ? "You have no team members. Team create, then Team spawn." : JSON.stringify({ you: selfId, members: members.map(memberRow) }, null, 2),
+            members.length === 0 ? "You have no team members. Team create, then Team spawn." : JSON.stringify({ you: selfId, members: members.map((ref) => peerRow(ref)) }, null, 2),
             { op: args.op, count: members.length },
           );
         }

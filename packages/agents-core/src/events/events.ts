@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { Message, TextContent, ThinkingContent, Usage } from "../protocol/index.ts";
 import type { LoadedToolSchema, PromptOrigin } from "../store/origin.ts";
 import type { ToolInputRequest, ToolResult, ToolUpdate } from "../tool/types.ts";
-import type { SteerDiscardReason } from "../loop/steer.ts";
-import type { PendingRunInterrupt } from "../loop/interruption.ts";
+import type { SteerDiscardReason } from "../conversation/steer.ts";
+import type { PendingRunInterrupt } from "../conversation/interruption.ts";
+import type { ExecutionUsage } from "../conversation/turn.ts";
 import type { ModelSettings } from "../llm/model.ts";
 import type { SkillActivationTrigger } from "../capabilities/skills/service.ts";
 import type { SkillSource } from "../capabilities/skills/types.ts";
@@ -84,7 +85,7 @@ export type AgentEventBody =
   // `Agent`/`agent_<name>`/`Workflow` delegation) — absent for the root agent. Lets consumers
   // nest a sub-agent's steps under the exact spawning tool call, not from event ordering.
   | { readonly type: "agent.started"; readonly agent: string; readonly parentToolCallId?: string }
-  | { readonly type: "agent.ended"; readonly agent: string }
+  | { readonly type: "agent.ended"; readonly agent: string; readonly executionUsage?: ExecutionUsage }
   | { readonly type: "turn.started"; readonly turnId: string; readonly origin?: PromptOrigin }
   | {
       readonly type: "turn.ended";
@@ -148,7 +149,7 @@ export type AgentEventBody =
     }
   // ── Content: completed parts are recorded; deltas are live-only. The upstream streaming
   // AssistantMessageEvent (@earendil-works/pi-ai) is decomposed into these at the emit site
-  // (run-turn). ──
+  // (`AgentStep`). ──
   | { readonly type: "content.part"; readonly turnId: string; readonly step: number; readonly part: TextContent | ThinkingContent }
   | { readonly type: "assistant.delta"; readonly turnId: string; readonly delta: string }
   | { readonly type: "thinking.delta"; readonly turnId: string; readonly delta: string }
@@ -177,6 +178,8 @@ export type AgentEventBody =
       readonly summary: string;
       /** Pinned so live and replay build a byte-identical summary message. */
       readonly summaryTimestamp?: number;
+      /** Positions in the replaced prefix copied immediately after the summary. */
+      readonly retained?: readonly number[];
       /** See `CompactionSummaryOrigin.loadedTools`. */
       readonly loadedTools?: readonly LoadedToolSchema[];
     }
@@ -192,7 +195,8 @@ export type AgentEventBody =
       readonly origin: PromptOrigin;
       readonly message: Message;
     }
-  // A queued message the model will never see: the run was cancelled, or a guardrail refused it.
+  // A queued message the model will never see: the run was cancelled, a guardrail refused it, or
+  // the user took it back.
   // It closes that `steer.queued` the way a consumption would.
   | { readonly type: "steer.discarded"; readonly steerId: string; readonly reason: SteerDiscardReason }
   // ── Tool lifecycle ──
@@ -202,16 +206,16 @@ export type AgentEventBody =
   // call's result is where a durable summary belongs.
   // `environment` names where the call runs — present only in a session with several
   // environments (absent = the single environment, as it always was).
-  | { readonly type: "tool.call.started"; readonly toolCallId: string; readonly toolName: string; readonly args: unknown; readonly parentToolCallId?: string; readonly environment?: string }
+  | { readonly type: "tool.call.started"; readonly toolCallId: string; readonly toolName: string; readonly args: unknown; readonly parentToolCallId?: string; readonly environment?: string; readonly controlFlow?: boolean }
   | { readonly type: "tool.call.delta"; readonly turnId: string; readonly toolCallId: string; readonly toolName?: string; readonly argumentsPart: string }
   // The `auto`-mode judge is deciding whether a call may run. The call has not started: a call
   // it clears is announced by `tool.call.started`, once every call of its batch is cleared.
   | { readonly type: "tool.review.started" | "tool.review.ended"; readonly toolCallId: string; readonly toolName: string }
   | { readonly type: "tool.progress"; readonly toolCallId: string; readonly toolName: string; readonly args: unknown; readonly update: ToolUpdate; readonly parentToolCallId?: string }
   // A running tool call has entered its detachable window: the UI may offer "move to background",
-  // which fires `session.service("background").detach(toolCallId)`. Emitted once when the call becomes detachable;
+  // which fires `session.service("background").requestDetach(toolCallId, executionId)`. Emitted once when the call becomes detachable;
   // its later `tool.result` (carrying `details.movedToBackground` + `taskId` if detached) ends it.
-  | { readonly type: "tool.detachable"; readonly toolCallId: string; readonly toolName: string }
+  | { readonly type: "tool.detachable"; readonly toolCallId: string; readonly toolName: string; readonly executionId: string }
   | { readonly type: "tool.result"; readonly toolCallId: string; readonly toolName: string; readonly result: ToolResult; readonly isError: boolean; readonly parentToolCallId?: string; readonly environment?: string }
   // A running tool call suspended instead of producing a result: it asked for caller input
   // (`request` present) or a foreground sub-agent under it paused. Pairs with the earlier
@@ -266,6 +270,8 @@ export type AgentEventBody =
   | { readonly type: "compaction.started"; readonly trigger: string; readonly instruction?: string }
   | {
       readonly type: "compaction.completed";
+      readonly trigger?: string;
+      readonly summary?: string;
       readonly tokensBefore: number;
       readonly tokensAfter: number;
       readonly compactedCount: number;
@@ -365,7 +371,7 @@ export type LiveOnlyEvent = Extract<
  *   exists to avoid paying for at every read.
  *
  * `turn.step.started` was removed by this test: `step` is the count of assistant messages
- * within the turn and `stepId` is literally `${turnId}.${step}` (see loop/turn-step.ts), so
+ * within the turn and `stepId` is literally `${turnId}.${step}` (see loop/agent-step.ts), so
  * the record duplicated derivable data — and journaling it grew the log linearly in steps.
  * It remains a live event; only its record is gone.
  */

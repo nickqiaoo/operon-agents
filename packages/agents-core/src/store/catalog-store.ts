@@ -11,6 +11,29 @@ import {
 
 export type DurableSessionState = "idle" | "interrupted";
 
+/** The title a `meta` state write carries: `undefined` when it says nothing about it, `null` when
+ *  it clears it. */
+export function sessionMetaTitle(value: unknown): string | null | undefined {
+  if (typeof value !== "object" || value === null || !("title" in value)) return undefined;
+  const title = (value as { readonly title?: unknown }).title;
+  return typeof title === "string" ? title : title === undefined ? null : undefined;
+}
+
+/** A summary's `usage`, from the JSON a catalog keeps; nothing when absent or unreadable. */
+export function usageField(json: unknown): { readonly usage?: Usage } {
+  if (typeof json !== "string" || json === "") return {};
+  try {
+    const parsed = JSON.parse(json) as Partial<Usage> | null;
+    return typeof parsed?.totalTokens === "number" ? { usage: parsed as Usage } : {};
+  } catch {
+    return {};
+  }
+}
+
+export function parseDurableState(value: unknown): DurableSessionState {
+  return value === "interrupted" ? "interrupted" : "idle";
+}
+
 export interface SessionCatalogObserver {
   activity(at: number, source: "log" | "state"): void | Promise<void>;
   durableState(state: DurableSessionState, at: number): void | Promise<void>;
@@ -32,8 +55,14 @@ export class CatalogSessionStore implements SessionStore {
   readonly listStateKeys?: () => Promise<readonly StateKey[]>;
   readonly storageDir?: () => string | undefined;
 
+  readonly putSessionSettings?: SessionStore["putSessionSettings"];
+
   constructor(inner: SessionStore, observer: SessionCatalogObserver) {
     this.inner = inner;
+    if (inner.putSessionSettings) this.putSessionSettings = async values => {
+      await inner.putSessionSettings!(values);
+      await this.notify(() => this.observer.activity(Date.now(), "state"));
+    };
     this.observer = observer;
     if (inner.listStateKeys !== undefined) this.listStateKeys = () => inner.listStateKeys!();
     if (inner.storageDir !== undefined) this.storageDir = () => inner.storageDir!();
@@ -63,6 +92,10 @@ export class CatalogSessionStore implements SessionStore {
       if (key === SESSION_USAGE_KEY && this.observer.usage !== undefined) return this.observer.usage(value as Usage, at);
       return this.observer.activity(at, "state");
     });
+  }
+
+  beginStateSnapshot(): () => void {
+    return this.inner.beginStateSnapshot?.() ?? (() => {});
   }
 
   getState(key: StateKey): Promise<unknown | null> {

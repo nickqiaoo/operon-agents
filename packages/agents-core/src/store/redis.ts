@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { LogSessionStore, type StoredLogLine } from "./log-store.ts";
-import { CatalogSessionStore, type DurableSessionState, type SessionCatalogObserver } from "./catalog-store.ts";
+import { parseDurableState, sessionMetaTitle, usageField } from "./catalog-store.ts";
 import {
   type CreateSessionInput,
   type ForkSessionInput,
   generateSessionId,
   type ListSessionsFilter,
+  type SessionOwnerFilter,
   type OpenSessionOptions,
   type DeleteSessionOptions,
   type SessionHandle,
@@ -16,8 +17,8 @@ import {
   type SessionSummary,
 } from "./repository.ts";
 import { storageOver, type SessionStorage } from "./storage.ts";
-import type { SessionStore } from "./store.ts";
-import type { Usage } from "../protocol/index.ts";
+import { assertSessionLease, SessionBusyError, type SessionLease } from "./lock.ts";
+import { SESSION_USAGE_KEY, type SessionStore } from "./store.ts";
 import { encodeWorkdirKey, normalizeWorkDir } from "./workdir-key.ts";
 
 /**
@@ -42,14 +43,11 @@ function assertSafeSessionId(id: string): void {
 export interface RedisClient {
   rpush(key: string, ...values: string[]): Promise<number>;
   lrange(key: string, start: number, stop: number): Promise<string[]>;
-  del(...keys: string[]): Promise<number>;
   eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
   sadd(key: string, ...members: string[]): Promise<number>;
-  srem(key: string, ...members: string[]): Promise<number>;
   smembers(key: string): Promise<string[]>;
   hget(key: string, field: string): Promise<string | null>;
   hset(key: string, ...args: (string | Record<string, string>)[]): Promise<number>;
-  hdel(key: string, ...fields: string[]): Promise<number>;
   hgetall(key: string): Promise<Record<string, string>>;
   pipeline?(): {
     hgetall(key: string): unknown;
@@ -60,7 +58,6 @@ export interface RedisClient {
   exists(...keys: string[]): Promise<number>;
   zadd(key: string, score: number, member: string): Promise<unknown>;
   zrevrange(key: string, start: number, stop: number): Promise<string[]>;
-  zrem(key: string, ...members: string[]): Promise<number>;
   quit?(): Promise<unknown>;
 }
 
@@ -85,15 +82,59 @@ const APPEND_LUA =
   "redis.call('rpush', KEYS[1], stored); redis.call('sadd', KEYS[2], ARGV[2]); " +
   "if redis.call('exists', KEYS[3]) == 1 then redis.call('hset', KEYS[3], 'updated_at', ARGV[3]); redis.call('zadd', KEYS[4], ARGV[3], ARGV[4]); end; return tostring(seq)";
 
-const PUT_INTERRUPT_LUA =
-  "redis.call('hset',KEYS[1],ARGV[1],ARGV[2]); if redis.call('exists',KEYS[2])==1 then " +
-  "redis.call('hset',KEYS[2],'durable_state','interrupted','updated_at',ARGV[3]); " +
-  "redis.call('zadd',KEYS[3],ARGV[3],ARGV[4]); end; return 1";
-
-const DELETE_INTERRUPT_LUA =
-  "redis.call('hdel',KEYS[1],ARGV[1]); if redis.call('exists',KEYS[2])==1 then " +
-  "redis.call('hset',KEYS[2],'durable_state','idle','updated_at',ARGV[2]); " +
-  "redis.call('zadd',KEYS[3],ARGV[2],ARGV[3]); end; return 1";
+// The final key and argument are the metadata hash and fence. Ownership, state
+// change and catalog update are one command even when the old process is paused.
+const CHECK_WRITER = `
+  if redis.call('hget',KEYS[#KEYS],'write_fence') ~= ARGV[#ARGV]
+    or (redis.call('hget',KEYS[#KEYS],'deleted_at') or '') ~= '' then return 'superseded' end
+  table.remove(ARGV)
+`;
+// Change the KV and, where there is a catalog entry, stamp it active and patch one field of it.
+const WRITE_STATE = `
+  redis.call(ARGV[1],KEYS[1],unpack(ARGV,6))
+  if redis.call('exists',KEYS[2]) == 1 then
+    redis.call('hset',KEYS[2],'updated_at',ARGV[2])
+    if ARGV[4] ~= '' then redis.call('hset',KEYS[2],ARGV[4],ARGV[5]) end
+    redis.call('zadd',KEYS[3],ARGV[2],ARGV[3])
+  end
+  return 1
+`;
+const OPEN_LEASED = `
+  if redis.call('exists',KEYS[1]) == 0 or (redis.call('hget',KEYS[1],'owner_key') or '') ~= ARGV[1]
+    or (redis.call('hget',KEYS[1],'deleted_at') or '') ~= '' then return {} end
+  if tonumber(redis.call('hget',KEYS[1],'write_fence') or '0') > tonumber(ARGV[2]) then return 'superseded' end
+  redis.call('hset',KEYS[1],'write_fence',ARGV[2])
+  return redis.call('hmget',KEYS[1],'work_dir','created_at','title')
+`;
+const CREATE = `
+  if redis.call('exists',KEYS[1]) == 1 then return 0 end
+  redis.call('hset',KEYS[1],unpack(ARGV,5))
+  redis.call('hset',KEYS[2],'meta',ARGV[4])
+  redis.call('zadd',KEYS[3],ARGV[2],ARGV[1])
+  redis.call('sadd',KEYS[4],ARGV[1])
+  if ARGV[3] ~= '' then redis.call('sadd',KEYS[5],ARGV[1]) end
+  return 1
+`;
+// ARGV: owner, fence ('' without a lease), now, log key prefix ('' for a soft delete), id,
+// '1' when only that owner's session may go.
+const DELETE = `
+  local exists = redis.call('exists',KEYS[1]) == 1
+  if ARGV[6] == '1' and (not exists or (redis.call('hget',KEYS[1],'owner_key') or '') ~= ARGV[1]) then return 0 end
+  if ARGV[2] ~= '' and tonumber(redis.call('hget',KEYS[1],'write_fence') or '0') > tonumber(ARGV[2]) then return 0 end
+  if ARGV[4] == '' then
+    if not exists then return 0 end
+    redis.call('hset',KEYS[1],'deleted_at',ARGV[3],'updated_at',ARGV[3])
+    if ARGV[2] ~= '' then redis.call('hset',KEYS[1],'write_fence',ARGV[2]) end
+    redis.call('zadd',KEYS[2],ARGV[3],ARGV[5])
+  else
+    for _,addr in ipairs(redis.call('smembers',KEYS[7])) do redis.call('del',ARGV[4]..addr) end
+    redis.call('del',KEYS[1],KEYS[5],KEYS[6],KEYS[7])
+    redis.call('zrem',KEYS[2],ARGV[5])
+    redis.call('srem',KEYS[3],ARGV[5])
+    redis.call('srem',KEYS[4],ARGV[5])
+  end
+  return 1
+`;
 
 /** Tree session store for one session over a shared client. Tree/migration/blobs live in LogSessionStore. */
 export class RedisSessionStore extends LogSessionStore {
@@ -101,11 +142,28 @@ export class RedisSessionStore extends LogSessionStore {
   private readonly p: string;
   private readonly id: string;
 
-  constructor(client: RedisClient, prefix: string, id: string) {
+  private readonly lease?: SessionLease;
+
+  constructor(client: RedisClient, prefix: string, id: string, lease?: SessionLease) {
     super();
     this.client = client;
     this.p = prefix;
     this.id = id;
+    this.lease = lease;
+  }
+
+  private async write(script: string, keys: string[], args: string[]) {
+    if (!this.lease) return this.client.eval(script, keys.length, ...keys, ...args);
+    assertSessionLease(this.lease, this.id);
+    const result = await this.client.eval(CHECK_WRITER + script, keys.length + 1,
+      ...keys, this.metaKey, ...args, String(this.lease.fence));
+    if (result === "superseded") throw new SessionBusyError(this.id, "Session lease superseded");
+    return result;
+  }
+
+  private async changeState(command: "hset" | "hdel", fields: string[], patch = "", value = "") {
+    await this.write(WRITE_STATE, [this.stateKey, this.metaKey, this.sessionsKey],
+      [command, String(Date.now()), this.id, patch, value, ...fields]);
   }
 
   private logKey(address: string): string {
@@ -133,19 +191,9 @@ export class RedisSessionStore extends LogSessionStore {
   }
 
   protected async appendLine(address: string, line: string): Promise<string> {
-    const sequence = await this.client.eval(
-      APPEND_LUA,
-      5,
-      this.logKey(address),
-      this.addrsKey,
-      this.metaKey,
-      this.sessionsKey,
-      this.sequenceKey,
-      line,
-      address,
-      String(Date.now()),
-      this.id,
-    );
+    const sequence = await this.write(APPEND_LUA,
+      [this.logKey(address), this.addrsKey, this.metaKey, this.sessionsKey, this.sequenceKey],
+      [line, address, String(Date.now()), this.id]);
     return normalizeRedisSequence(String(sequence));
   }
 
@@ -164,7 +212,7 @@ export class RedisSessionStore extends LogSessionStore {
   }
 
   protected async rewriteLines(address: string, lines: readonly StoredLogLine[]): Promise<void> {
-    await this.client.eval(REWRITE_LUA, 1, this.logKey(address), ...lines.map((line) => `${line.sequence}|${line.line}`));
+    await this.write(REWRITE_LUA, [this.logKey(address)], lines.map((line) => `${line.sequence}|${line.line}`));
   }
 
   protected async listShardAddresses(): Promise<readonly string[]> {
@@ -177,38 +225,21 @@ export class RedisSessionStore extends LogSessionStore {
   }
 
   async putState(key: string, value: unknown): Promise<void> {
-    if (key === "interrupt") {
-      await this.client.eval(
-        PUT_INTERRUPT_LUA,
-        3,
-        this.stateKey,
-        this.metaKey,
-        this.sessionsKey,
-        key,
-        JSON.stringify(value ?? null),
-        String(Date.now()),
-        this.id,
-      );
-      return;
-    }
-    await this.client.hset(this.stateKey, key, JSON.stringify(value ?? null));
+    const encoded = JSON.stringify(value ?? null);
+    const fields = [key, encoded];
+    if (key === "interrupt") return this.changeState("hset", fields, "durable_state", "interrupted");
+    if (key === SESSION_USAGE_KEY) return this.changeState("hset", fields, "usage", encoded);
+    const title = key === "meta" ? sessionMetaTitle(value) : undefined;
+    return this.changeState("hset", fields, title === undefined ? "" : "title", title ?? "");
+  }
+
+  async putSessionSettings(values: Readonly<Record<string, unknown>>): Promise<void> {
+    const fields = Object.entries(values).flatMap(([key, value]) => [key, JSON.stringify(value ?? null)]);
+    if (fields.length > 0) await this.changeState("hset", fields);
   }
 
   async deleteState(key: string): Promise<void> {
-    if (key === "interrupt") {
-      await this.client.eval(
-        DELETE_INTERRUPT_LUA,
-        3,
-        this.stateKey,
-        this.metaKey,
-        this.sessionsKey,
-        key,
-        String(Date.now()),
-        this.id,
-      );
-      return;
-    }
-    await this.client.hdel(this.stateKey, key);
+    await this.changeState("hdel", [key], key === "interrupt" ? "durable_state" : "", "idle");
   }
 
   async listStateKeys(): Promise<readonly string[]> {
@@ -226,6 +257,7 @@ export class RedisSessionStore extends LogSessionStore {
 }
 
 export class RedisSessionRepository implements SessionRepository {
+  readonly distributed = true;
   private readonly client: RedisClient;
   private readonly p: string;
   private readonly ownsClient: boolean;
@@ -261,37 +293,12 @@ export class RedisSessionRepository implements SessionRepository {
   private sequenceKey(id: string): string {
     return `${this.p}:s:${id}:sequence`;
   }
-  private storeFor(id: string): SessionStore {
-    const raw = new RedisSessionStore(this.client, this.p, id);
-    const observer: SessionCatalogObserver = {
-      // APPEND_LUA and interruption state scripts already advance metadata atomically.
-      activity: async (updatedAt, source) => {
-        if (source === "log" || (await this.client.exists(this.metaKey(id))) === 0) return;
-        await this.client.hset(this.metaKey(id), "updated_at", String(updatedAt));
-        await this.client.zadd(this.sessionsKey, updatedAt, id);
-      },
-      durableState: () => undefined,
-      usage: async (usage) => {
-        if ((await this.client.exists(this.metaKey(id))) === 0) return;
-        await this.client.hset(this.metaKey(id), "usage", JSON.stringify(usage));
-      },
-      metadata: async (value, updatedAt) => {
-        const title = sessionMetaTitle(value);
-        if ((await this.client.exists(this.metaKey(id))) === 0) return;
-        await this.client.hset(
-          this.metaKey(id),
-          ...(title !== undefined ? ["title", title ?? ""] : []),
-          "updated_at",
-          String(updatedAt),
-        );
-        await this.client.zadd(this.sessionsKey, updatedAt, id);
-      },
-    };
-    return new CatalogSessionStore(raw, observer);
+  private storeFor(id: string, lease?: SessionLease): SessionStore {
+    return new RedisSessionStore(this.client, this.p, id, lease);
   }
 
-  private async writeMeta(meta: SessionMeta): Promise<void> {
-    await this.client.hset(this.metaKey(meta.id), {
+  private fields(meta: SessionMeta): Record<string, string> {
+    return {
       id: meta.id,
       work_dir: meta.workDir,
       owner_key: meta.ownerKey ?? "",
@@ -300,7 +307,11 @@ export class RedisSessionRepository implements SessionRepository {
       created_at: String(meta.createdAt),
       updated_at: String(meta.updatedAt),
       durable_state: meta.durableState ?? "idle",
-    });
+    };
+  }
+
+  private async writeMeta(meta: SessionMeta): Promise<void> {
+    await this.client.hset(this.metaKey(meta.id), this.fields(meta));
     await this.client.zadd(this.sessionsKey, meta.updatedAt, meta.id);
     await this.client.sadd(this.wdKey(meta.workDir), meta.id);
     if (meta.ownerKey !== undefined) await this.client.sadd(this.okKey(meta.ownerKey), meta.id);
@@ -320,34 +331,45 @@ export class RedisSessionRepository implements SessionRepository {
     };
   }
 
-  // Known limitation (create/fork): the commands below are not wrapped in a MULTI/transaction,
-  // so a mid-sequence failure can leave a partial session (meta without state; a fork with a
-  // partly copied log). writeMeta runs first and gates existence, so a partial is inert (open()
-  // still resolves) rather than corrupt; recovery is delete-then-recreate. The per-append work
-  // (log line + addrs + activity stamp) IS atomic — see APPEND_LUA. Acceptable for a secondary backend.
+  // Known limitation (fork): its commands are not one script, so a mid-sequence failure can leave
+  // copied keys with no catalog entry. Those are inert (open() does not find them) and a purge of
+  // the id removes them. Everything else that writes is one atomic script.
   async create(input: CreateSessionInput): Promise<SessionHandle> {
     const id = input.id ?? generateSessionId();
     assertSafeSessionId(id);
-    if ((await this.client.exists(this.metaKey(id))) > 0) throw new SessionRepositoryConflictError(id);
     const workDir = normalizeWorkDir(input.workDir);
     const now = Date.now();
     const meta: SessionMeta = { id, workDir, ownerKey: input.ownerKey, title: input.title, createdAt: now, updatedAt: now };
-    await this.writeMeta(meta);
-    const store = this.storeFor(id);
-    await store.putState("meta", meta);
-    return { id, workDir, createdAt: now, store };
+    const { lease } = input;
+    if (lease) assertSessionLease(lease, id);
+    const created = await this.client.eval(CREATE, 5, this.metaKey(id), this.stateKey(id),
+      this.sessionsKey, this.wdKey(workDir), this.okKey(input.ownerKey ?? ""),
+      id, String(now), input.ownerKey ?? "", JSON.stringify(meta),
+      ...Object.entries(this.fields(meta)).flat(), "write_fence", String(lease?.fence ?? 0));
+    if (!created) throw new SessionRepositoryConflictError(id);
+    return { id, workDir, createdAt: now, store: this.storeFor(id, lease) };
   }
 
   async open(id: string, options?: OpenSessionOptions): Promise<SessionHandle | undefined> {
+    const lease = options?.lease;
+    if (lease) {
+      assertSessionLease(lease, id);
+      const result = await this.client.eval(OPEN_LEASED, 1, this.metaKey(id), options?.ownerKey ?? "", String(lease.fence));
+      if (result === "superseded") throw new SessionBusyError(id, "Session lease superseded");
+      if (!Array.isArray(result) || !result.length) return undefined;
+      return { id, workDir: String(result[0]), createdAt: Number(result[1]),
+        metadata: { ownerKey: options?.ownerKey, title: result[2] || undefined },
+        store: this.storeFor(id, lease) };
+    }
     const m = await this.client.hgetall(this.metaKey(id));
-    if (m.id === undefined) return undefined;
+    if (m.id === undefined || (options?.ownerKey !== undefined && m.owner_key !== options.ownerKey)) return undefined;
     if (m.deleted_at && options?.includeDeleted !== true) return undefined;
-    return { id, workDir: m.work_dir!, createdAt: Number(m.created_at), store: this.storeFor(id) };
+    return { id, workDir: m.work_dir!, createdAt: Number(m.created_at), metadata: this.summarize(m), store: this.storeFor(id) };
   }
 
-  async get(id: string): Promise<SessionSummary | undefined> {
+  async get(id: string, options?: SessionOwnerFilter): Promise<SessionSummary | undefined> {
     const metadata = await this.client.hgetall(this.metaKey(id));
-    return metadata.id === undefined ? undefined : this.summarize(metadata);
+    return metadata.id === undefined || (options?.ownerKey !== undefined && metadata.owner_key !== options.ownerKey) ? undefined : this.summarize(metadata);
   }
 
   async list(filter?: ListSessionsFilter): Promise<readonly SessionSummary[]> {
@@ -381,13 +403,14 @@ export class RedisSessionRepository implements SessionRepository {
         .map((meta) => this.summarize(meta));
     }
     return rows
+      .filter((row) => filter?.ownerKey === undefined || row.ownerKey === filter.ownerKey)
       .filter((row) => filter?.includeDeleted === true || row.deletedAt === undefined)
       .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id));
   }
 
   async fork(sourceId: string, input?: ForkSessionInput): Promise<SessionHandle> {
     const src = await this.client.hgetall(this.metaKey(sourceId));
-    if (src.id === undefined || src.deleted_at) throw new SessionRepositoryNotFoundError(sourceId);
+    if (src.id === undefined || src.deleted_at || (input?.sourceOwnerKey !== undefined && src.owner_key !== input.sourceOwnerKey)) throw new SessionRepositoryNotFoundError(sourceId);
     const workDir = src.work_dir!;
     const id = input?.id ?? generateSessionId();
     assertSafeSessionId(id);
@@ -422,33 +445,29 @@ export class RedisSessionRepository implements SessionRepository {
   }
 
   async delete(id: string, options?: DeleteSessionOptions): Promise<void> {
-    if (options?.purge !== true) {
-      if ((await this.client.exists(this.metaKey(id))) === 0) return;
-      const deletedAt = Date.now();
-      await this.client.hset(this.metaKey(id), "deleted_at", String(deletedAt), "updated_at", String(deletedAt));
-      await this.client.zadd(this.sessionsKey, deletedAt, id);
-      return;
-    }
-    const m = await this.client.hgetall(this.metaKey(id));
-    const addrs = await this.client.smembers(this.addrsKey(id));
-    const keys = [this.stateKey(id), this.sequenceKey(id), this.addrsKey(id), this.metaKey(id), ...addrs.map((a) => this.logKey(id, a))];
-    await this.client.del(...keys);
-    await this.client.zrem(this.sessionsKey, id);
-    if (m.work_dir !== undefined) await this.client.srem(this.wdKey(m.work_dir), id);
-    if (m.owner_key) await this.client.srem(this.okKey(m.owner_key), id);
+    const lease = options?.lease;
+    // The index keys of a purge come from the entry itself; who may touch it is the script's to say.
+    const meta = await this.client.hgetall(this.metaKey(id));
+    if (lease) assertSessionLease(lease, id);
+    await this.client.eval(DELETE, 7, this.metaKey(id), this.sessionsKey, this.wdKey(meta.work_dir ?? ""), this.okKey(meta.owner_key ?? ""),
+      this.stateKey(id), this.sequenceKey(id), this.addrsKey(id),
+      options?.ownerKey ?? "", lease ? String(lease.fence) : "", String(Date.now()), options?.purge ? this.logKey(id, "") : "", id,
+      lease !== undefined || options?.ownerKey !== undefined ? "1" : "");
     // Blobs are content-addressed and possibly shared across sessions; left in place (no GC).
   }
 
-  async restore(id: string): Promise<void> {
-    if ((await this.client.exists(this.metaKey(id))) === 0) return;
-    const now = Date.now();
-    await this.client.hset(this.metaKey(id), "deleted_at", "", "updated_at", String(now));
-    await this.client.zadd(this.sessionsKey, now, id);
+  async restore(id: string, options?: SessionOwnerFilter): Promise<void> {
+    await this.updateMeta(id, "deleted_at", "", options);
   }
-  async rename(id: string, title: string): Promise<void> {
-    if ((await this.client.exists(this.metaKey(id))) === 0) return;
+
+  async rename(id: string, title: string, options?: SessionOwnerFilter): Promise<void> {
+    await this.updateMeta(id, "title", title, options);
+  }
+
+  private async updateMeta(id: string, field: string, value: string, options?: SessionOwnerFilter): Promise<void> {
+    if ((await this.get(id, options)) === undefined) return;
     const now = Date.now();
-    await this.client.hset(this.metaKey(id), "title", title, "updated_at", String(now));
+    await this.client.hset(this.metaKey(id), field, value, "updated_at", String(now));
     await this.client.zadd(this.sessionsKey, now, id);
   }
 
@@ -468,27 +487,4 @@ function normalizeRedisSequence(value: string): string {
   const normalized = value.replace(/\.0$/, "");
   if (!/^[1-9]\d*$/.test(normalized)) throw new Error(`invalid Redis sequence "${value}"`);
   return normalized;
-}
-
-/** The summary's `usage`, from the meta hash's JSON field; nothing when absent or unreadable. */
-function usageField(value: string | undefined): { usage?: Usage } {
-  if (value === undefined || value === "") return {};
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    return typeof parsed === "object" && parsed !== null && typeof (parsed as { totalTokens?: unknown }).totalTokens === "number"
-      ? { usage: parsed as Usage }
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function parseDurableState(value: unknown): DurableSessionState {
-  return value === "interrupted" ? "interrupted" : "idle";
-}
-
-function sessionMetaTitle(value: unknown): string | null | undefined {
-  if (typeof value !== "object" || value === null || !("title" in value)) return undefined;
-  const title = (value as { readonly title?: unknown }).title;
-  return typeof title === "string" ? title : title === undefined ? null : undefined;
 }

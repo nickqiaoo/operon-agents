@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { Sandbox } from 'e2b';
 import { E2BEnvironment } from '../e2b/environment.ts';
-import { wrapForTaskLog, BackgroundManager, StoreBackgroundTaskPersistence, MemoryStore } from 'operon-agents-core';
+import { testToolCall } from 'operon-agents-core/internal';
+import { bashTool, wrapForTaskLog, taskOutputRef, BackgroundManager, StoreBackgroundTaskPersistence, MemoryStore } from 'operon-agents-core';
 const config = process.argv[2];
 if (config) process.loadEnvFile(config);
 assert.ok(process.env.E2B_API_KEY, 'E2B_API_KEY must be configured');
@@ -58,21 +59,18 @@ try {
   assert.equal((await logged.wait()).exitCode, 3);
   assert.equal(output, 'firstlast');
   assert.equal((await env.files.read('/tmp/environment-test/task.log.exit')).toString(), '3');
-  const detach = new AbortController();
   const attachedManager = new BackgroundManager();
-  const attached = await attachedManager.runCommandAttached(async ({ onStart, onOutput }) => {
-    const handle = await env.commands.start('printf before; sleep 1; printf after', { outputFile: '/tmp/environment-test/detach.log', retainOutput: false, onStdout: onOutput });
-    await onStart?.(handle);
-    setTimeout(() => detach.abort(), 50);
-    const result = await handle.wait();
-    return { ...result, timedOut: false, terminated: false, truncated: false };
-  }, 'detach smoke', 'detach smoke', { environment: env, logPath: '/tmp/environment-test/detach.log', foregroundSignal: new AbortController().signal, detachSignal: detach.signal, onLive: () => {} });
-  assert.equal(attached.kind, 'detached');
-  if (attached.kind === 'detached') assert.equal((await attachedManager.wait(attached.taskId, 10_000))?.status, 'completed');
+  const attached = testToolCall({ environment: env, background: attachedManager });
+  const plan = await bashTool.resolve({ command: 'printf before; sleep 5; printf after' }, attached.ctx);
+  const running = plan.run(attached.ctx);
+  const moved = await attached.detach();
+  assert.ok(moved.moved);
+  await running;
+  assert.equal((await attachedManager.wait(moved.taskId, 15_000))?.status, 'completed');
   console.log('Foreground detach retained lifecycle ownership');
   const persistence = new StoreBackgroundTaskPersistence(new MemoryStore());
   const durable = await env.commands.start('sleep 20', { outputFile: '/tmp/environment-test/recover.log', retainOutput: false });
-  await persistence.writeTask({ schemaVersion: 2, revision: 1, taskId: 'bash-real-recovery', kind: 'process', command: 'sleep 20', description: 'recovery smoke', status: 'running', startedAt: Date.now(), endedAt: null, exitCode: null, outputRef: { kind: 'file', path: '/tmp/environment-test/recover.log' }, process: { pid: durable.pid, sandboxId: env.sandbox.id } });
+  await persistence.writeTask({ schemaVersion: 2, revision: 1, taskId: 'bash-real-recovery', kind: 'process', command: 'sleep 20', description: 'recovery smoke', status: 'running', startedAt: Date.now(), endedAt: null, exitCode: null, outputRef: taskOutputRef({ kind: 'file', path: '/tmp/environment-test/recover.log', environment: env }), process: { pid: durable.pid, sandboxId: env.sandbox.id } });
   await durable.disconnect();
   const restored = new BackgroundManager();
   restored.attach({ environment: new E2BEnvironment(sandbox), persistence });
@@ -98,19 +96,19 @@ try {
   await killedShell.wait();
   if (await env.files.exists(`${signalLog}.exit`)) assert.notEqual((await env.files.read(`${signalLog}.exit`)).toString(), '0');
   console.log('BusyBox sh exit trap and termination passed');
-  // Validate tee beyond pipe capacity while the SDK client is disconnected.
+  // The child can write beyond pipe capacity even after the SDK disconnects.
   const script = "python3 -c 'import sys,time; time.sleep(0.4); sys.stdout.write(\"x\" * 2097152)'";
-  const tee = await sandbox.commands.run(wrapForTaskLog(script, '/tmp/environment-test/tee.log', undefined, true), { background: true, timeoutMs: 0, retainOutput: false });
-  await tee.disconnect();
+  const writer = await env.commands.start(script, { outputFile: '/tmp/environment-test/direct.log', retainOutput: false });
+  await writer.disconnect();
   let finished = false;
   for (let attempt = 0; attempt < 30; attempt++) {
-    if (await sandbox.files.exists('/tmp/environment-test/tee.log.exit')) { finished = true; break; }
+    if (await sandbox.files.exists('/tmp/environment-test/direct.log.exit')) { finished = true; break; }
     await new Promise(resolve => setTimeout(resolve, 200));
   }
-  assert.equal(finished, true, 'tee must finish without a connected SDK client');
-  assert.equal((await sandbox.files.getInfo('/tmp/environment-test/tee.log')).size, 2097152);
-  assert.equal(await sandbox.files.read('/tmp/environment-test/tee.log.exit'), '0');
-  console.log('Disconnected tee drained 2 MiB successfully');
+  assert.equal(finished, true, 'redirected process must finish without a connected SDK client');
+  assert.equal((await sandbox.files.getInfo('/tmp/environment-test/direct.log')).size, 2097152);
+  assert.equal(await sandbox.files.read('/tmp/environment-test/direct.log.exit'), '0');
+  console.log('Disconnected process wrote 2 MiB successfully');
 } finally {
   await sandbox.kill();
   console.log('Destroyed temporary E2B sandbox');

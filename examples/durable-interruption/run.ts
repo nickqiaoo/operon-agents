@@ -56,7 +56,7 @@ let harness = await openHarness({
   requestId: "request-42",
   audit: (event) => console.log(`[process 1 audit] ${event}`),
 });
-let session = await harness.createSession({ title: "durable-interruption-demo" });
+let session = await harness.sessions.create({ title: "durable-interruption-demo" });
 const sessionId = session.id;
 
 console.log(`session: ${sessionId}\n`);
@@ -81,7 +81,7 @@ harness = await openHarness({
   requestId: "request-42",
   audit: (event) => console.log(`[process 2 audit] ${event}`),
 });
-session = await harness.resumeSession(sessionId);
+session = await harness.sessions.resume(sessionId);
 
 // A resumed run may interrupt more than once. Approve the currently surfaced controls and
 // keep going until the root agent completes. For nested/parallel agents, the pending list

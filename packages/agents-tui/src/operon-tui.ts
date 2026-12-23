@@ -97,7 +97,7 @@ import {
 import { hasDispose, hasHiddenContent, isExpandable, isExpandedComponent } from './utils/component-capabilities.ts';
 import { isDeadTerminalError } from './utils/dead-terminal.ts';
 import { formatErrorMessage } from './utils/event-payload.ts';
-import { pickDetachableToolCalls } from './utils/foreground-task.ts';
+import { moveToolCallsToBackground, pickDetachableToolCalls } from './utils/foreground-task.ts';
 import { ImageAttachmentStore, type ImageAttachment } from './utils/image-attachment-store.ts';
 import { extractMediaAttachments, type ExtractionResult } from './utils/image-placeholder.ts';
 import { installInputLatencyProbe } from './utils/input-latency.ts';
@@ -459,23 +459,23 @@ export class OperonTui {
     let session: HarnessSession | undefined;
     let shouldReplayHistory = false;
     if (startup.sessionFlag !== undefined) {
-      const summary = await this.harness.getSessionSummary(startup.sessionFlag);
+      const summary = await this.harness.sessions.summary(startup.sessionFlag);
       if (summary === undefined) throw new Error(`Session "${startup.sessionFlag}" not found.`);
       if (resolve(summary.workDir) !== resolve(workDir)) {
         throw new Error(
           `Session "${startup.sessionFlag}" belongs to ${summary.workDir}. Run: cd ${quoteShellArg(summary.workDir)} && operon-tui --session ${quoteShellArg(startup.sessionFlag)}`,
         );
       }
-      session = await this.harness.resumeSession(startup.sessionFlag);
+      session = await this.harness.sessions.resume(startup.sessionFlag);
       shouldReplayHistory = true;
     } else if (startup.continueLast) {
-      const sessions = await this.harness.listSessions({ workDir });
+      const sessions = await this.harness.sessions.list({ workDir });
       const target = sessions[0];
       if (target === undefined) {
         this.appendStartupNotice(`No sessions to continue under "${workDir}"; starting a fresh one.`);
         session = await this.createSessionFromCurrentState();
       } else {
-        session = await this.harness.resumeSession(target.id);
+        session = await this.harness.sessions.resume(target.id);
         shouldReplayHistory = true;
       }
     } else {
@@ -1251,7 +1251,7 @@ export class OperonTui {
   private async createSessionFromCurrentState(): Promise<HarnessSession> {
     const model = this.state.appState.model.trim();
     if (model.length === 0) throw new Error(NO_MODEL_MESSAGE);
-    return this.harness.createSession({ workDir: this.state.appState.workDir });
+    return this.harness.sessions.create({ workDir: this.state.appState.workDir });
   }
 
   /** Apply the startup model, thinking level and permission mode to a freshly opened session. */
@@ -1284,7 +1284,7 @@ export class OperonTui {
 
   private async refreshSessionTitle(session: HarnessSession): Promise<void> {
     try {
-      const summary = await this.harness.getSessionSummary(session.id);
+      const summary = await this.harness.sessions.summary(session.id);
       if (this.session !== session) return;
       this.setAppState({ sessionTitle: summary?.title ?? null });
       this.updateTerminalTitle();
@@ -1324,7 +1324,7 @@ export class OperonTui {
     this.state.loadingSessions = true;
     this.state.sessionsScope = scope;
     try {
-      const sessions = await this.harness.listSessions(scope === 'all' ? {} : { workDir: this.state.appState.workDir });
+      const sessions = await this.harness.sessions.list(scope === 'all' ? {} : { workDir: this.state.appState.workDir });
       this.state.sessions = sessionRowsForPicker(sessions, this.state.appState.sessionId, this.hasSessionContent());
     } catch (error) {
       this.showError(`Failed to list sessions: ${formatErrorMessage(error)}`);
@@ -1375,7 +1375,7 @@ export class OperonTui {
 
     let session: HarnessSession;
     try {
-      session = await this.harness.resumeSession(targetSessionId);
+      session = await this.harness.sessions.resume(targetSessionId);
     } catch (error) {
       this.showError(`Failed to resume session ${targetSessionId}: ${formatErrorMessage(error)}`);
       return false;
@@ -2210,7 +2210,7 @@ export class OperonTui {
   /**
    * Ctrl-B: move the running foreground work to the background. A `!` shell command is cancelled
    * outright (it is ours, not the engine's); a detachable tool call goes through
-   * `session.detachTool`, which is what the engine's detachable window is for.
+   * `requestDetach`, which confirms the transfer after any pending output is saved.
    */
   async detachCurrentForegroundTask(): Promise<void> {
     if (this.shellOutputStreams.size > 0) {
@@ -2228,15 +2228,9 @@ export class OperonTui {
       this.showDetachHint('Nothing running can be moved to the background yet.');
       return;
     }
-    let detached = 0;
-    for (const target of targets) {
-      if (session.background?.detach(target.id) === true) detached += 1;
-    }
-    this.showDetachHint(
-      detached === 0
-        ? 'That call is no longer detachable.'
-        : `Moved ${detached === 1 ? '1 call' : `${String(detached)} calls`} to the background. /tasks to view.`,
-    );
+    this.showDetachHint('Preparing background tasks…');
+    const hint = await moveToolCallsToBackground(targets, session.background);
+    if (this.session === session) this.showDetachHint(hint);
   }
 
   /** Show a one-shot footer hint that auto-clears after DETACH_HINT_DISPLAY_MS. */
@@ -2355,7 +2349,7 @@ export class OperonTui {
         // Tear down before deleting so no events from the dying session reach the UI.
         await this.closeSession('deleting session');
       }
-      await this.harness.deleteSession(session.id);
+      await this.harness.sessions.delete(session.id);
       this.state.sessions = this.state.sessions.filter((row) => row.id !== session.id);
       if (isCurrent) {
         this.setAppState({ sessionId: '' });

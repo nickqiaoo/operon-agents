@@ -9,7 +9,7 @@
  */
 import { z } from "zod";
 import type { Tool, ToolResult } from "operon-agents-core";
-import { defineTool } from "./define-tool.ts";
+import { defineTool, peerRow, text } from "./define-tool.ts";
 import type { AgentRef } from "./directory.ts";
 import { LEAD_ALIAS, type PeerNetworkHandle } from "./network.ts";
 
@@ -25,23 +25,10 @@ const hubInput = z.discriminatedUnion("op", [
   z.object({ op: z.literal("inbox").describe("Read messages routed to you that never reached your conversation.") }),
 ]);
 
-/** What a peer is called from `self`'s seat: its own name, `lead` for the creator of one of
- *  self's teams, otherwise its id. The `id` rides along whenever it differs, for exact addressing. */
+/** A peer as `self` sees it: its own name, or `lead` for the creator of one of self's teams. */
 function rosterRow(ref: AgentRef, self: AgentRef | undefined): Record<string, unknown> {
   const leads = (self?.labels ?? []).some((label) => label.startsWith("team:") && label.slice("team:".length, label.lastIndexOf(":")) === ref.agentId);
-  const name = ref.name ?? (leads ? LEAD_ALIAS : ref.agentId);
-  return {
-    name,
-    ...(name !== ref.agentId ? { id: ref.agentId } : {}),
-    type: ref.type,
-    status: ref.status,
-    ...(ref.description !== undefined ? { description: ref.description } : {}),
-    ...(ref.labels !== undefined && ref.labels.length > 0 ? { teams: ref.labels } : {}),
-  };
-}
-
-function text(body: string, details?: Record<string, unknown>, isError?: boolean): ToolResult {
-  return { content: [{ type: "text", text: body }], ...(details !== undefined ? { details } : {}), ...(isError === true ? { isError: true } : {}) };
+  return peerRow(ref, ref.name ?? (leads ? LEAD_ALIAS : ref.agentId));
 }
 
 /**

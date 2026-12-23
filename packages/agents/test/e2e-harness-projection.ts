@@ -8,6 +8,7 @@ import {
   type ReadRecordsFilter,
   type SessionHandle,
   type SessionRepository,
+  type AgentRecord,
 } from "operon-agents-core";
 
 const checks: Array<[string, boolean]> = [];
@@ -42,7 +43,7 @@ async function main(): Promise<void> {
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
 
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   check("fresh session: empty directory", session.directory().length === 0);
 
   // ── completed turn folds into messages, in-flight state self-clears ──
@@ -82,7 +83,7 @@ async function main(): Promise<void> {
   // ── reopen: attach seeds the projection from the store ──
   const id = session.id;
   await session.close();
-  const reopened = await harness.resumeSession(id);
+  const reopened = await harness.sessions.resume(id);
   const seeded = reopened.snapshot().agents.find((agent) => agent.address === "main");
   check("reopened session: projection seeded from the log", seeded !== undefined && seeded.messages.length === finalCount);
   check("reopened session: nothing live", seeded?.turn === undefined && !(seeded?.live ?? true));
@@ -97,7 +98,7 @@ async function main(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    const crashed = await crashHarness.createSession();
+    const crashed = await crashHarness.sessions.create();
     const id = crashed.id;
     await crashed.close();
     const store = (await repository.open(id))!.store;
@@ -116,7 +117,7 @@ async function main(): Promise<void> {
       event: { type: "turn.started", turnId: "t-crashed" },
     });
 
-    const recovered = await crashHarness.resumeSession(id);
+    const recovered = await crashHarness.sessions.resume(id);
     const recoveredMain = recovered.snapshot().agents.find((agent) => agent.address === "main");
     check("crash reopen: Harness status is idle", recovered.status.state === "idle");
     check(
@@ -137,7 +138,7 @@ async function main(): Promise<void> {
     );
     const terminalCount = lifecycle.filter((event) => event.type === "turn.ended" || event.type === "agent.ended").length;
     await recovered.close();
-    const reopenedAgain = await crashHarness.resumeSession(id);
+    const reopenedAgain = await crashHarness.sessions.resume(id);
     const lifecycleAgain = [];
     for await (const record of store.readRecords({ address: "main" })) {
       if (record.type === "event.lifecycle") lifecycleAgain.push(record.event);
@@ -154,7 +155,7 @@ async function main(): Promise<void> {
   {
     class CountingStore extends MemoryStore {
       reads = 0;
-      override readRecords(filter?: ReadRecordsFilter): AsyncIterable<import("operon-agents-core").AgentRecord> {
+      override readRecords(filter?: ReadRecordsFilter): AsyncIterable<AgentRecord> {
         this.reads += 1;
         return super.readRecords(filter);
       }
@@ -190,7 +191,7 @@ async function main(): Promise<void> {
     infrastructure: () => ({ sessionRepository: repo }),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    const counted = await harness2.createSession();
+    const counted = await harness2.sessions.create();
     const { store } = stores.get(counted.id)!;
     check("open: full-log readRecords happens exactly once", store.reads === 1);
     await counted.prompt("go");

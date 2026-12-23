@@ -11,6 +11,9 @@
  * Compression is never silent to the model: the result carries the original
  * dimensions so the caller can annotate "you are looking at a downsampled copy".
  */
+// Type only: the codec itself is loaded on first use.
+import type { Jimp } from "jimp";
+import { sniffImageDimensions } from "./image-dimensions.ts";
 
 /** Built-in longest-edge ceiling (px). Larger images are scaled down to fit. */
 export const MAX_IMAGE_EDGE_PX = 2000;
@@ -130,7 +133,7 @@ export async function compressImageForModel(
   const byteBudget = options.byteBudget ?? resolveReadImageByteBudget();
   const maxDecodeBytes = options.maxDecodeBytes ?? MAX_IMAGE_DECODE_BYTES;
   const normalizedMime = normalizeImageMime(mimeType);
-  const dims = sniffDimensions(bytes);
+  const dims = sniffImageDimensions(bytes);
 
   const passthrough = (): CompressImageResult => ({
     data: bytes,
@@ -190,7 +193,7 @@ export async function compressImageForModel(
   }
 }
 
-type JimpImage = Awaited<ReturnType<(typeof import("jimp"))["Jimp"]["fromBuffer"]>>;
+type JimpImage = Awaited<ReturnType<(typeof Jimp)["fromBuffer"]>>;
 
 interface EncodedImage {
   readonly data: Buffer;
@@ -278,44 +281,4 @@ function fitWithinEdge(image: JimpImage, edge: number): boolean {
     h: Math.max(1, Math.round(image.height * factor)),
   });
   return true;
-}
-
-/** Header-only dimension sniff for PNG/JPEG (no decode). Returns null if unknown. */
-function sniffDimensions(data: Uint8Array): { readonly width: number; readonly height: number } | null {
-  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  if (
-    buf.length >= 24 &&
-    buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-  ) {
-    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
-  }
-  return sniffJpeg(buf);
-}
-
-function sniffJpeg(data: Buffer): { readonly width: number; readonly height: number } | null {
-  if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return null;
-  let offset = 2;
-  while (offset + 9 < data.length) {
-    if (data[offset] !== 0xff) return null;
-    const marker = data[offset + 1]!;
-    offset += 2;
-    if (marker === 0xd8 || marker === 0xd9) continue;
-    if (offset + 2 > data.length) return null;
-    const length = data.readUInt16BE(offset);
-    if (length < 2 || offset + length > data.length) return null;
-    if (isJpegStartOfFrame(marker) && length >= 7) {
-      return { width: data.readUInt16BE(offset + 5), height: data.readUInt16BE(offset + 3) };
-    }
-    offset += length;
-  }
-  return null;
-}
-
-function isJpegStartOfFrame(marker: number): boolean {
-  return (
-    (marker >= 0xc0 && marker <= 0xc3) ||
-    (marker >= 0xc5 && marker <= 0xc7) ||
-    (marker >= 0xc9 && marker <= 0xcb) ||
-    (marker >= 0xcd && marker <= 0xcf)
-  );
 }

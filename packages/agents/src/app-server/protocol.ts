@@ -28,7 +28,6 @@ import type {
   SessionConfig,
   SessionSnapshot,
   SessionSummary,
-  ThinkingLevel,
 } from "operon-agents-core";
 
 /** Bump on any breaking wire change. Integer, not semver. */

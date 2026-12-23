@@ -73,19 +73,7 @@ export function makeStructuredOutputTool(schema: Record<string, unknown>): {
 
 /** Clone an agent, appending one extra tool (the StructuredOutput injector). */
 export function cloneAgentWithTool<TContext>(sub: Agent<TContext>, extra: Tool): Agent<TContext> {
-  return new Agent<TContext>({
-    name: sub.name,
-    instructions: sub.instructions,
-    handoffDescription: sub.handoffDescription,
-    model: sub.model,
-    modelSettings: sub.modelSettings,
-    tools: [...sub.tools, extra],
-    handoffs: sub.handoffs,
-    subagents: sub.subagents,
-    guardrails: sub.guardrails,
-    outputType: sub.outputType,
-    maxStepsPerTurn: sub.maxStepsPerTurn,
-  });
+  return new Agent<TContext>({ ...sub, tools: [...sub.tools, extra] });
 }
 
 /** Clone an agent onto another model: the script's `agent(prompt, { model })`. */

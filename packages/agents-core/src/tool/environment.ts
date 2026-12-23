@@ -30,6 +30,7 @@ export interface RunCommandOptions {
 }
 
 export interface RunCommandResult {
+  readonly outputIncomplete?: boolean;
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: number | undefined;      // undefined = 无法确认结束
@@ -52,6 +53,8 @@ export interface CommandStartOptions {
 }
 
 export interface CommandResult {
+  /** 文件仍属于进程，读取预览失败不改变实际退出码。 */
+  readonly outputIncomplete?: boolean;
   readonly exitCode: number | undefined;      // undefined = 被杀或未观察到结束
   readonly stdout: string;
   readonly stderr: string;
@@ -65,6 +68,8 @@ export interface CommandHandle {
   readonly exitCode: number | undefined;      // 运行中为 undefined
   /** 非零退出是结果，不抛异常。只有后端在未被要求停止的情况下丢失命令才 reject。 */
   wait(): Promise<CommandResult>;
+  /** 停止文件输出跟随，保留 wait 和 kill 对原进程的控制。 */
+  stopOutput?(): Promise<void>;
   /** 用后端最强的原生手段停掉命令及其子进程。true = 确认已停。 */
   kill(): Promise<boolean>;
   /** 不再接收输出，命令继续运行。之后可用 commands.connect 重连。 */
@@ -85,6 +90,8 @@ export interface ProcessInfo {
 export type CommandConnectOptions = Pick<CommandStartOptions, "onStdout" | "onStderr" | "retainOutput">;
 
 export interface EnvironmentCommands {
+  /** A remote process survives disconnect and writes the promised outputFile.exit marker. */
+  readonly durable?: boolean;
   run(command: Command, options?: RunCommandOptions): Promise<RunCommandResult>;
   start(command: Command, options?: CommandStartOptions): Promise<CommandHandle>;
   list(): Promise<readonly ProcessInfo[]>;
@@ -121,7 +128,12 @@ export interface EnvironmentPty {
 
 // ── Files ────────────────────────────────────────────────────────────────────
 
-export interface ByteRange { readonly offset?: number; readonly length?: number }
+export interface ByteRange {
+  readonly offset?: number;
+  readonly length?: number;
+  /** Fail if the provider cannot read a range without transferring the entire file. */
+  readonly bounded?: boolean;
+}
 export type FileKind = "file" | "dir" | "symlink" | "other";
 export interface FileInfo { readonly kind: FileKind; readonly size: number; readonly mtimeMs?: number }
 export interface DirEntry { readonly name: string; readonly kind: FileKind }   // kind 是 lstat 语义
@@ -161,6 +173,8 @@ export interface EnvironmentFiles {
   remove(path: string): Promise<void>;
   exists(path: string): Promise<boolean>;
   getInfo(path: string, options?: { readonly followSymlinks?: boolean }): Promise<EntryInfo>;
+  /** 单个日志文件的变更通知。订阅者仍需按字节偏移量读取。 */
+  watchOutputFile?(path: string, onChange: () => void): Promise<WatchHandle>;
   /** 没有变更通知的后端不提供此成员。 */
   watchDir?(path: string, onEvent: (event: FilesystemEvent) => void, options?: WatchOptions): Promise<WatchHandle>;
   realpath(path: string): Promise<string>;
@@ -201,6 +215,9 @@ export interface Environment {
   readonly name: string;
   readonly osInfo: OsInfo;
 
+  /** Stable backing filesystem identity for reopening task logs, if sandbox.id
+   * does not identify the backend. Omit when a later connection cannot be verified. */
+  readonly fileSystemId?: string;
   readonly files: EnvironmentFiles;
   readonly commands: EnvironmentCommands;
   readonly pty?: EnvironmentPty;

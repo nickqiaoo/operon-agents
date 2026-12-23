@@ -159,11 +159,11 @@ async function testSubagentIsNotTheGoal(): Promise<void> {
   const store = new MemoryStore();
   const session = await openTestSession({ store, capabilities: [goalCapability()], permission: { mode: "yolo" } });
   const goal = session.goal as GoalStore;
-  const turnsCounted: number[] = [];
+  let turnsCounted = 0;
   const account = goal.accountTurn.bind(goal);
-  goal.accountTurn = (usage) => {
-    turnsCounted.push(usage.totalTokens);
-    return account(usage);
+  goal.accountTurn = (completed) => {
+    turnsCounted += 1;
+    return account(completed);
   };
   const result = await testRunner({ maxTurns: 6 }).run(main, "go", { session });
   faux.unregister();
@@ -176,7 +176,7 @@ async function testSubagentIsNotTheGoal(): Promise<void> {
   const childAddress = `main/${childShard[0]}`;
   const child = await readAll(store, childAddress);
   check("B: the subagent ran exactly one turn", child.filter((record) => record.type === "usage.record").length === 1);
-  check("B: only the root's stop was counted toward the goal (and driven onward)", turnsCounted.length === 1);
+  check("B: only the root's stop was counted toward the goal (and driven onward)", turnsCounted === 1);
   const mainUsage = (await readAll(store, "main")).filter((record): record is Extract<AgentRecord, { type: "usage.record" }> => record.type === "usage.record");
   const rootSum = mainUsage.reduce((sum, record) => sum + record.usage.totalTokens, 0);
   await session.close();
@@ -230,10 +230,6 @@ async function testFallbacks(root: string): Promise<void> {
   const back = await openTestSession({ store: memory, capabilities: [todoCapability()] });
   check("D: a checkpoint taken while the capability was absent does not lose its state", back.service<TodoStore>("todo")!.get()[0]?.title === "kept");
   check("D: and the history is the checkpoint's", texts(back.liveContext("main")!.messages) === texts([message("reset while todo was absent")]));
-  // Detach + attach in one session: the attach reads the stored value back.
-  await back.detachCapability("todo");
-  await back.attachCapability(todoCapability());
-  check("D: a re-attached capability gets its stored state back", back.service<TodoStore>("todo")!.get()[0]?.title === "kept");
   await back.close();
 }
 

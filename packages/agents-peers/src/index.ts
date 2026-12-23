@@ -13,7 +13,7 @@
  *     teammates: { coder: { title: "coder" } },   // what a `coder` teammate is born as
  *   })],
  * });
- * const lead = await harness.createSession();
+ * const lead = await harness.sessions.create();
  * // The lead's agent can `Team create` + `Team spawn`; teammates talk over `Hub`.
  * ```
  *

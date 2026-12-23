@@ -54,7 +54,7 @@ async function resumeKeepsOnlyMainShard(): Promise<void> {
     infrastructure: () => ({ sessionRepository: repo }),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   await session.prompt("hello");
   const sessionId = session.id;
   await session.close();
@@ -89,7 +89,7 @@ async function resumeKeepsOnlyMainShard(): Promise<void> {
     } as Message);
   }
 
-  const reopened = await harness.resumeSession(sessionId);
+  const reopened = await harness.sessions.resume(sessionId);
   await reopened.prompt("anything new?");
   const texts = seen.map((m) => textOf(m as Message));
   check("resume: no worker message reached the main agent", !texts.some((t) => t.includes("worker a") || t.includes("worker b")));

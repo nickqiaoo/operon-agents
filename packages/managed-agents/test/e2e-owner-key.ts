@@ -1,21 +1,11 @@
-/**
- * `SessionService.ownerKey` — the tenant seam for a server that serves many users.
- *
- * The shape under test is the one a multi-tenant deployment actually uses: ONE metadata store and
- * ONE work table underneath, one service per tenant on top. That is what makes the isolation worth
- * asserting — the sessions genuinely share storage, so a `list()` that stayed unfiltered would
- * hand every tenant the whole fleet.
- *
- * Also pins the deliberate non-guarantee: `retrieve()` still resolves another tenant's id. ownerKey
- * partitions enumeration; deciding who may address a session is `authorize`'s job. A future
- * change that makes `retrieve()` throw here would silently move a security boundary.
- */
+import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  DiskManagedSessionMetadataStore,
+  DiskManagedSessionStore,
   MemorySessionWork,
+  ManagedSessionNotFoundError,
   SessionService,
 } from "../src/server/index.ts";
 
@@ -31,12 +21,12 @@ async function main(): Promise<void> {
     // Deliberately ONE metadata store and ONE work table across both tenants: nothing but
     // ownerKey separates them, so a passing isolation check can only be ownerKey doing the work.
     // (A real deployment may also give each tenant its own store, which adds a second layer.)
-    const metadataStore = new DiskManagedSessionMetadataStore(join(root, "managed"));
+    const metadataStore = new DiskManagedSessionStore(join(root, "managed"));
     const work = new MemorySessionWork();
-    const hostFor = (ownerKey: string): SessionService => new SessionService({ work, ownerKey, metadataStore });
+    const service = new SessionService({ work, metadataStore });
 
-    const alice = hostFor("alice");
-    const bob = hostFor("bob");
+    const alice = service.for("alice");
+    const bob = service.for("bob");
 
     const a1 = await alice.create({ agent: "default", environment_id: "workspace", title: "alice one" });
     const a2 = await alice.create({ agent: "default", environment_id: "workspace", title: "alice two" });
@@ -51,13 +41,17 @@ async function main(): Promise<void> {
 
     // The shared store really does hold all three — the filtering above is doing the work,
     // not a coincidence of separate storage.
-    const stored = await metadataStore.list();
+    const stored = (await metadataStore.list({ limit: 10, order: "desc" })).data;
     check("the shared store holds every tenant's session", stored.length === 3);
     check("each record carries the owner the service stamped", stored.find((m) => m.sessionId === b1.id)?.ownerKey === "bob");
 
-    // Partition, not permission — see the file header. With storage fully shared, a foreign id
-    // still resolves; only `authorize` is allowed to turn that into a refusal.
-    check("retrieve() still resolves another tenant's session", (await alice.retrieve(b1.id)).id === b1.id);
+    for (const attempt of [
+      () => alice.retrieve(b1.id), () => alice.update(b1.id, { title: "foreign" }),
+      () => alice.archive(b1.id), () => alice.delete(b1.id),
+      () => alice.listEvents(b1.id), () => alice.stream(b1.id, new AbortController().signal),
+      () => alice.sendEvents(b1.id, { events: [{ type: "user.message", content: [{ type: "text", text: "hello" }] }] }),
+    ]) await assert.rejects(async () => await attempt(), ManagedSessionNotFoundError);
+    assert.equal((await bob.retrieve(b1.id)).title, "bob one");
 
     await alice.delete(a2.id);
     check("delete drops the session from its tenant's listing", !(await alice.list()).data.some((s) => s.id === a2.id));

@@ -1,4 +1,8 @@
+import { normalize } from "node:path";
 import type { Environment } from "../environment.ts";
+import type { PathClass } from "../policies/path-access.ts";
+import type { ToolResult } from "../types.ts";
+import { rgUnavailableMessage } from "./rg-locator.ts";
 
 /**
  * One ripgrep invocation, run on the given environment (local / ssh / sandbox) through
@@ -97,4 +101,62 @@ export async function runRipgrep(
       terminated: result.terminated,
     },
   };
+}
+
+/** What a run that produced no search result means to the caller, or null when ripgrep ran. */
+export function ripgrepFailure(toolName: string, outcome: RipgrepRunOutcome): ToolResult | null {
+  if (outcome.kind === "result") return null;
+  const text =
+    outcome.kind === "aborted" ? `${toolName} aborted`
+    : outcome.isEnoent ? rgUnavailableMessage(outcome.error)
+    : outcome.error instanceof Error ? outcome.error.message
+    : String(outcome.error);
+  return { content: [{ type: "text", text }], isError: true };
+}
+
+/** ripgrep could not spawn its threads; the same search single-threaded may still work. */
+export function ripgrepRanOutOfThreads(result: RipgrepRunResult): boolean {
+  // No exit code means the run was cut short, not that rg failed to spawn threads — a
+  // retry would just hit the same timeout.
+  if (result.exitCode === undefined || result.exitCode === 0 || result.exitCode === 1 || result.timedOut) return false;
+  return result.stderrText.includes("os error 11") || result.stderrText.includes("Resource temporarily unavailable");
+}
+
+export function stripTrailingCarriageReturn(value: string): string {
+  return value.endsWith("\r") ? value.slice(0, -1) : value;
+}
+
+/** Output lines without their terminators; trailing blank lines are dropped. */
+export function splitRgLines(text: string): string[] {
+  if (text === "") return [];
+  const lines = text.split("\n");
+  while (lines.length > 0 && lines.at(-1) === "") lines.pop();
+  return lines.map(stripTrailingCarriageReturn);
+}
+
+/** `action` completes "Failed to …". The summary is ripgrep's own `error:` line, else its last one. */
+export function formatRipgrepError(
+  action: string,
+  exitCode: number,
+  stderrText: string,
+  cappedAtBytes: number | undefined,
+): string {
+  const stderr = stderrText.trim();
+  if (stderr.length === 0) return `Failed to ${action}: ripgrep exited with code ${String(exitCode)}`;
+  const messages = splitRgLines(stderr).map((line) => line.trim()).filter((line) => line.length > 0);
+  const summary = messages.findLast((line) => line.toLowerCase().startsWith("error:")) ?? messages.at(-1) ?? "ripgrep error";
+  const lines = [`Failed to ${action}: ${summary}`, "", "ripgrep stderr:", stderr];
+  if (cappedAtBytes !== undefined) lines.push(`[output truncated at ${String(cappedAtBytes)} bytes]`);
+  return lines.join("\n");
+}
+
+/** `candidate` relative to `base` when it lies under it, else normalized as it is. */
+export function relativizeIfUnder(candidate: string, base: string, pathClass: PathClass): string {
+  const normCandidate = normalize(candidate);
+  const normBase = normalize(base);
+  const comparableCandidate = pathClass === "win32" ? normCandidate.toLowerCase() : normCandidate;
+  const comparableBase = pathClass === "win32" ? normBase.toLowerCase() : normBase;
+  if (comparableCandidate === comparableBase) return ".";
+  const prefix = comparableBase.endsWith("/") ? comparableBase : comparableBase + "/";
+  return comparableCandidate.startsWith(prefix) ? normCandidate.slice(prefix.length) : normCandidate;
 }

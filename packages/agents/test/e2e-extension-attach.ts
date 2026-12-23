@@ -29,7 +29,7 @@ async function attachLifecycle(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const events: AgentEvent[] = [];
   session.onEvent((event) => events.push(event));
 
@@ -111,7 +111,7 @@ async function midRunDeferred(): Promise<void> {
     }],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
 
   gateActive = true;
   const running = session.prompt("begin long turn");
@@ -154,7 +154,7 @@ async function errorPaths(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const events: AgentEvent[] = [];
   session.onEvent((event) => events.push(event));
 
@@ -204,7 +204,7 @@ async function registryStability(): Promise<void> {
     }],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   await session.prompt("one");
   await session.prompt("two");
   check("stability: two identical assemblies serialize byte-identically", perRunToolLists.length === 2 && perRunToolLists[0] === perRunToolLists[1]);
@@ -228,10 +228,10 @@ async function oneCapabilityPerExtension(): Promise<void> {
     ],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const names = session.core.capabilities.map((capability) => capability.name);
-  check("per-extension: each extension is a capability named by its id", names.includes("ext-one") && names.includes("ext-two"));
-  check("per-extension: extensions come first, in registration order", names.indexOf("ext-one") === 0 && names.indexOf("ext-two") === 1);
+  check("extensions: one fixed component precedes the other capabilities", names[0] === "extensions" && names.filter((n) => n === "extensions").length === 1);
+  check("extensions: user definitions are private to that component", !names.includes("ext-one") && !names.includes("ext-two"));
   check("per-extension: session.service(id) is what the extension exposed", session.core.service("ext-one") === handle);
   check("per-extension: extensionHandle(id) agrees", session.extensionHandle("ext-one") === handle);
   check("per-extension: attachedExtensionIds lists only extensions", session.attachedExtensionIds().join() === "ext-one,ext-two");
@@ -251,7 +251,7 @@ async function oneCapabilityPerExtension(): Promise<void> {
   });
   let openError = "";
   try {
-    await clashing.createSession();
+    await clashing.sessions.create();
   } catch (error) {
     openError = (error as Error).message;
   }

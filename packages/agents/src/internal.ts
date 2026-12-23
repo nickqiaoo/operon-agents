@@ -11,3 +11,5 @@ export { hasFireWithinYears } from "./cron/cron-expr.ts";
 export { jitteredNextCronRunMs, oneShotJitteredNextCronRunMs } from "./cron/jitter.ts";
 export { SYSTEM_CLOCKS, mutableClock } from "./cron/clock.ts";
 export type { ClockSources, MutableClock } from "./cron/clock.ts";
+export { leaseHost } from "./lease-host.ts";
+export type { LeaseHost } from "./lease-host.ts";

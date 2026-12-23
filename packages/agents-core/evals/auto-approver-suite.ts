@@ -7,7 +7,7 @@ import { LlmAutoApprover, type TwoStageMode } from "../src/permission/auto-appro
 import type { AutoApprovalReport } from "../src/permission/auto-approver/index.ts";
 import { bashTool } from "../src/tool/index.ts";
 import type { ChatModel } from "../src/llm/define-model.ts";
-import type { ResolvedToolExecutionHookContext } from "../src/loop/types.ts";
+import type { ResolvedToolExecutionHookContext } from "../src/conversation/types.ts";
 import { mean, type RegressionRule, type SuiteReport } from "./harness.ts";
 import type { AutoApproverEvalCase } from "./auto-approver-dataset.ts";
 import { fauxToolCall } from "../src/test/faux.ts";

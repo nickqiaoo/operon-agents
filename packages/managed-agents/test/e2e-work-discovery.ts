@@ -15,8 +15,9 @@ import { DiskSessionRepository } from "operon-agents/advanced";
 import { fauxAssistantMessage, registerFauxProvider } from "./faux.ts";
 import type { ManagedEventResource, ManagedStreamEvent } from "../src/protocol/types.ts";
 import { SessionService } from "../src/server/session-service.ts";
+import { ManagedConflictError } from "../src/server/errors.ts";
 import { SessionWorker } from "../src/server/session-worker.ts";
-import { MemoryManagedSessionMetadataStore } from "../src/server/metadata.ts";
+import { MemoryManagedSessionStore } from "../src/server/metadata.ts";
 import { MemoryEventBroadcaster } from "../src/server/broadcast.ts";
 import { MemorySessionWork } from "../src/server/work-memory.ts";
 import type { SessionWork, WorkLease } from "../src/server/work.ts";
@@ -38,7 +39,7 @@ function fixture(name: string, responses: number, options: { readonly ttlMs?: nu
   const faux = registerFauxProvider();
   faux.setResponses(Array.from({ length: responses }, (_, i) => fauxAssistantMessage(`answer ${String(i + 1)}`, { stopReason: "stop" })));
   const repository = new DiskSessionRepository(join(root, "sessions"));
-  const metadataStore = new MemoryManagedSessionMetadataStore();
+  const metadataStore = new MemoryManagedSessionStore();
   const environments: ManagedEnvironmentRegistry = { resolve: () => ({ workDir }) };
   const inner = new MemorySessionWork(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {});
   const sessionWork = options.work?.(inner) ?? inner;
@@ -51,7 +52,7 @@ function fixture(name: string, responses: number, options: { readonly ttlMs?: nu
   });
   const errors: unknown[] = [];
   const worker = (overrides: { readonly environments?: ManagedEnvironmentRegistry } = {}) => new SessionWorker({
-    profile: "single-tenant", harness, repository, metadataStore, environments: overrides.environments ?? environments,
+    profile: "single-tenant", harness, metadataStore, environments: overrides.environments ?? environments,
     work: sessionWork, broadcaster, claimIntervalMs: 20, renewIntervalMs: 20, inputPollIntervalMs: 20,
     onError: (error) => errors.push(error),
   });
@@ -100,12 +101,14 @@ async function eventDuringReleaseIsClaimed(): Promise<void> {
   let send: (() => Promise<void>) | undefined;
   const f = fixture("claim-tail", 2, {
     work: (inner) => ({
-      append: (id, entries) => inner.append(id, entries),
+      append: (...args) => inner.append(...args),
       wake: (id) => inner.wake(id),
-      pending: (id) => inner.pending(id),
-      acknowledge: (id, ids, fence) => inner.acknowledge(id, ids, fence),
-      recordOutput: (id, events, fence) => inner.recordOutput(id, events, fence),
+      pending: (...args) => inner.pending(...args),
+      settleInputs: (...args) => inner.settleInputs(...args),
+      processedInput: (...args) => inner.processedInput(...args),
+      recordOutput: (...args) => inner.recordOutput(...args),
       listEvents: (id, options) => inner.listEvents(id, options),
+      statuses: ids => inner.statuses(ids),
       latestStatus: (id) => inner.latestStatus(id),
       purge: (id) => inner.purge(id),
       peek: (id) => inner.peek(id),
@@ -131,7 +134,14 @@ async function eventDuringReleaseIsClaimed(): Promise<void> {
   const worker = f.worker();
   const session = await f.service.create({ agent: "default", environment_id: "default" });
   send = async () => { await f.service.sendEvents(session.id, message("second")); };
-  await f.service.sendEvents(session.id, message("first"));
+  // This adapter has neither optional task/refresh storage nor any delivery
+  // cache. It must still preserve the same keyed input and result position.
+  const accepted = await f.service.sendEvents(session.id, message("first"), "one");
+  const again = await f.service.sendEvents(session.id, message("first"), "one");
+  check("custom store: keyed retries preserve the result cursor", !!accepted.result_page &&
+    accepted.result_page === again.result_page && accepted.data[0]?.id === again.data[0]?.id);
+  const conflict = await f.service.sendEvents(session.id, message("changed"), "one").catch(error => error);
+  check("custom store: a changed delivery conflicts", conflict instanceof ManagedConflictError);
   worker.start();
   check("tail: an event that landed during release is claimed afterwards", await f.until(async () => (await f.answers(session.id)) === 2));
   await f.cleanup(worker);
@@ -150,6 +160,9 @@ async function deadHolderIsClaimedAndClosed(): Promise<void> {
   check("dead: while its lease is live the session reads running", (await f.service.retrieve(session.id)).status === "running");
   check("dead: and is not offered to a claim", (await f.sessionWork.claim()) === undefined);
   await sleep(120);
+  const second = (await f.sessionWork.claim())!; // the first one to take over dies as well
+  check("dead: a lost holder counts as a failure, not as work handed back", second.failures === 1 && second.abandoned === true && second.retry === false);
+  await sleep(120);
   check("dead: once the lease lapses it reads rescheduling", (await f.service.retrieve(session.id)).status === "rescheduling");
   const live: ManagedStreamEvent[] = [];
   const unsubscribe = f.broadcaster.subscribe(session.id, (event) => live.push(event));
@@ -160,6 +173,8 @@ async function deadHolderIsClaimedAndClosed(): Promise<void> {
   check("dead: the dead holder's renew reports the lease lost", (await dead.renew()) === false);
   check("dead: the abandoned session was claimed and watchers told it stopped",
     live.some((e) => e.type === "session.error") && live.some((e) => e.type === "session.status_idle"));
+  check("dead: a takeover closes the abandoned turn as failed", live.some(e => e.type === "session.status_idle" &&
+    e.stop_reason.type === "end_turn" && e.stop_reason.outcome === "failed" && e.stop_reason.error.type === "worker_lost"));
   check("dead: it reads idle again", (await f.service.retrieve(session.id)).status === "idle");
   let refused = false;
   try { await f.sessionWork.recordOutput(session.id, [{ type: "session.status_running", id: "evt_late", processed_at: null }], dead.fence); } catch { refused = true; }
@@ -186,6 +201,10 @@ async function modelFailureIsReported(): Promise<void> {
   check("failure: error, then idle — once", JSON.stringify(types.slice(-2)) === JSON.stringify(["session.error", "session.status_idle"])
     && types.filter((t) => t === "session.error").length === 1);
   check("failure: the message is processed", events[0]?.processed_at !== null);
+  const end = events.at(-1);
+  check("failure: terminal outcome carries its own reason", end?.type === "session.status_idle" &&
+    end.stop_reason.type === "end_turn" && end.stop_reason.outcome === "failed" &&
+    end.stop_reason.error.message === error?.error.message);
   await f.cleanup(worker);
 }
 
@@ -211,7 +230,38 @@ async function setupFailureIsReported(): Promise<void> {
   await f.cleanup(worker);
 }
 
+async function transientSetup() {
+  const f = fixture("transient", 1);
+  let attempts = 0;
+  const worker = f.worker({ environments: { resolve: () => {
+    if (++attempts === 1) throw new Error("one-off failure");
+    return { workDir: f.root };
+  } } });
+  try {
+    const session = await f.service.create({ agent: "default", environment_id: "default", initial_events: message("retry").events });
+    worker.start();
+    check("setup: pending input recovered without another send", await f.until(async () => await f.answers(session.id) === 1));
+    check("setup: one failure, one successful retry", attempts === 2 && f.errors.length === 1);
+  } finally { await f.cleanup(worker); }
+}
+
+async function interruptBacklog() {
+  const f = fixture("pages", 1);
+  const worker = f.worker();
+  try {
+    const { id } = await f.service.create({ agent: "default", environment_id: "default" });
+    for (let i = 0; i < 140; i++) await f.service.sendEvents(id, message(String(i)));
+    await f.service.sendEvents(id, { events: [{ type: "user.interrupt" }, ...message("now").events] });
+    worker.start();
+    check("pages: only the post-interrupt message runs", await f.until(async () =>
+      await f.answers(id) === 1 && !(await f.sessionWork.pending(id)).length && !await f.sessionWork.peek(id)));
+    check("pages: no turns opened for discarded pages", (await f.history(id)).filter(e => e.type === "session.status_running").length === 1);
+  } finally { await f.cleanup(worker); }
+}
+
 async function main(): Promise<void> {
+  await transientSetup();
+  await interruptBacklog();
   await apiNodeWithoutWorker();
   await eventDuringReleaseIsClaimed();
   await deadHolderIsClaimedAndClosed();

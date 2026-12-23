@@ -72,7 +72,7 @@ export function setGoalBudgetTool(store: GoalStore): Tool {
     parameters: z.object({
       turns: z.number().int().positive().optional().describe("Max continuation turns."),
       tokens: z.number().int().positive().optional().describe("Max total tokens."),
-      wallClockMs: z.number().int().positive().optional().describe("Max wall-clock time in ms."),
+      wallClockMs: z.number().int().positive().optional().describe("Max time spent working on it, in ms. Paused and idle time does not count."),
     }),
     resolve: (args) => ({
       approvalRule: "SetGoalBudget",

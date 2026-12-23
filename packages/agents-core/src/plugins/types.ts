@@ -34,7 +34,7 @@ export interface PluginManifest {
   readonly skills?: readonly string[]; // resolved absolute paths
   readonly sessionStart?: PluginSessionStart;
   readonly mcpServers?: Readonly<Record<string, McpServerConfig>>;
-  /** Resolved shell hooks (PLUGIN_ROOT already expanded). Empty/omitted when none. */
+  /** Resolved user hooks (PLUGIN_ROOT already expanded). Empty/omitted when none. */
   readonly hooks?: readonly HookDef[];
   readonly interface?: PluginInterface;
   readonly skillInstructions?: string;

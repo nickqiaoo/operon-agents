@@ -68,7 +68,7 @@ class StreamDropped extends Error {
   }
 }
 
-// Session IDs are derived from platform IDs (src/flows.ts), so never trust one blindly: it must
+// A session ID from a PR marker is untrusted. It must
 // look like an ID (it becomes an API path segment), resolve, and belong to this bot's agent.
 export async function ownedSession(sessionId: string): Promise<ManagedSessionResource | null> {
   if (!/^[A-Za-z0-9_-]{4,128}$/.test(sessionId)) return null;

@@ -503,11 +503,17 @@ export class SessionEventHandler {
 
   private handleToolDetachable(event: EventOf<'tool.detachable'>): void {
     const call = this.host.streamingUI.getActiveToolCall(event.toolCallId);
-    if (call !== undefined) call.detachable = true;
+    if (call !== undefined) {
+      call.executionId = event.executionId;
+    }
     this.host.streamingUI.getToolComponent(event.toolCallId)?.appendProgress('detachable — ctrl+b moves it to the background', { replace: true });
   }
 
   private handleToolSuspended(event: EventOf<'tool.suspended'>): void {
+    const call = this.host.streamingUI.getActiveToolCall(event.toolCallId);
+    if (call) {
+      delete call.executionId;
+    }
     const tc = this.host.streamingUI.getToolComponent(event.toolCallId);
     const kind = event.request?.kind ?? 'input';
     tc?.appendProgress(`waiting for ${kind}`, { replace: true });

@@ -1,36 +1,24 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, registerFauxProvider, type ToolCall } from "./faux.ts";
-import { bashTool, ConversationContext, defineModel, LocalEnvironment, PermissionManager, writeTool } from "../index.ts";
-import { runTurn } from "../internal.ts";
-import type { Message, PermissionRule, Responder, ToolResultMessage } from "../index.ts";
+import { fauxAssistantMessage, fauxToolCall, registerFauxProvider, testRunner, type ToolCall } from "./faux.ts";
+import { bashTool, defineAgent, LocalEnvironment, PermissionManager, writeTool } from "../index.ts";
+import type { PermissionRule, Responder, ToolResultMessage } from "../index.ts";
 
 async function runScenario(
-  opts: { rules?: PermissionRule[]; mode?: "manual" | "workspace" | "yolo"; responder?: Responder; gitInit?: boolean },
+  opts: { rules?: PermissionRule[]; mode?: "manual" | "workspace" | "yolo"; responder?: Responder; gitInit?: boolean; prepare?: (dir: string) => void },
   call: ToolCall,
   tools = [bashTool, writeTool],
 ): Promise<{ text: string; isError: boolean }> {
   const dir = mkdtempSync(join(tmpdir(), "agent-fw-perm-"));
-  const { gitInit, ...pmOpts } = opts;
+  const { gitInit, prepare, responder, ...permission } = opts;
+  prepare?.(dir);
   if (gitInit) mkdirSync(join(dir, ".git")); // a bare `.git` dir marks the work tree
-  // Environment lets the git-control / git-cwd-write policies probe the work-tree marker.
-  const pm = new PermissionManager({ ...pmOpts, cwd: dir, environment: new LocalEnvironment(dir) });
   const faux = registerFauxProvider();
   faux.setResponses([fauxAssistantMessage(call, { stopReason: "toolUse" }), fauxAssistantMessage("done", { stopReason: "stop" })]);
-  const context = new ConversationContext();
-  context.seed([{ role: "user", content: [{ type: "text", text: "go" }], timestamp: Date.now() }]);
-  const messages = context.messages;
-  await runTurn({
-    turnId: "t",
-    signal: new AbortController().signal,
-    model: faux.getChatModel()!,
-    environment: new LocalEnvironment(dir),
-    context,
-    tools,
-    hooks: { authorizeToolExecution: pm.authorize },
-    maxSteps: 5,
-  });
+  const agent = defineAgent({ name: "main", model: faux.getChatModel(), instructions: "x", tools, maxStepsPerTurn: 5 });
+  const { messages } = await testRunner({ environment: new LocalEnvironment(dir), permission, responder }).run(agent, "go");
   faux.unregister();
   rmSync(dir, { recursive: true, force: true });
   const tr = messages.find((m): m is ToolResultMessage => m.role === "toolResult");
@@ -101,23 +89,29 @@ async function main(): Promise<void> {
     { mode: "workspace", gitInit: true, responder: { requestApproval: async () => ({ decision: "rejected", feedback: "git-control" }) } },
     bash("echo x > .git/hooks/pre-commit"),
   );
+  // Git takes a directory laid out like a bare repository for one, config and all, and that config
+  // can name programs to run. A project can ship such a directory, so "read-only" does not hold there.
+  const bareRepository = (at: string) => (dir: string): void => {
+    for (const part of ["objects", "refs"]) mkdirSync(join(dir, at, part), { recursive: true });
+    writeFileSync(join(dir, at, "HEAD"), "ref: refs/heads/main\n");
+  };
+  const asked: Responder = { requestApproval: async () => ({ decision: "rejected", feedback: "asked-first" }) };
+  const gitStatus = await runScenario({ mode: "manual", gitInit: true, responder: asked }, bash("git status"));
+  const gitInBare = await runScenario({ mode: "manual", responder: asked, prepare: bareRepository(".") }, bash("git status"));
+  const gitCwdBare = await runScenario({ mode: "manual", gitInit: true, responder: asked, prepare: bareRepository("fixture") },
+    fauxToolCall("Bash", { command: "git status", cwd: "fixture" }));
+  const gitCdBare = await runScenario({ mode: "manual", gitInit: true, responder: asked, prepare: bareRepository("fixture") }, bash("cd fixture && git status"));
+  const lsInBare = await runScenario({ mode: "manual", responder: asked, prepare: bareRepository(".") }, bash("ls"));
+
   // A command whose paths cannot be read from source text declares nothing and keeps the old
   // behaviour — the point of the extractor is to fail silent, never to guess.
   const opaqueCommand = await runScenario({ mode: "workspace" }, bash('eval "echo hi > inside2.txt"'));
 
-  // Malformed rule patterns must not fail silently: a typo'd `deny` rule otherwise never
-  // matches (fail-open) with no signal. The manager flags it at load time via the logger.
-  const warns: string[] = [];
-  const capturingLogger = {
-    log: (level: string, message: string): void => {
-      if (level === "warn") warns.push(message);
-    },
-  };
-  new PermissionManager({ rules: [{ decision: "deny", scope: "user", pattern: "Bash(rm -rf /" }], logger: capturingLogger });
-  const malformedWarned = warns.length === 1 && warns[0]!.includes("malformed pattern") && warns[0]!.toLowerCase().includes("fails open");
-  warns.length = 0;
-  new PermissionManager({ rules: [{ decision: "deny", scope: "user", pattern: "Bash(rm*)" }], logger: capturingLogger });
-  const validQuiet = warns.length === 0;
+  // An invalid deny must stop configuration before the manager can serve a call.
+  const malformed = { decision: "deny", scope: "user", pattern: "Bash(rm -rf /" } as const;
+  assert.throws(() => new PermissionManager({ rules: [malformed] }), /missing closing paren/);
+  const valid = new PermissionManager({ rules: [{ ...malformed, pattern: "Bash(rm*)" }] });
+  assert.throws(() => valid.addRule(malformed), /missing closing paren/);
 
   const checks: Array<[string, boolean]> = [
     ["deny(name-only)", deny.isError && deny.text.toLowerCase().includes("denied")],
@@ -132,12 +126,15 @@ async function main(): Promise<void> {
     ["git-cwd-write approves (no ask) inside work tree", !gitWriteApproved.isError && gitWriteApproved.text.includes("bytes")],
     ["non-git cwd write still asks", noGitWriteAsked.isError && noGitWriteAsked.text.includes("asked-not-approved")],
     ["git-control path write asks even with marker", gitControlAsked.isError && gitControlAsked.text.includes("no .git writes")],
-    ["malformed rule pattern warned at load (not silent fail-open)", malformedWarned],
-    ["valid rule pattern loads without a warning", validQuiet],
     ["bash redirect outside cwd asks", outsideWrite.isError && outsideWrite.text.includes("outside-cwd")],
     ["bash redirect inside cwd does not ask", !insideWrite.isError],
     ["bash reading a sensitive file asks", sensitiveRead.isError && sensitiveRead.text.includes("sensitive")],
     ["bash writing a .git control path asks", gitControlWrite.isError && gitControlWrite.text.includes("git-control")],
+    ["git query in a work tree does not ask", !gitStatus.text.includes("asked-first")],
+    ["git query inside a planted bare repository asks", gitInBare.text.includes("asked-first")],
+    ["git query with a cwd inside one asks", gitCwdBare.text.includes("asked-first")],
+    ["git query after cd into one asks", gitCdBare.text.includes("asked-first")],
+    ["other read-only commands there do not", !lsInBare.isError],
     ["bash command with unreadable paths declares nothing (no new ask)", !opaqueCommand.isError],
   ];
   const ok = checks.every(([, pass]) => pass);

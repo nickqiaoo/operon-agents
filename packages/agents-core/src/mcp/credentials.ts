@@ -20,6 +20,8 @@ export interface McpCredentialRequest {
 }
 
 export interface McpCredential {
+  /** Stable upstream account identity, independent of token rotation. */
+  readonly principal?: string;
   /** Sent on every request of this connection, over anything the transport sets itself. */
   readonly headers: Readonly<Record<string, string>>;
 }

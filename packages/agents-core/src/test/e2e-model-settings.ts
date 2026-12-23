@@ -262,6 +262,9 @@ function testResolveModelParams(): void {
     "resolveModelParams: session thinking wins over the profile's",
     resolveModelParams({ reasoning: "low" }, "high")?.reasoning === "high",
   );
+  const disabled = resolveModelParams({ reasoning: "high", maxTokens: 1024 }, "off");
+  check("resolveModelParams: off clears reasoning and keeps other settings",
+    disabled?.maxTokens === 1024 && !("reasoning" in disabled));
   check(
     "resolveModelParams: a profile with only temperature does not invent a thinking level",
     resolveModelParams({ temperature: 0 }, undefined)?.reasoning === undefined,

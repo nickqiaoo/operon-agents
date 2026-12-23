@@ -40,7 +40,7 @@ async function backgroundSettleWakesIdleSession(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const events: AgentEvent[] = [];
   session.onEvent((event) => events.push(event));
 
@@ -94,7 +94,7 @@ async function concurrentSettlesFoldIntoOneTurn(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const events: AgentEvent[] = [];
   session.onEvent((event) => events.push(event));
 
@@ -147,7 +147,7 @@ async function settleDuringRunUsesBoundaryDrain(): Promise<void> {
     }],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const events: AgentEvent[] = [];
   session.onEvent((event) => events.push(event));
 
@@ -184,7 +184,7 @@ async function steerToIdleGoesThroughTheBus(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   const events: AgentEvent[] = [];
   session.onEvent((event) => events.push(event));
 

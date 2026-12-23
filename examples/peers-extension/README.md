@@ -19,8 +19,8 @@ dist/
 ```
 
 The host drops the folder into `extensionDir` and calls `load`. Waking a closed teammate goes
-through `harness.resumeSession(id)`, which reuses a loaded instance, joins a load in flight, and
-otherwise restores the session from what is stored with it and what the host's `resolveSession`
+through `harness.sessions.resume(id)`, which reuses a loaded instance, joins a load in flight, and
+otherwise restores the session from what is stored with it and what the host's `resolveBindings`
 supplies; a host with sandboxes or per-user credentials registers that once on the harness. The
 config (`teammates`, `visibility`) lives in `src/index.ts`, and state lives in the data directory the
 framework provides (`host.dataDir`, by default `<extensionDir>/.data/peers`, outside the bundle), so
@@ -42,7 +42,7 @@ const harness = createHarness({
   extensionDir: "~/.myapp/extensions",
 });
 await harness.extensions.load("peers");      // loading is the approval; the harness half runs once, publishing the service
-const lead = await harness.createSession();  // an ordinary session gets Team; teammates spawned by Team get Hub (no Team)
+const lead = await harness.sessions.create();  // an ordinary session gets Team; teammates spawned by Team get Hub (no Team)
 // after editing the file: await harness.extensions.reload("peers") — rendezvous at the barrier, swap the
 // implementation without reopening sessions
 ```

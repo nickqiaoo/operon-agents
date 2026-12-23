@@ -1,9 +1,14 @@
+import { McpToolCatalog } from "./catalog.ts";
+import type { McpClient } from "./client.ts";
 import type { MCPListResourcesResult, MCPReadResourceResult, MCPTool, MCPToolResult, MCPTransport, MCPCallToolOptions, MCPPingOptions, UnexpectedCloseListener, UnexpectedCloseReason } from "./types.ts";
 import type { MCPToolFilter } from "./filter.ts";
 
 export type MCPToolErrorFunction = (args: { error: unknown; toolName: string; serverName: string }) => string | Promise<string>;
 
 export interface MCPServer {
+  readonly clientView?: McpClient;
+  readonly fingerprint?: string;
+  readonly autoBackgroundMs?: number;
   readonly name: string;
   cacheToolsList: boolean;
   toolFilter?: MCPToolFilter;
@@ -25,6 +30,8 @@ export interface MCPServerWithResources extends MCPServer {
 }
 
 export interface MCPServerOptions {
+  readonly fingerprint?: string;
+  readonly autoBackgroundMs?: number;
   readonly name: string;
   readonly transport: MCPTransport;
   /**
@@ -33,9 +40,7 @@ export interface MCPServerOptions {
    * through): the toolset is rebuilt once per turn, so an uncached server pays a round trip
    * per turn in the critical path ahead of the model request.
    *
-   * Refresh is manual — `invalidateToolsCache()`. Nothing listens for
-   * `notifications/tools/list_changed` yet, so a server that adds tools mid-session needs
-   * that call (or `cacheToolsList: false`) to be noticed.
+   * Discovery refreshes on list changes, TTL expiry and manual invalidation.
    */
   readonly cacheToolsList?: boolean;
   readonly toolFilter?: MCPToolFilter;
@@ -58,7 +63,11 @@ export class TransportMCPServer implements MCPServerWithResources {
 
   private readonly transport: MCPTransport;
   private readonly startupTimeoutMs: number;
-  private cachedTools: readonly MCPTool[] | undefined;
+  readonly fingerprint?: string;
+  readonly autoBackgroundMs?: number;
+  private readonly catalog: McpToolCatalog;
+  private unwatch?: () => void;
+  get clientView(): McpClient | undefined { return this.transport.clientView; }
   private isConnected = false;
   private readonly closeListeners = new Set<UnexpectedCloseListener>();
   private transportWatchInstalled = false;
@@ -66,6 +75,9 @@ export class TransportMCPServer implements MCPServerWithResources {
   constructor(options: MCPServerOptions) {
     this.name = options.name;
     this.transport = options.transport;
+    this.fingerprint = options.fingerprint;
+    this.autoBackgroundMs = options.autoBackgroundMs;
+    this.catalog = new McpToolCatalog(async () => this.transport.listToolPage?.() ?? { tools: await this.transport.listTools() }, options.cacheToolsList ?? true);
     this.cacheToolsList = options.cacheToolsList ?? true;
     this.toolFilter = options.toolFilter;
     this.errorFunction = options.errorFunction;
@@ -89,11 +101,13 @@ export class TransportMCPServer implements MCPServerWithResources {
       void this.transport.close().catch(() => undefined);
     });
     this.isConnected = true;
+    this.unwatch = this.transport.onToolsChanged?.(() => { if (this.isConnected) this.catalog.changed(); });
   }
 
   private onTransportDrop(reason: UnexpectedCloseReason): void {
     this.isConnected = false;
-    this.cachedTools = undefined;
+    this.unwatch?.();
+    this.catalog.reset();
     for (const listener of this.closeListeners) {
       try {
         listener(reason);
@@ -114,7 +128,8 @@ export class TransportMCPServer implements MCPServerWithResources {
   async close(): Promise<void> {
     if (!this.isConnected) return;
     this.isConnected = false;
-    this.cachedTools = undefined;
+    this.unwatch?.();
+    this.catalog.reset();
     await this.transport.close();
   }
 
@@ -126,10 +141,7 @@ export class TransportMCPServer implements MCPServerWithResources {
 
   async listTools(): Promise<readonly MCPTool[]> {
     if (!this.isConnected) throw new Error(`MCP server "${this.name}" is not connected.`);
-    if (this.cacheToolsList && this.cachedTools !== undefined) return this.cachedTools;
-    const tools = await this.transport.listTools();
-    if (this.cacheToolsList) this.cachedTools = tools;
-    return tools;
+    return this.cacheToolsList ? this.catalog.list() : (await this.transport.listToolPage?.())?.tools ?? this.transport.listTools();
   }
 
   async callTool(toolName: string, args: Record<string, unknown> | null, options?: MCPCallToolOptions): Promise<MCPToolResult> {
@@ -138,7 +150,7 @@ export class TransportMCPServer implements MCPServerWithResources {
   }
 
   async invalidateToolsCache(): Promise<void> {
-    this.cachedTools = undefined;
+    this.catalog.reset();
   }
 
   async listResources(params?: { cursor?: string }): Promise<MCPListResourcesResult> {

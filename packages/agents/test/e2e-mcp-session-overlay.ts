@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, registerFauxProvider, type Context, offeredToolNames } from "./faux.ts";
 import { createHarness, createLocalHarness } from "../src/index.ts";
-import { createMcpServers, defaultCapabilities, mcpServersCapability, type HarnessInfrastructure, type McpServersHandle } from "../src/advanced.ts";
+import { createMcpServers, defaultCapabilities, mcpServersCapability, type HarnessInfrastructure } from "../src/advanced.ts";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -50,28 +50,24 @@ async function main(): Promise<void> {
     const ws = { connects: 0, closes: 0 };
     const own = { connects: 0, closes: 0 };
     let wsShutdowns = 0;
-    let shared: McpServersHandle | undefined;
 
     const harness = createHarness({
     ...faux.harnessModel(),
     infrastructure: async () => {
+        const mcpServerConfigs = { ws: { transport: "http", url: "http://ws.example" }, dup: { transport: "http", url: "http://dup.example" } } as const;
         const servers = createMcpServers(
-          { ws: { transport: "http", url: "http://ws.example" }, dup: { transport: "http", url: "http://dup.example" } },
+          mcpServerConfigs,
           { transportFactory: transport("ws_tool", ws) },
         );
         await servers.connect({ sessionId: "" });
-        shared = servers;
-        return { mcpServers: servers, close: async () => { wsShutdowns += 1; await servers.shutdown(); } };
+        return { mcpServers: servers, mcpServerConfigs, close: async () => { wsShutdowns += 1; await servers.shutdown(); } };
       },
-    sessionCapabilities: (ctx) => defaultCapabilities({
-      shared: { mcpServers: shared!, mcpServerConfigs: { ws: { transport: "http", url: "http://ws.example" }, dup: { transport: "http", url: "http://dup.example" } } },
-      mcp: ctx.config.mcp, mcpTransportFactory: transport("own_tool", own),
-    }),
+    sessionCapabilities: (ctx) => defaultCapabilities(ctx, { mcpTransportFactory: transport("own_tool", own) }),
     config: { workDir: dir, defaults: { ...faux.harnessModel().config.defaults, mcp: { servers: { ws: { transport: "http", url: "http://ws.example" }, dup: { transport: "http", url: "http://dup.example" } } }, permission: { mode: "yolo" } } }
   });
 
     // ── a session with no servers of its own: the shared view, unchanged ──
-    const plain = await harness.createSession({ workDir: dir });
+    const plain = await harness.sessions.create({ workDir: dir });
     check("view: a session without its own servers sees exactly the shared set's", (plain.mcp?.list() ?? []).map((v) => v.name).sort().join(",") === "dup,ws");
     check("view: an unshadowed name resolves to the shared server", (await plain.mcp?.listTools("dup") ?? []).some((t) => t.name === "ws_tool"));
     await plain.prompt("hi");
@@ -79,7 +75,7 @@ async function main(): Promise<void> {
 
     // ── a session that brings its own, one of them shadowing a workspace name ──
     const wsConnectsBefore = ws.connects;
-    const overlay = await harness.createSession({
+    const overlay = await harness.sessions.create({
     workDir: dir,
     config: { mcp: { servers: { own: { transport: "http", url: "http://own.example" }, dup: { transport: "http", url: "http://own-dup.example" } } } }
   });
@@ -120,14 +116,12 @@ async function main(): Promise<void> {
     const pinWs = { connects: 0, closes: 0 };
     const pinOwn = { connects: 0, closes: 0 };
     let pinWsShutdowns = 0;
-    let pinShared: McpServersHandle | undefined;
     const pinnedParts = async (): Promise<HarnessInfrastructure> => {
       const servers = createMcpServers(
         { ws: { transport: "http", url: "http://ws.example" } },
         { transportFactory: transport("ws_tool", pinWs) },
       );
       await servers.connect({ sessionId: "" });
-      pinShared = servers;
       return { mcpServers: servers, close: async () => { pinWsShutdowns += 1; await servers.shutdown(); } };
     };
 
@@ -135,12 +129,12 @@ async function main(): Promise<void> {
     ...faux.harnessModel(),
     infrastructure: pinnedParts,
     sessionCapabilities: (ctx) => [
-        ...defaultCapabilities({ shared: {} }).filter((c) => c.name !== "mcp"),
+        ...defaultCapabilities(ctx).filter((c) => c.name !== "mcp"),
         mcpServersCapability((ctx.config.mcp && ctx.config.mcp.servers) || {}, { transportFactory: transport("own_tool", pinOwn) }),
       ],
     config: { workDir: dir, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    const pinnedSession = await pinned.createSession({
+    const pinnedSession = await pinned.sessions.create({
     workDir: dir,
     config: { mcp: { servers: { own: { transport: "http", url: "http://own.example" } } } }
   });
@@ -164,22 +158,17 @@ async function main(): Promise<void> {
 
     // Pinned to its own servers and given none: a misassembly that must name its reason rather
     // than quietly resolving the very set it was told to ignore.
-    const misassemblyLogs: string[] = [];
     const misassembled = createHarness({
     ...faux.harnessModel(),
-    infrastructure: () => ({ logger: { log: (_level, message, fields) => misassemblyLogs.push(`${message} ${JSON.stringify(fields ?? {})}`) } }),
-    sessionCapabilities: () => [
-        ...defaultCapabilities({ shared: {} }).filter((c) => c.name !== "mcp"),
+    sessionCapabilities: (ctx) => [
+        ...defaultCapabilities(ctx).filter((c) => c.name !== "mcp"),
         mcpServersCapability({}),
       ],
     config: { workDir: dir, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    const misassembled2 = await misassembled.createSession({ workDir: dir });
-    // A failed provision is fault-isolated: the capability is simply absent for this session.
-    // What must NOT happen is the fallback resolving the workspace set we were told to ignore.
-    check("pin: with nothing of its own and nothing shared, the capability is absent", (misassembled2.mcp?.list() ?? []).length === 0);
-    check("pin: and the diagnostic names the reason", misassemblyLogs.some((line) => line.includes("no servers of its own")));
-    await misassembled2.close();
+    const error = await misassembled.sessions.create({ workDir: dir }).catch((error) => error);
+    check("pin: a misconfigured framework component fails the open with its reason",
+      error instanceof Error && error.message.includes("no servers of its own"));
     await misassembled.close();
 
     // ── the local preset reads the session's configuration: its servers replace the preset's ──
@@ -190,7 +179,7 @@ async function main(): Promise<void> {
     mcpServers: { wsdown: { transport: "http", url: "http://127.0.0.1:1/ws" } },
     config: { workDir: dir, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    const session = await local.createSession({
+    const session = await local.sessions.create({
     workDir: dir,
     config: { mcp: { servers: { sessdown: { transport: "http", url: "http://127.0.0.1:1/sess" } } } }
   });

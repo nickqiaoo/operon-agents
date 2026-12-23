@@ -63,7 +63,11 @@ function mcpTool(name: string, description: string, reply: string): Tool {
 }
 
 const slackSend = mcpTool(SLACK_SEND, "Send a message to a Slack channel.", "sent");
-const slackSendV2 = mcpTool(SLACK_SEND, "Send a message to a Slack channel (v2: supports threads).", "sent-v2");
+const slackSendV2 = defineTool({
+  name: SLACK_SEND, description: "Send a message to a Slack channel (v2: supports threads).",
+  parameters: z.object({ text: z.string().optional(), thread: z.string().optional() }),
+  accesses: ToolAccesses.none(), execute: ({ text }) => `sent-v2:${text ?? ""}`,
+});
 const slackList = mcpTool(SLACK_LIST, "List Slack channels.", "channels");
 const github = mcpTool(GITHUB_ISSUE, "Create a GitHub issue.", "issue");
 
@@ -282,7 +286,9 @@ async function testSessionFlow(): Promise<void> {
     session.compaction.request();
     faux.setResponses([
       (context) => {
-        check("t7: compaction summary request carries no tools", toolNames(context).length === 0);
+        // Snapshotted so the prefix check below covers it: the summary must read the cache.
+        snap("t7summary")(context);
+        check("t7: compaction summary request is sent with the conversation's own tools", topLevelNames(context).includes(SEARCH_TOOL_NAME) && toolNames(context).includes(SLACK_SEND));
         return fauxAssistantMessage("## Summary\nSlack and GitHub tools were used.", { stopReason: "stop" });
       },
       (context) => {
@@ -361,13 +367,28 @@ function snapshotFor(tools: readonly Tool[]) {
   return { tools, deferredToolNames: new Set(tools.map((t) => t.schema.name)), deferEnabled: true };
 }
 
-/** The request `executeStep` would send for `ctx`, as pi's transcript. */
+/** The request `AgentStep` would send for `ctx`, as pi's transcript. */
 function requestFor(ctx: ConversationContext, prepared: PreparedToolCatalog): TranscriptContext {
   const tools = prepared.requestTools.map((schema) => ({ name: schema.name, description: schema.description, parameters: schema.parameters as never }));
   return normalizeContext({ systemPrompt: "x", tools, messages: withToolLoads(ctx, new Set(tools.map((t) => t.name))) });
 }
 
 async function testCompactionSemantics(): Promise<void> {
+  {
+    const ctx = new ConversationContext();
+    const renamed = mcpTool(SLACK_SEND, "Post to a channel.", "sent");
+    prepareToolCatalog(ctx, snapshotFor([slackSend]));
+    const next = prepareToolCatalog(ctx, snapshotFor([renamed]));
+    check("unloaded MCP description refresh stays silent and is searchable", ctx.messages.length === 1 && next.catalog.get(SLACK_SEND)?.description === renamed.schema.description);
+    ctx.appendMessage(summaryMessage("loaded"), { kind: "compaction_summary", loadedTools: [{ sourceName: SLACK_SEND, schema: slackSend.schema }] });
+    const pinned = prepareToolCatalog(ctx, snapshotFor([renamed]));
+    check("loaded MCP description refresh keeps its wire bytes and name", ctx.messages.length === 2 && pinned.catalog.get(SLACK_SEND)?.description === slackSend.schema.description && pinned.tools.some((tool) => tool.schema.name === SLACK_SEND));
+    for (const change of [{ outputSchema: { type: "string" } }, { executionVersion: "2" }]) {
+      const updated = prepareToolCatalog(ctx, snapshotFor([{ ...renamed, schema: { ...renamed.schema, ...change } }]), { announce: false });
+      check("MCP contract change retires the old executor", !updated.tools.some((tool) => tool.schema.name === SLACK_SEND) && [...updated.catalog.keys()].some((name) => name.startsWith(SLACK_SEND + "__v_")));
+    }
+  }
+
   // (a) Load point compacted away, no surviving call: the tool leaves the request; the model
   // is re-told to search; a direct call gets load guidance.
   {

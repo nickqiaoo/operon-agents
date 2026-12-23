@@ -42,23 +42,17 @@ export interface CoreOptions {
   readonly thinking?: ThinkingConfig;
   /** Plugin marketplace registry locations (URLs / paths) the product may browse. */
   readonly pluginMarketplaces: readonly string[];
-  /** Shell hooks from `config.hooks` (unknown events dropped). Pass to `defaultCapabilities({ hooks })`. */
+  /** User hooks from `config.hooks` (unknown events dropped). */
   readonly hooks: readonly HookDef[];
   readonly config: AgentFrameworkConfig;
 }
 
 export function toCoreOptions(config: AgentFrameworkConfig): CoreOptions {
-  const rules: PermissionRule[] = config.permission.rules.map((r) => ({
-    decision: r.decision,
-    scope: r.scope,
-    pattern: r.pattern,
-    reason: r.reason,
-  }));
   const autoApproval = config.permission.autoApproval;
   return {
     permission: {
       mode: config.permission.mode,
-      rules,
+      rules: config.permission.rules,
       ...(autoApproval
         ? {
             autoApproval: {

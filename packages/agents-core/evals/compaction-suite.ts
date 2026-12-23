@@ -3,10 +3,10 @@
  * over each dataset case and score the outcome on the signals compaction already reports —
  * token reduction (tokensBefore/After) plus needle retention in the produced summary.
  */
-import { ConversationContext } from "../src/loop/context.ts";
+import { ConversationContext } from "../src/conversation/context.ts";
 import { runFullCompaction } from "../src/capabilities/compaction/full.ts";
 import { CompactionStrategy } from "../src/capabilities/compaction/strategy.ts";
-import { estimateTokensForMessages } from "../src/capabilities/compaction/tokens.ts";
+import { estimateTokensForMessages } from "../src/llm/tokens.ts";
 import type { ChatModel } from "../src/llm/define-model.ts";
 import { mean, type SuiteReport, type RegressionRule } from "./harness.ts";
 import type { CompactionEvalCase } from "./compaction-dataset.ts";

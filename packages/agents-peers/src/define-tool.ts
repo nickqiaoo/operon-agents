@@ -4,7 +4,8 @@
  * barrel (and its native transitive deps) into the bundle. `Tool` and friends are types only.
  */
 import { z, type ZodType } from "zod";
-import type { Tool, ToolPlan, ToolResolveContext } from "operon-agents-core";
+import type { Tool, ToolPlan, ToolResolveContext, ToolResult } from "operon-agents-core";
+import type { AgentRef } from "./directory.ts";
 
 export interface ToolDef<S extends ZodType> {
   readonly name: string;
@@ -21,5 +22,21 @@ export function defineTool<S extends ZodType>(def: ToolDef<S>): Tool {
     resolve(rawArgs, ctx) {
       return def.resolve(def.parameters.parse(rawArgs) as z.infer<S>, ctx);
     },
+  };
+}
+
+export function text(body: string, details?: Record<string, unknown>, isError = false): ToolResult {
+  return { content: [{ type: "text", text: body }], ...(details !== undefined ? { details } : {}), ...(isError ? { isError } : {}) };
+}
+
+/** One roster line. `id` rides along whenever it differs from the name shown, for exact addressing. */
+export function peerRow(ref: AgentRef, name: string = ref.name ?? ref.agentId): Record<string, unknown> {
+  return {
+    name,
+    ...(name !== ref.agentId ? { id: ref.agentId } : {}),
+    type: ref.type,
+    status: ref.status,
+    ...(ref.description !== undefined ? { description: ref.description } : {}),
+    ...(ref.labels !== undefined && ref.labels.length > 0 ? { teams: ref.labels } : {}),
   };
 }

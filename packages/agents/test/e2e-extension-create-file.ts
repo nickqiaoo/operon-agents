@@ -99,7 +99,7 @@ async function main(): Promise<void> {
   check("list: the data root is not listed as an extension", !(await manager.list()).some((p) => p.id === ".data"));
   await manager.load("uses-shape");
 
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
   check("session: a new session is born with the per-session half AND the consumer", session.attachedExtensionIds().includes("shapes") && session.attachedExtensionIds().includes("uses-shape"));
 
   faux.setResponses([
@@ -114,7 +114,7 @@ async function main(): Promise<void> {
 
   // A session that opted out of both (`params: { [id]: false }`) is born with neither, and the
   // reload below must leave it that way.
-  const off = await harness.createSession({
+  const off = await harness.sessions.create({
     config: { extensions: { shapes: false, "uses-shape": false } }
   });
   check("params: `false` keeps the per-session half off this session", !off.attachedExtensionIds().includes("shapes") && !off.attachedExtensionIds().includes("uses-shape"));

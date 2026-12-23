@@ -42,7 +42,7 @@ const harness = createHarness({
     }),
   ],
 });
-const lead = await harness.createSession();    // an ordinary session — born holding Team
+const lead = await harness.sessions.create();    // an ordinary session — born holding Team
 ```
 
 `teammates` is the parameter boundary: the host decides what a `coder` teammate *is* — `{ title?, workDir?, config? }`, where `config` is an ordinary `SessionConfig` (agent, model, permission, MCP servers) — and the model only ever picks a type and a name. The `Team` tool lists those types — and what each is for, when a type says — in its description and the spawn `type` parameter, so the model picks from them rather than guessing a type and learning the list from the error. The extension tags each spawned session `config.extensions.peers = { member }` itself, so a teammate is born a member with `Hub`. Everything else is the agent's:
@@ -72,7 +72,7 @@ const harness = createHarness({
   extensionDir: "~/.myapp/extensions",
 });
 await harness.extensions!.load("peers");
-const lead = await harness.createSession();
+const lead = await harness.sessions.create();
 await harness.extensions!.reload("peers");
 ```
 
@@ -101,7 +101,7 @@ peers({
 ```
 
 The prompt goes in as `config.appendSystemPrompt`, so it is stored with the teammate and comes back
-when it is woken. That setting shapes the default agent only. A host whose `resolveSession` binds a
+when it is woken. That setting shapes the default agent only. A host whose `resolveBindings` binds a
 complete agent for teammates sets `memberInstructions: false` and puts `DEFAULT_MEMBER_INSTRUCTIONS`
 in that agent's own instructions.
 
@@ -136,10 +136,10 @@ host that registers the service.
 ### Finding teammates from the host
 
 A host that keeps its own record of each teammate (a row in a conversation list, say) finds them in
-`harness.onSessionOpened`, with `teammateOf(session)`:
+`harness.sessions.onOpened`, with `teammateOf(session)`:
 
 ```ts
-harness.onSessionOpened(async (session, info) => {
+harness.sessions.onOpened(async (session, info) => {
   const member = teammateOf(session); // { agentId, name, team, type, creatorSessionId? } | undefined
   if (member !== undefined && info.operation === "create") await recordTeammate(session, member);
 });
@@ -155,26 +155,26 @@ ordinary session, so `teammateOf` returns `undefined` for it.
 A host can stand up a team with no model-driven spawn at all — with `peers()` in `extensions`, hand each session its member identity as a param:
 
 ```ts
-const alice = await harness.createSession({
+const alice = await harness.sessions.create({
   config: { extensions: { peers: { member: { name: "alice", team: "team:host:alpha", type: "lead", description: "Coordinates the work" } } } },
 });
-const bob = await harness.createSession({
+const bob = await harness.sessions.create({
   config: { extensions: { peers: { member: { name: "bob", team: "team:host:alpha", type: "dba", description: "Postgres schema and query tuning" } } } },
 });
 ```
 
-The param is part of the session's stored setup, so a `resumeSession` brings `alice` back as a member without repeating it. It is a seat, not a setting: forking `alice` gives an ordinary session, and the roster keeps pointing at the original.
+The param is part of the session's stored setup, so `harness.sessions.resume` brings `alice` back as a member without repeating it. It is a seat, not a setting: forking `alice` gives an ordinary session, and the roster keeps pointing at the original.
 
 ## Waking, spawning and the host
 
-A message to a teammate whose session is closed brings it back through `harness.resumeSession(id)`:
-restored from what is stored with it, plus whatever the host's `resolveSession` supplies (a sandbox,
+A message to a teammate whose session is closed brings it back through `harness.sessions.resume(id)`:
+restored from what is stored with it, plus whatever the host's `resolveBindings` supplies (a sandbox,
 credentials, context). There is no peers-specific callback to configure, and nothing peers selects
 itself. If the host refuses the restore, the send reports `unreachable` and the message stays in
 the mailbox for redelivery; the session is never opened on defaults instead.
 
 A teammate is created **on behalf of its lead**: it takes the lead's working directory and owner
-unless the `teammates` entry says otherwise, the host's `resolveSession` is told the lead is its
+unless the `teammates` entry says otherwise, the host's `resolveBindings` is told the lead is its
 `source`, and where the lead runs in an environment of its own the teammate must be given one too —
 otherwise the spawn is refused rather than run on the harness's machine. A `teammates` entry is
 data: `{ title?, workDir?, ownerKey?, config? }`.
@@ -194,7 +194,7 @@ const older = page.next ? await net.getMemberHistory(agentId, { before: page.nex
 
 By roster id, for any agent on the roster — a member, or the lead. A parked teammate **stays
 parked**: the transcript is read where its session is stored, no session is resumed, no turn
-starts and no wake is counted. It is `harness.readSessionMessages` underneath, so it reads what
+starts and no wake is counted. It is `harness.sessions.messages` underneath, so it reads what
 happened (compacted messages included) in pages newest first. A peer delivery carries its
 `external` origin, which tells it apart from what a user typed.
 
@@ -206,7 +206,7 @@ happened (compacted messages included) in pages newest first. A peer delivery ca
 |---|---|
 | `api.onEvent` | root-frame lifecycle — who is awake, asleep, gone |
 | `api.registerTool` | the `Team` tool (creators) and the `Hub` tool (members) |
-| host `resumeSession(id)` | get a session, loading it if needed — the harness joins concurrent loads and asks the host's `resolveSession` for what cannot be stored |
+| host `resumeSession(id)` | get a session, loading it if needed — the harness joins concurrent loads and asks the host's `resolveBindings` for what cannot be stored |
 | host `readSessionMessages(id)` | read a member's transcript without loading its session — what `getMemberHistory` rests on |
 | `handle.steerTo(address, …)` | hand a message to one specific frame |
 | `harness` half / `ctx.shared` | the extension's `harness` publishes one network per process; `session` reaches it through a method-only handle that outlives any one instance — what makes `reload` and `services.replace` land without touching a session |

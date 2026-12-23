@@ -79,7 +79,7 @@ async function main(): Promise<void> {
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
 
-  const a = await harness.createSession();
+  const a = await harness.sessions.create();
   check("before: the provider's own session half sees v1", (await callTool(faux, a, "Shape")).includes("shape:v1"));
   check("before: the uses consumer sees v1", (await callTool(faux, a, "Consume")).includes("old:v1"));
 
@@ -99,7 +99,7 @@ async function main(): Promise<void> {
     (await callTool(faux, a, "Consume")).includes("old:v2"),
   );
 
-  const born = await harness.createSession();
+  const born = await harness.sessions.create();
   check("replace: a session born AFTER the swap gets the new definition", (await callTool(faux, born, "Shape")).includes("shape:v2"));
 
   // Provider + consumer together: one barrier, one act — what a shape change needs.

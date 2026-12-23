@@ -183,7 +183,7 @@ async function ctxIntegration(): Promise<void> {
     },
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const session = await harness.createSession();
+  const session = await harness.sessions.create();
 
   let stashed: Greeter | undefined;
   await session.attachExtension({

@@ -6,7 +6,7 @@ export const CTRL_C_HINT = 'Press Ctrl+C again to exit';
 /** The root agent's conversation address (`AgentEvent.address` of the main agent). */
 export const MAIN_AGENT_ID = 'main';
 export const EXIT_CONFIRM_WINDOW_MS = 1500;
-/** Session picker page size (client-side paging over `harness.listSessions`). */
+/** Session picker page size (client-side paging over `harness.sessions.list`). */
 export const SESSION_LIST_PAGE_SIZE = 50;
 
 /**

@@ -1,5 +1,5 @@
 /**
- * `harness.readSessionMessages(id)` reads a session's transcript without opening it.
+ * `harness.sessions.messages(id)` reads a session's transcript without opening it.
  *
  * - A CLOSED session stays closed: no Session is built, no open listener fires, and that holds
  *   for a fresh harness (a restarted process) over the same disk repository too.
@@ -53,39 +53,39 @@ async function main(): Promise<void> {
 
     const harness = createHarness(options);
     let opened = 0;
-    harness.onSessionOpened(() => {
+    harness.sessions.onOpened(() => {
       opened += 1;
     });
-    const session = await harness.createSession({ workDir: home });
+    const session = await harness.sessions.create({ workDir: home });
     faux.setResponses([fauxAssistantMessage("first reply", { stopReason: "stop" }), fauxAssistantMessage("second reply", { stopReason: "stop" })]);
     await session.prompt("hello");
     await session.prompt("again");
 
     // ── open: read through the live store, pending appends included ──
-    const live = await harness.readSessionMessages(session.id);
+    const live = await harness.sessions.messages(session.id);
     check("open: the run that just finished is on the page", texts(live) === "user:hello|assistant:first reply|user:again|assistant:second reply");
     check("open: injected context is on the transcript, marked by its origin", live.items.some((item) => item.kind === "message" && item.origin?.kind === "injection"));
-    check("open: the session is still the same loaded instance", harness.getSession(session.id) === session);
+    check("open: the session is still the same loaded instance", harness.sessions.get(session.id) === session);
 
     // ── closed: read from storage, never reopened ──
-    await harness.closeSession(session.id);
+    await harness.sessions.close(session.id);
     const openedBefore = opened;
-    const closed = await harness.readSessionMessages(session.id);
+    const closed = await harness.sessions.messages(session.id);
     check("closed: the same transcript is read from storage", texts(closed) === texts(live));
-    check("closed: reading did not load the session", harness.getSession(session.id) === undefined && opened === openedBefore);
+    check("closed: reading did not load the session", harness.sessions.get(session.id) === undefined && opened === openedBefore);
 
-    const newest = await harness.readSessionMessages(session.id, { limit: 2 });
+    const newest = await harness.sessions.messages(session.id, { limit: 2 });
     check("closed: a page is the newest messages", texts(newest) === "user:again|assistant:second reply" && newest.next !== undefined);
-    const older = await harness.readSessionMessages(session.id, { limit: 3, before: newest.next! });
+    const older = await harness.sessions.messages(session.id, { limit: 3, before: newest.next! });
     check("closed: next pages to the older messages", texts(older) === "user:hello|assistant:first reply" && older.next === undefined);
 
     // ── an extension's harness half reads the same way ──
     const viaHost = host !== undefined ? await host.readSessionMessages(session.id) : undefined;
-    check("extension host: reads the transcript without loading the session", viaHost !== undefined && texts(viaHost) === texts(closed) && harness.getSession(session.id) === undefined);
+    check("extension host: reads the transcript without loading the session", viaHost !== undefined && texts(viaHost) === texts(closed) && harness.sessions.get(session.id) === undefined);
 
     let missing = false;
     try {
-      await harness.readSessionMessages("no-such-session");
+      await harness.sessions.messages("no-such-session");
     } catch (error) {
       missing = error instanceof SessionRepositoryNotFoundError;
     }
@@ -95,12 +95,12 @@ async function main(): Promise<void> {
     // ── a fresh harness over the same storage: a restarted process ──
     const restarted = createHarness(options);
     let reopened = 0;
-    restarted.onSessionOpened(() => {
+    restarted.sessions.onOpened(() => {
       reopened += 1;
     });
-    const cold = await restarted.readSessionMessages(session.id);
+    const cold = await restarted.sessions.messages(session.id);
     check("restart: the transcript is read cold", texts(cold) === texts(live));
-    check("restart: still nothing was opened", reopened === 0 && restarted.getSession(session.id) === undefined);
+    check("restart: still nothing was opened", reopened === 0 && restarted.sessions.get(session.id) === undefined);
     await restarted.close();
     faux.unregister();
   } finally {

@@ -4,10 +4,11 @@ import { BackgroundManager } from "./manager.ts";
 import type { BackgroundTaskPersistence } from "./persist.ts";
 import { StoreBackgroundTaskPersistence } from "./persist.ts";
 import { DiskBackgroundTaskPersistence } from "./persist-disk.ts";
-import { backgroundStopTool } from "./tools.ts";
+import { backgroundStopTool, backgroundOutputTool } from "./tools.ts";
 import { monitorTool } from "./monitor-tool.ts";
 
 export { BackgroundManager } from "./manager.ts";
+export { taskOutputRef } from "../../tool/background-task.ts";
 export type {
   BackgroundManagerOptions,
   BackgroundManagerRuntime,
@@ -15,49 +16,55 @@ export type {
   BackgroundTaskOutputSnapshot,
 } from "./manager.ts";
 export type { StallWatchdogTiming } from "./stall-watchdog.ts";
-export { CommandBackgroundTask } from "./command-task.ts";
-export type { CommandBackgroundTaskInfo } from "./command-task.ts";
+export { CommandBackgroundTask } from "../../tool/command-task.ts";
 export { AgentBackgroundTask } from "./agent-task.ts";
-export type { AgentBackgroundTaskInfo, AgentBackgroundTaskOptions } from "./agent-task.ts";
+export type { AgentBackgroundTaskOptions } from "./agent-task.ts";
 export { QuestionBackgroundTask } from "./question-task.ts";
-export type { QuestionBackgroundTaskInfo, QuestionBackgroundTaskOptions } from "./question-task.ts";
+export type { QuestionBackgroundTaskOptions } from "./question-task.ts";
 export { WorkflowBackgroundTask } from "./workflow-task.ts";
-export type { WorkflowBackgroundTaskInfo, WorkflowBackgroundTaskOptions } from "./workflow-task.ts";
+export type { WorkflowBackgroundTaskOptions } from "./workflow-task.ts";
+export type { CodeRunEvent } from "../../tool/execution/code-output.ts";
 export { CodeBackgroundTask } from "./code-task.ts";
-export type { CodeBackgroundTaskInfo, CodeBackgroundTaskOptions } from "./code-task.ts";
+export type { CodeBackgroundTaskOptions } from "./code-task.ts";
 export { asTaskRegistrar } from "./registrar.ts";
 export type { BackgroundTaskRegistrar } from "./registrar.ts";
 export { StoreBackgroundTaskPersistence, isPersistedTaskTerminal, isValidPersistedTask } from "./persist.ts";
 export type { BackgroundTaskPersistence, PersistedTask } from "./persist.ts";
 export { DiskBackgroundTaskPersistence } from "./persist-disk.ts";
-export { backgroundListTool, backgroundStopTool } from "./tools.ts";
+export { backgroundListTool, backgroundOutputTool, backgroundStopTool } from "./tools.ts";
 export { monitorTool } from "./monitor-tool.ts";
 export { MonitorBackgroundTask, LineBatcher, EventLimiter, MONITOR_DEFAULT_TIMING } from "./monitor-task.ts";
-export type { MonitorTaskInfo } from "./monitor-task.ts";
 export {
   TERMINAL_STATUSES,
   isBackgroundTaskTerminal,
-} from "./task.ts";
+} from "../../tool/background-task.ts";
 export type {
   BackgroundTask,
   BackgroundTaskInfo,
+  AgentBackgroundTaskInfo,
+  CodeBackgroundTaskInfo,
+  CommandBackgroundTaskInfo,
+  MonitorTaskInfo,
+  QuestionBackgroundTaskInfo,
+  WorkflowBackgroundTaskInfo,
+  McpTaskInfo,
   BackgroundTaskInfoBase,
   BackgroundTaskSink,
   BackgroundTaskSettlement,
   BackgroundTaskSettlementStatus,
   BackgroundTaskStatus,
+  TaskOutputSource,
   TaskOutputRef,
   TaskOutputLocation,
-} from "./task.ts";
+} from "../../tool/background-task.ts";
 
 export function backgroundCapability(manager: BackgroundManager = new BackgroundManager()): Capability {
   return {
     name: "background",
-    contract: "detachable",
     // Enumeration stays a host API (`session.listBackgroundTasks()`). The model already owns
     // every task id it successfully spawned, while cold recovery injects ids whose ack was lost;
     // exposing an unbounded list invites unrelated historical tasks into the reasoning path.
-    tools: [backgroundStopTool(manager), monitorTool()],
+    tools: [backgroundOutputTool(manager), backgroundStopTool(manager), ...(manager.remoteOnly ? [] : [monitorTool()])],
     service: manager,
     openSession: async (ctx) => {
       {
@@ -73,6 +80,7 @@ export function backgroundCapability(manager: BackgroundManager = new Background
             ? { environments: ctx.environments.entries.map((entry) => entry.environment) }
             : {}),
           steer,
+          ...(ctx.inboxFor !== undefined ? { inboxFor: ctx.inboxFor } : {}),
           events,
           sessionId: ctx.sessionId,
           persistence: makeTaskPersistence(store),
@@ -84,6 +92,10 @@ export function backgroundCapability(manager: BackgroundManager = new Background
         // session.reconcileSubagents) can reclassify any that were left non-terminal.
         await manager.loadFromDisk();
       }
+    },
+    hooks: {
+      shouldContinueAfterStop: async ({ address, isRootAgent, signal }) =>
+        isRootAgent || address === undefined ? undefined : { continue: await manager.holdForOwnedTasks(address, signal) },
     },
     // Only releases the event subscription taken at open. Running tasks are deliberately NOT
     // stopped here: closing a session releases resources, it does not cancel work, and `attach`

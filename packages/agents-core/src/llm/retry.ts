@@ -1,5 +1,5 @@
 import type { ChatModel } from "./define-model.ts";
-import { isContextOverflowMessage } from "./errors.ts";
+import { isContextOverflowResponse } from "./errors.ts";
 import { streamResult } from "./model.ts";
 import type { CallOptions, HttpExchange, LlmRequest } from "./model.ts";
 import { DEFAULT_REQUEST_RETRY_POLICY, requestRetryDelayMs, type RequestRetryPolicy } from "./request-retry.ts";
@@ -26,6 +26,7 @@ export interface StepResetEvent {
 }
 
 export interface StreamWithRetryInput {
+  readonly onAttempt?: () => void;
   readonly model: ChatModel;
   readonly request: LlmRequest;
   readonly call?: CallOptions;
@@ -79,6 +80,7 @@ export async function streamWithRetry(input: StreamWithRetryInput): Promise<Stre
     };
     const attemptRequest = observeResponses(request, observe);
     const attemptCall: CallOptions = { ...call, onHttpExchange: observe };
+    input.onAttempt?.();
     const attemptResult = useCompleteFallback
       ? await runCompleteAttempt(model, attemptRequest, attemptCall)
       : await runStreamAttempt(model, attemptRequest, attemptCall, input.onEvent);
@@ -93,7 +95,7 @@ export async function streamWithRetry(input: StreamWithRetryInput): Promise<Stre
     }
 
     let retry: { readonly attempt: number; readonly maxAttempts: number; readonly delayMs: number } | undefined;
-    if (!isContextOverflowMessage(result.message.errorMessage ?? "")) {
+    if (!isContextOverflowResponse(result.message)) {
       if (failedAfterResponseStarted(attemptResult.surfaced, (exchange as HttpExchange | undefined)?.status)) {
         if (responseRetries < maxRetries) {
           retry = { attempt: responseRetries + 1, maxAttempts: maxRetries, delayMs: retryDelayMs(responseRetries) };
@@ -134,32 +136,54 @@ export async function streamWithRetry(input: StreamWithRetryInput): Promise<Stre
  * `policy` overrides the model's, for a caller that cannot wait minutes.
  * With `until`, the answer is taken as soon as its text satisfies it, without waiting for the
  * rest — a stop sequence that works on every API and model.
+ *
+ * A response that breaks off after it started is only sent again up to `responseRetries` times,
+ * none by default: it has been paid for, and a caller with a deadline would rather fail.
  */
 export async function completeWithRetry(
   model: ChatModel,
   request: LlmRequest,
-  call?: CallOptions & { readonly until?: (text: string) => boolean },
+  call?: CallOptions & {
+    readonly until?: (text: string) => boolean;
+    readonly responseRetries?: number;
+    /** Called once per provider response, before any retry. */
+    readonly onResult?: (message: AssistantMessage, exchange?: HttpExchange) => void;
+  },
   policy?: Partial<RequestRetryPolicy>,
   logger: Logger = noopLogger,
 ): Promise<AssistantMessage> {
   const resolved = { ...requestPolicyOf(model), ...policy };
-  const { until, ...callOptions } = call ?? {};
-  for (let retries = 0; ; retries++) {
+  const { until, onResult, responseRetries = 0, ...callOptions } = call ?? {};
+  let requestRetries = 0;
+  let brokenResponses = 0;
+  for (;;) {
     let exchange: HttpExchange | undefined;
-    const attemptCall: CallOptions = { ...callOptions, onHttpExchange: (seen) => { exchange = seen; } };
+    const attemptCall: CallOptions = {
+      ...callOptions,
+      onHttpExchange: (seen) => { exchange = seen; callOptions.onHttpExchange?.(seen); },
+    };
+    const attemptRequest = onResult || responseRetries > 0 ? observeResponses(request, (seen) => { exchange = seen; }) : request;
     const message = until === undefined
-      ? await model.complete(request, attemptCall)
-      : await completeUntil(model, request, attemptCall, until);
-    if (message.stopReason !== "error" || isContextOverflowMessage(message.errorMessage ?? "")) return message;
-    const delayMs = requestRetryDelayMs(message, exchange, retries, resolved);
+      ? await model.complete(attemptRequest, attemptCall)
+      : await completeUntil(model, attemptRequest, attemptCall, until, onResult !== undefined);
+    onResult?.(message, exchange);
+    if (message.stopReason !== "error" || isContextOverflowResponse(message)) return message;
+    // Without `responseRetries` a broken response is judged like a failed request, as before.
+    const broken = responseRetries > 0 && failedAfterResponseStarted(false, (exchange as HttpExchange | undefined)?.status);
+    const delayMs = !broken
+      ? requestRetryDelayMs(message, exchange, requestRetries, resolved)
+      : brokenResponses < responseRetries ? retryDelayMs(brokenResponses) : undefined;
     if (delayMs === undefined) return message;
-    logger.log("warn", "llm retry", { model: model.id, attempt: retries + 1, maxAttempts: resolved.maxRetries, delayMs, reason: message.errorMessage });
+    const attempt = broken ? ++brokenResponses : ++requestRetries;
+    logger.log("warn", "llm retry", { model: model.id, attempt, maxAttempts: broken ? responseRetries : resolved.maxRetries, delayMs, reason: message.errorMessage });
     await abortableSleep(delayMs, call?.signal);
   }
 }
 
 /** How long a response whose answer was already taken may run on before it is cut off. */
 const UNREAD_TAIL_MS = 1_000;
+// Most usage-only final chunks arrive immediately. Don't hold up a tool for a rambling model.
+const METERED_TAIL_MS = 100;
 
 /**
  * `model.complete`, returning at the first text that satisfies `until`. The rest is not aborted on
@@ -170,6 +194,7 @@ async function completeUntil(
   request: LlmRequest,
   call: CallOptions,
   until: (text: string) => boolean,
+  metered: boolean,
 ): Promise<AssistantMessage> {
   const cut = new AbortController();
   const signal = call.signal === undefined ? cut.signal : AbortSignal.any([call.signal, cut.signal]);
@@ -179,10 +204,17 @@ async function completeUntil(
     if (event.type !== "text_delta") continue;
     text += event.delta;
     if (!until(text)) continue;
-    const timer = setTimeout(() => cut.abort(), UNREAD_TAIL_MS);
-    const settled = (): void => clearTimeout(timer);
-    void stream.result().then(settled, settled);
-    return { ...event.partial, content: [{ type: "text", text }], stopReason: "stop" };
+    const timer = setTimeout(() => cut.abort(), metered ? METERED_TAIL_MS : UNREAD_TAIL_MS);
+    const partial: AssistantMessage = { ...event.partial, content: [{ type: "text", text }], stopReason: "stop" };
+    const tail = stream.result().catch(() => partial).finally(() => clearTimeout(timer));
+    if (!metered) return partial;
+    // Usage often arrives only in the final event. Bound the wait by a short tail
+    // deadline, even for a provider that ignores abort. The early verdict stays fixed.
+    const final = await Promise.race([tail, new Promise<AssistantMessage>((resolve) => {
+      if (signal.aborted) resolve(partial);
+      else signal.addEventListener("abort", () => resolve(partial), { once: true });
+    })]);
+    return { ...partial, usage: final.usage ?? partial.usage, responseId: final.responseId ?? partial.responseId };
   }
   return stream.result();
 }

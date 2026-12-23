@@ -1,5 +1,5 @@
 import { isAbsolute, resolve } from "node:path";
-import { LocalEnvironment, type Environment, type RunCommandOptions, type RunCommandResult, type Command, type CommandStartOptions, type CommandHandle, commandArgv } from "operon-agents-core";
+import { LocalEnvironment, type Environment, type RunCommandResult, type Command, type CommandStartOptions, type CommandHandle, commandArgv } from "operon-agents-core";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { toSrtInvocation } from "./srt-command.ts";
 

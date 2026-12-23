@@ -1,12 +1,15 @@
 import { TransportMCPServer } from "./server.ts";
 import { mcpStdioTransport, mcpStreamableHttpTransport } from "./sdk-transport.ts";
 import { mcpToolProvider, type McpToolCallOptions } from "./provider.ts";
-import { qualifyMcpToolName } from "./tool-naming.ts";
+import { qualifyMcpToolName } from "../tool/mcp-naming.ts";
 import { createMcpAuthTool } from "./auth-tool.ts";
+import { McpSessionRuntime, subscriptionTools, type McpRuntimeOptions } from "./session-service.ts";
+import { createHash } from "node:crypto";
+import type { MCPServer } from "./server.ts";
 import type { MCPTool, MCPTransport } from "./types.ts";
 import type { MCPToolFilterStatic } from "./filter.ts";
 import type { McpOAuthClientSettings, McpOAuthService } from "./oauth/index.ts";
-import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
+import type { OAuthClientProvider } from "@modelcontextprotocol/client";
 import type { Capability, SessionContext, RunContext, Tool, ToolProvider } from "../index.ts";
 import type { EventSink } from "../events/index.ts";
 import { McpServerConfigSchema, type McpServerConfig } from "../config/schema.ts";
@@ -15,7 +18,7 @@ import type { McpCredential, McpCredentialProvider, McpCredentialRequest } from 
 export type McpServerStatus = "pending" | "connected" | "failed" | "disabled" | "needs-auth";
 
 /** How a server is reached. `stdio` is a CHILD PROCESS of the host; `http` is a network call. */
-export type McpTransportKind = "stdio" | "http";
+export type McpTransportKind = "stdio" | "http" | "custom";
 
 /**
  * Raised when a configured server asks for a transport its host does not offer.
@@ -70,6 +73,9 @@ function mcpProviderId(serverName: string): string {
 }
 
 export interface McpServerView {
+  /** Negotiated by this connection. Absent for custom transports without protocol discovery. */
+  readonly protocolVersion?: string;
+  readonly extensions?: readonly string[];
   readonly name: string;
   readonly transport: McpTransportKind;
   readonly status: McpServerStatus;
@@ -152,6 +158,10 @@ export function serverFromConfig(name: string, rawConfig: McpServerConfig, opts:
   return new TransportMCPServer({
     name,
     transport,
+    autoBackgroundMs: config.autoBackgroundMs,
+    fingerprint: createHash("sha256").update(JSON.stringify([name, config.transport, config.url,
+      config.command, config.args, config.cwd ?? opts.roots?.[0], config.oauth?.clientId, config.headers,
+      config.env, config.bearerTokenEnvVar, config.scopes, opts.credential?.principal])).digest("hex"),
     cacheToolsList: opts.cacheToolsList ?? DEFAULT_CACHE_TOOLS,
     ...(filter !== undefined ? { toolFilter: filter } : {}),
     ...(config.startupTimeoutMs !== undefined ? { startupTimeoutMs: config.startupTimeoutMs } : {}),
@@ -182,6 +192,7 @@ function transportFromConfig(
     // the Finder) is no place to write `test-results/shot.png` to.
     const cwd = config.cwd ?? roots?.[0];
     return mcpStdioTransport({
+      protocol: config.protocol,
       name,
       command: config.command,
       ...(config.args !== undefined ? { args: config.args } : {}),
@@ -195,6 +206,7 @@ function transportFromConfig(
   const oauthProvider = credential === undefined ? resolveOAuthProvider(name, config, oauthService) : undefined;
   const headers = config.headers ?? (credential !== undefined ? { ...credential.headers } : undefined);
   return mcpStreamableHttpTransport({
+    protocol: config.protocol,
     name,
     url: config.url,
     ...(headers !== undefined ? { headers } : {}),
@@ -287,7 +299,9 @@ class McpServerController {
   }
 
   view(): McpServerView {
+    const client = this.current()?.clientView;
     return {
+      ...(client && { protocolVersion: client.protocolVersion, extensions: Object.keys(client.capabilities.extensions ?? {}) }),
       name: this.name,
       transport: this.config.transport,
       status: this._status,
@@ -359,7 +373,7 @@ class McpServerController {
       }
       this.reconnectAttempts = 0;
       this.setStatus("connected");
-      this.scheduleKeepAlive();
+      if (mine.clientView?.protocolVersion !== "2026-07-28") this.scheduleKeepAlive();
     } catch (error) {
       // React only if we're still the current attempt; a superseding attempt owns the state.
       const current = this.server === server || this.server === undefined;
@@ -425,18 +439,26 @@ class McpServerController {
    * one whenever the server is not connected — a disconnected server has no tools to
    * describe, and asking is not worth an exception.
    */
+  current(): MCPServer | undefined { return this._status === "connected" ? this.server : undefined; }
+
   async listTools(): Promise<readonly MCPTool[]> {
     if (this._status !== "connected" || this.server === undefined) return [];
     return await this.server.listTools().catch(() => []);
   }
 
   toolProvider(options: McpToolCallOptions = {}): ToolProvider {
+    let bound: MCPServer | undefined;
+    let provider: ToolProvider | undefined;
     return {
       id: mcpProviderId(this.name),
       listTools: async (ctx: RunContext): Promise<readonly Tool[]> => {
         if (this._status === "needs-auth") return [this.authToolInstance()];
         if (this._status !== "connected" || this.server === undefined) return [];
-        return mcpToolProvider(this.server, options).listTools(ctx);
+        if (bound !== this.server || !provider) {
+          bound = this.server;
+          provider = mcpToolProvider(bound, options);
+        }
+        return provider.listTools(ctx);
       },
     };
   }
@@ -554,6 +576,8 @@ class McpServerController {
 }
 
 export interface McpServersCapabilityOptions extends McpToolCallOptions {
+  readonly sessionOptions?: McpRuntimeOptions;
+  readonly ownerKey?: string;
   readonly oauthService?: McpOAuthService;
   /** Credentials the host hands out per connect. See {@link McpCredentialProvider}. */
   readonly credentials?: McpCredentialProvider;
@@ -596,6 +620,8 @@ export interface McpConnectContext {
 }
 
 export interface McpServersHandle {
+  /** Borrow the current connection. Never retain it across a reconnect. */
+  current?(name: string): MCPServer | undefined;
   list(): readonly McpServerView[];
   /** Tools a connected server exposes. Empty for an unknown or disconnected server. */
   listTools(name: string): Promise<readonly MCPTool[]>;
@@ -695,7 +721,9 @@ export function createMcpServers(
   };
 
   const providers = controllers.map((c) => c.toolProvider());
+  const views = new WeakMap<McpToolCallOptions, ToolProvider[]>();
   const handle: McpServersHandle = {
+    current: name => byName.get(name)?.current(),
     list: () => controllers.map((c) => c.view()),
     listTools: async (name) => (await byName.get(name)?.listTools()) ?? [],
     reconnect: async (name) => {
@@ -707,14 +735,59 @@ export function createMcpServers(
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    toolProviders: (callOptions) =>
-      callOptions?.callMeta !== undefined ? controllers.map((c) => c.toolProvider(callOptions)) : providers,
+    toolProviders: callOptions => {
+      if (!callOptions) return providers;
+      let view = views.get(callOptions);
+      if (!view) {
+        view = controllers.map(c => c.toolProvider(callOptions));
+        views.set(callOptions, view);
+      }
+      return view;
+    },
     connect: async (ctx) => {
       await Promise.all(controllers.map((c) => c.connect(ctx)));
     },
     shutdown,
   };
   return handle;
+}
+
+/** A configuration's identity, whatever order its keys were written in: servers with the same name
+ *  and the same fingerprint are the same server, and may share one connection. */
+export function mcpConfigFingerprint(config: McpServerConfig): string {
+  return JSON.stringify(config, (_key, value: unknown) =>
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : value,
+  );
+}
+
+/**
+ * One view over servers that live in different sets: each name is served by the set it maps to,
+ * and a server no name maps to is not there. The view connects and shuts down nothing — the sets
+ * belong to whoever built them. It reads `servedBy` on every call, so an owner may fill it later.
+ */
+export function composeMcpServers(servedBy: ReadonlyMap<string, McpServersHandle>): McpServersHandle {
+  return {
+    current: (name) => servedBy.get(name)?.current?.(name),
+    list: () => [...servedBy].flatMap(([name, set]) => set.list().filter((view) => view.name === name)),
+    listTools: async (name) => (await servedBy.get(name)?.listTools(name)) ?? [],
+    reconnect: async (name) => {
+      const set = servedBy.get(name);
+      if (set === undefined) throw new Error(`Unknown MCP server: ${name}`);
+      await set.reconnect(name);
+    },
+    onStatusChange: (listener) => {
+      const unsubscribe = [...new Set(servedBy.values())].map((set) => set.onStatusChange((view) => {
+        if (servedBy.get(view.name) === set) listener(view);
+      }));
+      return () => { for (const off of unsubscribe) off(); };
+    },
+    toolProviders: (options) => [...servedBy].flatMap(([name, set]) =>
+      set.toolProviders(options).filter((provider) => provider.id === mcpProviderId(name))),
+    connect: async () => {},
+    shutdown: async () => {},
+  };
 }
 
 /**
@@ -728,13 +801,13 @@ export function createMcpServers(
  *  - It didn't? Then `configs` is all this session sees, and those controllers are built,
  *    connected and shut down with the session, owned by it outright.
  *
- * Both at once is the interesting case: `configs` (from `SessionCapabilityContext.mcpServers` — a
+ * Both at once is the interesting case: `configs` (a server only this session connects — a
  * REPL kernel keyed by conversation id, say) is then an OVERLAY on the shared set. A name in
  * `configs` SHADOWS the shared server of the same name for this session — the two would
  * otherwise produce identical `mcp__<name>__<tool>` tool names. Shadowing is a view-level
  * decision: the shared connection itself keeps running for every other session.
  *
- * Either way only what this session OWNS is connected and shut down here; see `merge` below.
+ * Either way only what this session OWNS is connected and shut down here.
  */
 export function mcpServersCapability(
   configs: Record<string, McpServerConfig> = {},
@@ -744,7 +817,8 @@ export function mcpServersCapability(
   let shared: McpServersHandle | undefined = options.sharedServers;
   const ownNames = new Set(Object.keys(configs));
   const ownProviderIds = new Set([...ownNames].map(mcpProviderId));
-  const callOptions: McpToolCallOptions = options.callMeta !== undefined ? { callMeta: options.callMeta } : {};
+  let runtime: McpSessionRuntime | undefined;
+  const callOptions: McpToolCallOptions = { callMeta: options.callMeta, runtime: () => runtime };
   const own = ownNames.size > 0 ? createMcpServers(configs, options) : undefined;
   let unsubscribe: (() => void) | undefined;
 
@@ -765,29 +839,8 @@ export function mcpServersCapability(
         return tools;
       },
     },
+    ...(options.sessionOptions?.approveSubscription ? [{ id: "mcp-events", listTools: async () => runtime ? subscriptionTools(runtime) : [] }] : []),
   ];
-
-  /** The merged view: this session's own servers first, the shared set for what they don't name. */
-  const merge = (shared: McpServersHandle, overlay: McpServersHandle): McpServersHandle => ({
-    list: () => [...overlay.list(), ...shared.list().filter((v) => !ownNames.has(v.name))],
-    listTools: (name) => (ownNames.has(name) ? overlay.listTools(name) : shared.listTools(name)),
-    reconnect: (name) => (ownNames.has(name) ? overlay.reconnect(name) : shared.reconnect(name)),
-    onStatusChange: (listener) => {
-      const offOwn = overlay.onStatusChange(listener);
-      const offShared = shared.onStatusChange((view) => {
-        if (!ownNames.has(view.name)) listener(view);
-      });
-      return () => {
-        offOwn();
-        offShared();
-      };
-    },
-    toolProviders: () => providers,
-    // Only the overlay is this session's to run: the shared half is already connected, and
-    // outlives the session.
-    connect: (ctx) => overlay.connect(ctx),
-    shutdown: () => overlay.shutdown(),
-  });
 
   /**
    * What `openSession` does: bind the shared set for this
@@ -813,13 +866,23 @@ export function mcpServersCapability(
       for (const view of shared.list()) warn(view);
       unsubscribe = shared.onStatusChange(warn);
     }
-    handle = shared === undefined ? own! : own === undefined ? shared : merge(shared, own);
+    // This session's own servers first, the shared set for what they don't name.
+    const servedBy = new Map<string, McpServersHandle>();
+    if (own !== undefined) for (const name of ownNames) servedBy.set(name, own);
+    if (shared !== undefined) for (const { name } of shared.list()) if (!servedBy.has(name)) servedBy.set(name, shared);
+    const view = { ...composeMcpServers(servedBy), toolProviders: () => providers };
+    runtime = new McpSessionRuntime(ctx, view, options.sessionOptions, options.ownerKey);
+    // Retain the capability-level controller API for hosts. A borrowed view can
+    // release its own listeners and overlay only, never the pool it is viewing.
+    handle = { ...view, ...runtime.service, shutdown: dispose };
+    await runtime.open();
   };
 
   /** The merged view handed out as the session's service; bound by `open`. */
-  let handle: McpServersHandle | undefined;
+  let handle: (McpServersHandle & McpSessionRuntime["service"]) | undefined;
 
   const dispose = async (): Promise<void> => {
+    await runtime?.close();
     unsubscribe?.();
     unsubscribe = undefined;
     shared = undefined;
@@ -828,10 +891,9 @@ export function mcpServersCapability(
 
   return {
     name: "mcp",
-    contract: "detachable",
     toolProviders: providers,
     /** The merged view (shared ∪ own), bound at open. */
-    get service(): McpServersHandle | undefined {
+    get service() {
       return handle;
     },
     openSession: open,

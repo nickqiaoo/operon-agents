@@ -6,8 +6,7 @@ export type {
   CompactionGate,
   CompactionGateContext,
   CompactionGateResult,
-  CapabilityContract,
-  CloseReason,
+  RunContributions,
   CapabilityProviderHooks,
   ProviderHeaders,
   ProviderHookContext,
@@ -65,11 +64,12 @@ export type { Task, TaskCreateInput, TaskScalarUpdate, TaskListPersistence } fro
 // intentionally not re-exported here: `taskListTool` would collide with the background
 // capability's export of the same name. Use `taskCapability()` to get the wired tools.
 
-export { compactionCapability, CompactionService, CompactionStrategy, DEFAULT_COMPACTION_CONFIG, MicroCompaction, estimateTokens, estimateTokensForMessages } from "./compaction/index.ts";
+export { compactionCapability, CompactionService, CompactionStrategy,
+  composeCompactionGates, DEFAULT_COMPACTION_CONFIG, MicroCompaction, estimateTokens, estimateTokensForMessages } from "./compaction/index.ts";
 export type { CompactRequestOptions, CompactionOptions, CompactionConfig, PendingCompaction } from "./compaction/index.ts";
 
 export { userHooksCapability, HookEngine, HOOK_EVENT_TYPES } from "./user-hooks/index.ts";
-export type { HookDef, HookEventType } from "./user-hooks/index.ts";
+export type { HookDef, HookEventType, HookRuntime } from "./user-hooks/index.ts";
 
 export {
   backgroundCapability,
@@ -82,6 +82,7 @@ export {
   asTaskRegistrar,
   backgroundListTool,
   backgroundStopTool,
+  backgroundOutputTool,
   monitorTool,
   MonitorBackgroundTask,
   TERMINAL_STATUSES,
@@ -89,6 +90,7 @@ export {
   StoreBackgroundTaskPersistence,
   DiskBackgroundTaskPersistence,
   isPersistedTaskTerminal,
+  taskOutputRef,
   isValidPersistedTask,
 } from "./background/index.ts";
 export type {
@@ -116,6 +118,8 @@ export type {
   QuestionBackgroundTaskOptions,
   BackgroundTaskPersistence,
   PersistedTask,
+  TaskOutputSource,
+  CodeRunEvent,
   TaskOutputRef,
   TaskOutputLocation,
 } from "./background/index.ts";

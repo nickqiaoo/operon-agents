@@ -86,7 +86,7 @@ const harness = await createLocalHarness({
   },
 });
 
-const session = await harness.createSession();
+const session = await harness.sessions.create();
 
 session.onEvent((ev: AgentEvent) => {
   if (ev.type === "assistant.delta") process.stdout.write(ev.delta);
@@ -97,12 +97,13 @@ console.log(`\n${result.status} · ${result.usage.output} output tokens`);
 await harness.close();
 ```
 
-`createLocalHarness` is the local composition root: disk-persisted sessions, the local environment, and
-cron, all wired for you. One harness per process, one `createSession()` per conversation on it;
-`harness.close()` closes those sessions and then everything the preset wired. A server calls
-`createHarness` directly and injects its own backends —
-there is deliberately no server preset, because one would force every session to share a single
-credential store with no tenant dimension.
+`createLocalHarness` provides disk-backed sessions, the local environment and a shared cron
+scheduler. Use `harness.sessions.create()` for each conversation and `harness.close()` on shutdown.
+
+For a multi-user service, construct one `createServerHarness` per worker. Bind the authenticated
+identity for each request with `harness.sessions.for(ownerKey)`. The same session API works on
+both deployments. The server starts fileless and accepts a sandbox or MCP credentials per session.
+See [deployment and lifecycle](packages/agents/README.md#deployment-and-session-lifecycle).
 
 Set `ANTHROPIC_API_KEY` (or the key for whichever provider you configure) before running. Supported
 provider types: `anthropic`, `openai`, `openai_responses`, `google-genai`, `vertexai`, `kimi`.
@@ -141,13 +142,49 @@ harness.modelManager.models.setProvider(createProvider({
 
 Either way the model is then named as `provider/model`, for example `session.setModel("lab/my-model")`.
 
-Model configuration comes in two kinds. How the model should behave (`maxTokens`, `temperature`,
-`reasoning`) is `modelSettings`, on `createHarness` for the default agent or on an agent of your own.
-How to reach the endpoint (timeouts, retries, headers) is `connection`, on a `register()` entry for
-the whole provider or on one `resolve()` for a single model.
+### Model settings
 
-Most options on `createHarness` are defaults a session can replace: pass the same field to
-`createSession` or `resumeSession` and it replaces the harness's value whole, with nothing merged.
+Use `modelSettings` for generation settings on an agent, in `config.defaults`, or on a session.
+Put common fields at the top level. Key native options by the **pi API id** the model uses.
+The `corp` gateway above uses the `"openai-completions"` entry. Switching models selects the
+matching entry on the next request.
+
+```ts
+import type { ModelSettings } from "operon-agents";
+
+const modelSettings = {
+  reasoning: "high",
+  maxTokens: 4096,
+  providerOptions: {
+    "openai-completions": { reasoningEffort: "medium" },
+    "openai-responses": { serviceTier: "priority", reasoningSummary: "detailed" },
+    "openai-codex-responses": { textVerbosity: "low" },
+    "anthropic-messages": { thinkingDisplay: "omitted" },
+  },
+} satisfies ModelSettings;
+
+const session = await harness.sessions.create({ config: { modelSettings } });
+```
+
+The same fields work in `config.toml` under `[modelSettings]` and
+`[modelSettings.providerOptions.openai-responses]`. A session's `modelSettings` replaces the
+whole default object. `session.setThinking()` overrides the common reasoning level. The adapter
+translates common settings, then explicit native fields win. On budget-based Claude models the
+common `maxTokens` reserves space for the answer and pi adds the thinking budget. A native
+`maxTokens` sets the total ceiling. Model and context limits still apply. On OpenAI-compatible
+APIs, pi applies raw `samplingParams` last, so keep them distinct from named settings.
+
+Configure credentials on the manager and pass `connection` to `register()` or `resolve()` for
+headers, timeouts, retries, transport, identity, environment and custom fetch. These stay outside
+saved settings. The config parser validates common fields, API ids and host-only fields.
+TypeScript checks API-specific fields against pi's types. Each model determines which options
+it supports. For per-attempt HTTP hooks see [extensions](packages/agents/docs/extensions.md#provider-http).
+
+### Session overrides
+
+Most harness defaults can be replaced for one session. Pass the session settings to
+`sessions.create({ config })` or replace the saved configuration on a cold open with
+`sessions.resume(id, { replaceConfig })`.
 That covers `model`, `modelSettings`, `agent`, `tools`, `disabledTools`, `appendSystemPrompt`, `permission`, the
 subagent settings and the turn limits. A model named in the session, or by a Workflow's
 `agent(prompt, { model })`, reaches subagents in this order: `agent(prompt, { model })`, the model a
@@ -164,7 +201,7 @@ others: a session's replaces the harness's whole, and `[]` brings everything bac
 
 ```ts
 // A session that talks and delegates, but never runs a shell or spawns subagents itself.
-await harness.createSession({ config: { disabledTools: ["Bash", "Agent", "Workflow"] } });
+await harness.sessions.create({ config: { disabledTools: ["Bash", "Agent", "Workflow"] } });
 ```
 
 A host's own actions go in as `bindings.extraTools`: tools the session's default agent gets on top
@@ -175,7 +212,7 @@ uses is an error.
 
 ```ts
 const startTask = defineTool({ name: "start_task", description: "…", parameters, execute: (args) => app.startTask(args) });
-await harness.createSession({ bindings: { extraTools: [startTask] }, config: { disabledTools: ["Bash"] } });
+await harness.sessions.create({ bindings: { extraTools: [startTask] }, config: { disabledTools: ["Bash"] } });
 ```
 
 ### What a session runs on
@@ -191,13 +228,13 @@ Two things decide a session, and they are kept apart:
   provided again on every open.
 
 ```ts
-const session = await harness.createSession({
+const session = await harness.sessions.create({
   config: { model: "anthropic/claude-opus-4-8", mcp: { servers: { github: { url: "https://mcp.example/github" } } } },
   bindings: { environment: sandbox, context: { userId } },
 });
 await session.close();
 // Later, or in another process: nothing is repeated but what cannot be written down.
-const again = await harness.resumeSession(session.id, { bindings: { environment: sandbox, context: { userId } } });
+const again = await harness.sessions.resume(session.id, { bindings: { environment: sandbox, context: { userId } } });
 ```
 
 The harness's own configuration is a `HarnessConfig`: the defaults every session starts from, a
@@ -206,47 +243,69 @@ isolation), and the process-level settings. It is the same object whether you wr
 read it from `config.toml` (`loadHarnessConfig()`), and a host that keeps configuration in a
 database builds the same thing — the harness reads no file on its own.
 
-A host that knows things the harness cannot — which sandbox belongs to which session, whose
-credentials apply — supplies them where the harness asks, instead of repeating them at every call
-site:
+Use `resolveBindings` to acquire live dependencies when the harness opens a session, including
+sessions opened by extensions. The server preset requires an owner and checks it before calling
+the resolver.
 
 ```ts
-const harness = createHarness({
+const harness = await createServerHarness({
   config,
-  resolveSession: async ({ session, operation, origin, source }) => ({
-    bindings: {
-      environment: await sandboxFor(session.id),
+  resolveBindings: async ({ session, config }) => {
+    const sandbox = await acquireSandbox(session.ownerKey, session.id);
+    return {
+      environment: sandbox.environment,
       mcpCredentials: credentialsFor(session.ownerKey),
-      context: await contextFor(session.id),
-    },
-  }),
+      context: { userId: session.ownerKey, model: config.model },
+      release: () => sandbox.release(),
+    };
+  },
 });
-harness.onSessionOpened((session) => {
+harness.sessions.onOpened((session) => {
   const off = session.onEvent(forward);
   session.setApprovalHandler(askTheUser);
   return off;                                   // runs when this instance closes
 });
 ```
 
-`resolveSession` is called once for every session being assembled — created, restored or forked,
-by the host, by a remote client or by an extension — and never for attaching to a loaded one. It
-returns data and live objects; it does not open sessions. A `config` it returns is final and is
-not stored by the harness, so configuration kept in the host's database has one copy.
-`onSessionOpened` runs for every session after it is assembled and **before it can start a run**,
-so a subscriber never misses a first event, and its return value runs when that instance closes.
-Throwing from either refuses the open, which is rolled back completely: no instance, no record
-left by a failed create or fork, and `bindings.release()` called exactly once.
+The harness calls `resolveBindings` once per create, cold restore or fork. Concurrent callers
+joining an open share its bindings. A loaded session keeps its current bindings. The resolver
+receives `session`, a read-only snapshot of the effective `config`, `operation`, `origin`, an
+optional `source` and a shutdown `signal`. Return `SessionBindings` directly or return nothing.
+Returned keys override the same keys in per-call `bindings`. When the session closes or assembly
+fails, each distinct release callback runs once in reverse acquisition order.
 
-`harness.resumeSession(id)` — no options — gets the session: a loaded one is returned as it is
-(running or not), a load in flight is joined, and otherwise it is restored from what is stored with
-it, the harness defaults and `resolveSession`. It never reconfigures a loaded instance, starts a
-turn, or creates missing history (`SessionRepositoryNotFoundError`). Given options it only
-restores: they cannot be applied to an instance that exists, so it throws
-`SessionAlreadyLoadedError` / `SessionAlreadyLoadingError` rather than drop them. A `closeSession`
-that lands during a load cancels it — waiters get `SessionClosedError`, never a closed handle.
-`getSession(id)` only looks in memory.
+Set shared defaults in `config.defaults`. Use `config` on create and fork. The harness owns
+a deeply frozen copy of the defaults and policy. The resolver, capability factory and session
+see the same immutable effective configuration. Use the session setters for live changes.
 
-`harness.readSessionMessages(id, { limit?, before?, address? })` reads a session's transcript
+```ts
+const sessions = harness.sessions.for(verifiedOwnerKey); // use harness.sessions locally
+const current = await sessions.resume(id);             // {} also attaches
+await current.close();
+const restored = await sessions.resume(id, {
+  replaceConfig: { limits: { maxTurns: 6 } },
+  bindings: { context },
+});
+```
+
+`sessions.resume(id)` joins an open in progress, returns an existing instance or restores a
+saved session. Missing history raises `SessionRepositoryNotFoundError`. Supplying bindings or
+`replaceConfig` requires an unloaded instance. A concurrent load raises
+`SessionAlreadyLoadingError` and an existing instance raises `SessionAlreadyLoadedError`.
+
+**Migration** — Replace `resume(id, { config })` with `resume(id, { replaceConfig: config })`
+only when supplying a complete replacement. Omit the field to keep the saved setup. The
+runtime model, thinking level and permission mode survive unless explicitly changed. Defaults
+apply afresh on each open. Use `sessions.get(id)` for an in-memory lookup and
+`sessions.loaded` for a snapshot of fully open instances. The Harness shortcuts and
+direct Map operations on the manager have been removed.
+
+`sessions.onOpened` runs before the first run and can return a cleanup function. A listener
+failure or cancellation before commit discards staged settings. A close during commit waits for
+the commit and closes the resulting instance. Built-in stores commit the changed settings
+atomically. Implement `SessionStore.putSessionSettings` for crash atomicity in custom stores.
+
+`harness.sessions.messages(id, { limit?, before?, address? })` reads a session's transcript
 **without opening it**: a closed session stays closed — no instance, no capabilities, no recovery,
 no open listener — so a sidebar can show a parked conversation without waking it. It returns what
 happened, including messages a compaction has since summarized away (each message once, the
@@ -272,6 +331,12 @@ it at the next step boundary. On an idle session all three start a run, and whil
 prompts and follow-ups each get a run of their own, in the order they arrived. All three refuse a
 closed session and one waiting for an answer, with `SessionClosedError` and
 `SessionInterruptedError`. `cancel` also drops what the user queued.
+
+## User hooks
+
+[Configure user hooks](packages/agents/HOOKS.md) to import trusted Claude Code settings, review tool calls,
+add context and run checks at session or turn boundaries. Use `watchSettings` for live file updates
+or `session.updateHooks()` to replace the current session’s hooks.
 
 ## Examples
 
@@ -326,7 +391,7 @@ not know its names:
 ④ extensions    tools · injection · commands · shared resources
 ③ harness       session fleet · service registry · loader · barrier
 ② capabilities  compaction · permissions · background · skills · mcp
-① kernel        Runner · Session · Engine · runTurn · executeStep · runCalls
+① kernel        Runner · Session · AgentRun · AgentTurn · AgentStep · runCalls
 ```
 
 The kernel defines three ports and knows only the interfaces: `Environment` (where commands run),
@@ -343,6 +408,7 @@ pnpm build        # build every package
 pnpm build:clean  # wipe dist and .tsbuildinfo first — use this before publishing
 pnpm typecheck    # build, then typecheck all packages in parallel
 pnpm test         # per-package test suites
+TEST_JOBS=4 pnpm test   # several files of a package at once
 pnpm evals        # evaluation harness (compaction fidelity, auto-approver accuracy)
 ```
 

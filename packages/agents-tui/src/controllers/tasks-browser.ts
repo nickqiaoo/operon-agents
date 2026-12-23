@@ -1,3 +1,4 @@
+import { TaskOutputWindow } from '../utils/task-output.ts';
 import type { BackgroundTaskInfo } from 'operon-agents/advanced';
 import type { HarnessSession } from 'operon-agents';
 import type { ProcessTerminal, TUI } from 'operon-pi-tui';
@@ -39,6 +40,7 @@ export type TasksBrowserState = {
   tailOutput: string | undefined;
   tailLoading: boolean;
   tailRequestId: number;
+  tailWindow?: TaskOutputWindow;
   flashMessage: string | undefined;
   flashTimer: NodeJS.Timeout | undefined;
   pollTimer: NodeJS.Timeout | undefined;
@@ -49,6 +51,7 @@ export type TasksBrowserState = {
         taskId: string;
         output: string;
         refreshId: number;
+        reader?: TaskOutputWindow;
         pollTimer: NodeJS.Timeout;
       }
     | undefined;
@@ -155,7 +158,8 @@ export class TasksBrowserController {
     const myRefreshId = ++viewer.refreshId;
     let output: string;
     try {
-      output = (await session.background?.readOutput(viewer.taskId, 16 * 1024))?.content ?? '';
+      if (!session.background || !viewer.reader) return;
+      output = await viewer.reader.refresh(session.background);
     } catch (error) {
       if (!opts.silent) {
         const message = error instanceof Error ? error.message : String(error);
@@ -222,24 +226,8 @@ export class TasksBrowserController {
       return;
     }
     if (state.tasksBrowser !== browser) return;
-    this.syncAgentPreview();
+    if (!browser.viewer && browser.selectedTaskId) this.loadTail(browser.selectedTaskId);
     this.pushProps(tasks);
-  }
-
-  /** Agent tasks capture output only on completion, so while one is selected
-   *  the Preview frame is fed from the in-memory activity store instead. */
-  private syncAgentPreview(): void {
-    const browser = this.host.state.tasksBrowser;
-    const selectedTaskId = browser?.selectedTaskId;
-    if (browser === undefined || selectedTaskId === undefined) return;
-    const info = this.host.backgroundTasks.get(selectedTaskId);
-    if (info?.kind !== 'agent' || info.agentId === undefined) return;
-    const record = this.host.sessionEventHandler.subAgentEventHandler.activityStore.get(
-      info.agentId,
-    );
-    if (record === undefined) return;
-    browser.tailOutput = formatSubagentActivityPreview(record);
-    browser.tailLoading = false;
   }
 
   private pushProps(tasks: readonly BackgroundTaskInfo[]): void {
@@ -362,16 +350,18 @@ export class TasksBrowserController {
       return;
     }
 
+    if (!session.background) return;
+    const reader = new TaskOutputWindow(taskId, 16 * 1024);
     let output: string;
     try {
-      output = (await session.background?.readOutput(taskId, 16 * 1024))?.content ?? '';
+      output = await reader.refresh(session.background);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.flash(`Cannot open output: ${message}`);
       return;
     }
     const current = state.tasksBrowser;
-    if (current === undefined || current !== browser) return;
+    if (current !== browser || current.viewer || current.selectedTaskId !== taskId) return;
 
     const viewer = new TaskOutputViewer(
       {
@@ -398,6 +388,7 @@ export class TasksBrowserController {
       takeover,
       taskId,
       output,
+      reader,
       refreshId: 0,
       pollTimer,
     };
@@ -493,13 +484,15 @@ export class TasksBrowserController {
     }
 
     const requestId = ++browser.tailRequestId;
-    void Promise.resolve(session.background?.readOutput(taskId, 4000))
-      .then((snapshot) => {
-        const output = snapshot?.content ?? '';
+    if (browser.tailWindow?.taskId !== taskId) browser.tailWindow = new TaskOutputWindow(taskId, 4000);
+    if (!session.background) return;
+    void browser.tailWindow.refresh(session.background)
+      .then((output) => {
         const current = state.tasksBrowser;
         if (current === undefined) return;
         if (current !== browser || current.tailRequestId !== requestId) return;
         if (current.selectedTaskId !== taskId) return;
+        if (!current.tailLoading && current.tailOutput === output) return;
         current.tailOutput = output;
         current.tailLoading = false;
         this.repaint();
@@ -509,7 +502,7 @@ export class TasksBrowserController {
         if (current === undefined) return;
         if (current !== browser || current.tailRequestId !== requestId) return;
         if (current.selectedTaskId !== taskId) return;
-        current.tailOutput = '';
+        current.tailOutput ??= '';
         current.tailLoading = false;
         this.repaint();
       });

@@ -1,8 +1,10 @@
 import type { ImageContent, TextContent, ToolSchema } from "../protocol/index.ts";
 import type { ApprovalResponse } from "../permission/types.ts";
+import type { PendingApprovalInterrupt } from "../conversation/types.ts";
 import type { ToolAccesses } from "./access.ts";
 import type { Environment } from "./environment.ts";
 import type { BackgroundSpawner } from "./background.ts";
+import type { BackgroundTask } from "./background-task.ts";
 import type { QuestionResponder } from "./questions.ts";
 
 export type { ToolAccesses, ToolResourceAccess, ToolFileAccess } from "./access.ts";
@@ -19,6 +21,19 @@ export interface ToolUpdate {
   readonly percent?: number;
   readonly customKind?: string;
   readonly customData?: unknown;
+}
+
+/** Status and structured progress are transient. Console writes and tool completion summaries can also produce session records. */
+export type ToolProgress = Omit<ToolUpdate, "kind"> & { readonly kind: "progress" | "status" | "custom" };
+
+export interface ToolOutput {
+  /** Await when the producer can yield to storage. Text is emitted verbatim, including line breaks. */
+  write(text: string, stream?: "stdout" | "stderr"): Promise<void>;
+  /** For synchronous producers. False means the output stream closed or could not be fully retained. */
+  tryWrite(text: string, stream?: "stdout" | "stderr"): boolean;
+  /** Record the outcome of a nested tool without storing its arguments or payload. */
+  toolCompleted(event: { name: string; ok: boolean; ms: number }): void;
+  progress(event: ToolProgress): void;
 }
 
 export type ToolResultContent = (TextContent | ImageContent)[];
@@ -110,6 +125,10 @@ export interface NestedToolDispatcher {
 }
 
 export interface NestedCallOptions {
+  /** Original position in a replayable program, including calls skipped by its journal. */
+  readonly sequence?: number;
+  /** Private snapshot returned alongside the interrupt, for the engine to revalidate on resume. */
+  readonly pendingApproval?: PendingApprovalInterrupt;
   /**
    * The user's answer to the approval this same call reported earlier (`interrupt`). Applied
    * exactly as a resumed batch applies its answers — recorded for audit, then honoured — so a
@@ -127,10 +146,54 @@ export interface NestedCallInterrupt {
   readonly display?: unknown;
 }
 
-export type NestedCallResult = ToolResult & { readonly interrupt?: NestedCallInterrupt };
+export type NestedCallResult = ToolResult & {
+  readonly interrupt?: NestedCallInterrupt;
+  /** Kept in the caller's private continuation, separate from the public prompt. */
+  readonly pendingApproval?: PendingApprovalInterrupt;
+};
+
+export interface TaskWork<T> {
+  /** Joins the original execution, including its output drain. */
+  wait(): Promise<T>;
+  stop(): void;
+  readonly outputAddress?: string;
+}
+
+export interface ToolTaskOptions<T> {
+  /** Explicit background requests must be admitted before run() is invoked. */
+  readonly background?: boolean;
+  readonly detachable?: boolean;
+  /** Asked at the moment of transfer. "input" says the call is waiting for the user's answer. */
+  readonly canDetach?: () => boolean | "input";
+  /** Offer the transfer to the user only after this long: a call that returns at once must not
+   *  flash an affordance nobody can act on. Default: immediately. */
+  readonly offerAfterMs?: number;
+  /**
+   * How long the call may hold the turn, and what happens then: "stop" aborts `run`'s signal,
+   * "detach" moves the work to the background (and keeps waiting if it cannot), "detach-or-stop"
+   * stops it when it cannot be moved. Dropped once the work is in the background.
+   */
+  readonly deadline?: { readonly ms: number; readonly then: "stop" | "detach" | "detach-or-stop" };
+  /** An existing task adapter supplies the authoritative file, conversation or journal. */
+  readonly output: { readonly kind: "existing" } | {
+    readonly kind: "records";
+    readonly thresholdBytes?: number;
+    /** Append only the final answer, not a second copy of the streamed logs. */
+    readonly final?: (value: T) => { type: "result" | "error"; text: string };
+  };
+  /** `signal` stops this work: the call was aborted, its deadline passed, or its task was stopped.
+   *  Unlike an aborted call, work stopped by its deadline is waited for until it settles. */
+  readonly run: (attached: () => boolean, signal: AbortSignal) => Promise<T>;
+  readonly adapter: (work: TaskWork<T>) => BackgroundTask;
+}
+
+export type ToolTaskResponse<T> =
+  | { kind: "completed"; value: T; timedOut?: true; outputAddress?: string; outputIncomplete?: true }
+  | { kind: "detached"; taskId: string; reason: "background" | "requested" | "timeout" };
 
 export interface ToolRunContext<TContext = unknown> extends ToolContextBase<TContext> {
-  readonly onUpdate?: (update: ToolUpdate) => void;
+  readonly output: ToolOutput;
+  readonly runTask: <T>(options: ToolTaskOptions<T>) => Promise<ToolTaskResponse<T>>;
   readonly background?: BackgroundSpawner;
   /** Run other tools through the full pipeline (see {@link NestedToolDispatcher}). */
   readonly dispatch?: NestedToolDispatcher;
@@ -151,14 +214,6 @@ export interface ToolRunContext<TContext = unknown> extends ToolContextBase<TCon
   readonly suspend: (request: ToolInputRequest, state?: unknown) => never;
   /** Present when this call is the re-run of a previously suspended call. */
   readonly resumed?: ToolResumeContext;
-  /**
-   * Fires when the caller requests this running call be moved to the background
-   * (foreground → background). DISTINCT from `signal`: `signal` aborting means "stop/kill",
-   * whereas `detachSignal` aborting means "detach the live work into a background task and
-   * return a synthetic result — do NOT kill it". Present only for tools whose work can be
-   * detached (a live process/subagent/workflow) on a session with the background capability.
-   */
-  readonly detachSignal?: AbortSignal;
   /** The call was made by another running tool (through its `dispatch`), not by the model. */
   readonly nested?: boolean;
 }
@@ -176,7 +231,17 @@ export interface ToolPlan {
 
 export interface ToolResolveContext<TContext = unknown> extends ToolContextBase<TContext> {}
 
+/** Derived from live execution resources. Never stored in the session configuration. */
+export interface ExecutionPolicy {
+  readonly localTasks: boolean;
+  readonly commands: "local" | "remote" | "foreground";
+  readonly subagents: "local" | "managed" | "disabled";
+  readonly backgroundAgents: boolean;
+}
+
 export interface Tool {
+  /** @internal Builtins may select their own schema and validator for this execution. */
+  forExecution?(policy: ExecutionPolicy): Tool | undefined;
   readonly schema: ToolSchema;
   /**
    * The tool works on `ctx.environment` (files, commands), so in a session with several

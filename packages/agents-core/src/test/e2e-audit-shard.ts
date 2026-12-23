@@ -84,7 +84,6 @@ async function forkContract(name: string, repo: SessionRepository, workDir: stri
 function recorder(seen: SessionContext[]): Capability {
   return {
     name: "alpha",
-    contract: "detachable",
     openSession: (ctx) => {
       seen.push(ctx);
     },

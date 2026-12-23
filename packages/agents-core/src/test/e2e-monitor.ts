@@ -7,6 +7,7 @@
  *   sustained suppression, expired at its deadline; stderr never becomes an event;
  * - a foreground Bash command that opens with `sleep N` (N ≥ 2) is blocked.
  */
+import { testToolCall } from "../testing.ts";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,8 +61,7 @@ let ENVIRONMENT: TempHomeEnvironment;
 const FAST = { pollMs: 25, batchMs: 60 } as const;
 
 async function runTool(tool: Tool, args: unknown, background?: BackgroundManager): Promise<ToolResult> {
-  const signal = new AbortController().signal;
-  const ctx = { turnId: "t", toolCallId: "c", signal, environment: ENVIRONMENT, ...(background !== undefined ? { background } : {}) };
+  const { ctx } = testToolCall({ environment: ENVIRONMENT, background });
   const plan = await tool.resolve(args, ctx);
   return plan.run(ctx);
 }

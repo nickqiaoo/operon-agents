@@ -261,6 +261,16 @@ async function testCompleteWithRetry(): Promise<void> {
     await completeWithRetry(deepseekModel(server.baseUrl), REQUEST, undefined, { maxRetries: 2 });
     check("complete: a caller's policy overrides the model's", server.requests() === 3);
   });
+
+  await withServer([status(401)], async (server) => {
+    const message = await completeWithRetry(mistralModel(server.baseUrl), REQUEST, { responseRetries: 3 });
+    check("complete: a rejected key is not asked again", message.stopReason === "error" && server.requests() === 1);
+  });
+
+  await withServer([dropAfter("half an ans"), ok("whole answer")], async (server) => {
+    const message = await completeWithRetry(mistralModel(server.baseUrl), REQUEST, { responseRetries: 1 });
+    check("complete: responseRetries asks again after a response broke off", textOf(message) === "whole answer" && server.requests() === 2);
+  });
 }
 
 async function testStreamWithRetryScope(): Promise<void> {

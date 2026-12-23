@@ -1,3 +1,4 @@
+import { testToolCall as hostCall } from "../testing.ts";
 import { isDeepStrictEqual } from "node:util";
 import { testRunner, openTestSession } from "./faux.ts";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "./faux.ts";
@@ -79,10 +80,6 @@ function testConversion(): void {
 
   const audio = mcpResultToContent({ content: [{ type: "audio", data: "x", mimeType: "audio/mpeg" }] }, "mcp__m__a");
   check("conversion: audio → text note", audio.content.some((p) => p.type === "text" && p.text.includes("audio content omitted")));
-
-  const big = mcpResultToContent({ content: [{ type: "text", text: "x".repeat(100_001) }] }, "mcp__m__t");
-  const bigText = big.content.map((c) => (c.type === "text" ? c.text : "")).join("");
-  check("conversion: 100K text budget truncates + notice", bigText.includes("Output truncated") && bigText.length <= 100_000 + 200);
 
   const err = mcpResultToContent({ content: [{ type: "text", text: "bad" }], isError: true }, "mcp__m__t");
   check("conversion: isError propagated", err.isError);
@@ -190,18 +187,18 @@ async function testErrorFunction(environment: LocalEnvironment): Promise<void> {
   const { server } = makeServer({ errorFunction: ({ toolName }) => `custom failure for ${toolName}` });
   await server.connect();
   const tool = wrapMcpTool(server, { name: "boom" });
-  const plan = await tool.resolve({}, { turnId: "t", toolCallId: "c", signal: new AbortController().signal, environment });
-  const res = await plan.run({ turnId: "t", toolCallId: "c", signal: new AbortController().signal, environment });
+  const plan = await tool.resolve({}, hostCall({ environment }).ctx);
+  const res = await plan.run(hostCall({ environment }).ctx);
   check("errorFunction: failure → model-visible text", res.isError === true && res.content.some((c) => c.type === "text" && c.text.includes("custom failure for boom")));
   await server.close();
 
   const { server: rethrow } = makeServer({ errorFunction: null });
   await rethrow.connect();
   const toolR = wrapMcpTool(rethrow, { name: "boom" });
-  const planR = await toolR.resolve({}, { turnId: "t", toolCallId: "c", signal: new AbortController().signal, environment });
+  const planR = await toolR.resolve({}, hostCall({ environment }).ctx);
   let threw = false;
   try {
-    await planR.run({ turnId: "t", toolCallId: "c", signal: new AbortController().signal, environment });
+    await planR.run(hostCall({ environment }).ctx);
   } catch {
     threw = true;
   }
@@ -229,7 +226,7 @@ async function testStructured(environment: LocalEnvironment): Promise<void> {
   const tools = await mcpToolProvider(server).listTools(minimalCtx(environment));
   const run = async (name: string) => {
     const tool = tools.find((t) => t.schema.name === name)!;
-    const ctx = { turnId: "t", toolCallId: "c", signal: new AbortController().signal, environment };
+    const ctx = hostCall({ environment }).ctx;
     const plan = await tool.resolve({}, ctx);
     return { schema: tool.schema, result: await plan.run(ctx) };
   };
@@ -261,8 +258,8 @@ async function testCallMeta(environment: LocalEnvironment): Promise<void> {
         return { content: [{ type: "text", text: "ok" }] };
       },
     });
-  const ctx = { turnId: "t", toolCallId: "c", signal: new AbortController().signal, environment };
   const call = async (tools: readonly Tool[], name: string) => {
+    const { ctx } = hostCall({ environment });
     const plan = await tools.find((t) => t.schema.name === name)!.resolve({}, ctx);
     await plan.run(ctx);
   };

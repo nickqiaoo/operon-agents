@@ -8,6 +8,8 @@
  * so a rejected request always names the field that failed.
  */
 import { z } from "zod";
+import { describeIssues } from "operon-agents/internal";
+import { MAX_EVENTS_PER_REQUEST } from "../protocol/types.ts";
 import type {
   AgentRef,
   CreateManagedSessionRequest,
@@ -51,16 +53,21 @@ export const ManagedInputEventSchema = z.discriminatedUnion("type", [
   }).strict(),
 ], { error: "type must be one of user.message, user.interrupt, user.tool_confirmation, user.custom_tool_result" });
 
+const externalIdentity = { source: nonBlank("source"), event_id: nonBlank("event_id") };
+export const ExternalEventSchema = z.discriminatedUnion("type", [
+  z.object({ ...externalIdentity, type: z.literal("external.message"), text: nonBlank("text") }).strict(),
+  z.object({ ...externalIdentity, type: z.literal("external.wake") }).strict(),
+]);
+
 export const SendEventsRequestSchema = z.object({
-  events: z.array(ManagedInputEventSchema).min(1, "events must not be empty").max(50).readonly(),
+  events: z.array(ManagedInputEventSchema).min(1, "events must not be empty").max(MAX_EVENTS_PER_REQUEST).readonly(),
 }).strict();
 
 export const CreateSessionRequestSchema = z.object({
-  id: z.string().regex(/^[A-Za-z0-9_-]+$/, "session id may contain only letters, digits, underscores and hyphens").optional(),
   title: z.string().optional(),
   agent: AgentRefSchema,
   environment_id: nonBlank("environment_id"),
-  initial_events: z.array(UserMessageSchema).max(50).readonly().optional(),
+  initial_events: z.array(UserMessageSchema).max(MAX_EVENTS_PER_REQUEST).readonly().optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
@@ -73,16 +80,7 @@ export const UpdateSessionRequestSchema = z.object({
 export function parseRequest<S extends z.ZodType>(schema: S, input: unknown): z.output<S> {
   const result = schema.safeParse(input);
   if (result.success) return result.data;
-  throw new ManagedInvalidRequestError(describeIssues(result.error.issues));
-}
-
-function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
-  return issues
-    .map((issue) => {
-      const path = issue.path.map(String).join(".");
-      return path.length > 0 ? `${path}: ${issue.message}` : issue.message;
-    })
-    .join("; ");
+  throw new ManagedInvalidRequestError(describeIssues(result.error.issues).join("; "));
 }
 
 // The wire types stay hand-written for clients; these pin the schemas to them in both directions.

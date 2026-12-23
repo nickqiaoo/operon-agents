@@ -1,33 +1,29 @@
 /**
- * The subagent-spawning tools — extracted from the Engine so all three spawn tools
- * (`agent_<name>`, the unified `Agent`, and `Workflow`) live outside the Runner and share
- * the same seam: the `SubagentSpawner` (resolve/derive/run/ctxFor) + the parent `RunState`.
+ * The subagent-spawning tools. All three (`agent_<name>`, the unified `Agent`, and `Workflow`)
+ * share the same seam: the `SubagentSpawner` (resolve/derive/run/ctxFor) + the parent `RunState`.
  *
- * Neither tool reaches into the Engine: they run a sub-agent by forking a child frame
- * (`spawner.derive`) and calling `spawner.run` (which IS `Engine.run`). Only TYPES are
- * imported from `../runner.ts`, so there is no value-level import cycle (mirrors
- * `workflow/tool.ts`).
+ * They run a sub-agent by forking a child frame (`spawner.derive`) and calling `spawner.run`
+ * (which starts an `AgentRun`). Only TYPES are imported from `./runner.ts`, so there is no value-level
+ * import cycle (mirrors `workflow/tool.ts`).
  */
+import { SUBAGENT_WAIT, type SubagentRequest, type SubagentCompletion, type SubagentExecutor } from "./subagent-executor.ts";
 import { z } from "zod";
-import type { Message, Usage } from "../protocol/index.ts";
-import { addUsage, subtractUsage } from "../loop/usage.ts";
-import { ConversationContext } from "../loop/context.ts";
+import type { AssistantMessage, Message, Usage } from "../protocol/index.ts";
+import { ConversationContext } from "../conversation/context.ts";
 import { historyChangeEmitter } from "./run-support.ts";
-import { SteerBus } from "../loop/steer.ts";
 import {
   ToolInterruptionSignal,
   findAnchoredAssistant,
   getInterruptionState,
+  type InterruptionExecution,
   type InterruptionFrame,
-} from "../loop/interruption.ts";
+} from "../conversation/interruption.ts";
 import { defineTool } from "../tool/define.ts";
 import { ToolAccesses } from "../tool/access.ts";
 import type { Tool, ToolResult, ToolRunContext } from "../tool/types.ts";
 import type { Environment } from "../tool/environment.ts";
 import { joinAddress } from "../events/index.ts";
 import { AgentBackgroundTask } from "../capabilities/background/agent-task.ts";
-import { asTaskRegistrar } from "../capabilities/background/registrar.ts";
-import type { SessionStore } from "../store/index.ts";
 import type { Agent } from "./agent.ts";
 import { isGuardrailTripwireError, runInputGuardrails } from "./guardrail.ts";
 import { toFunctionToolName } from "./handoff.ts";
@@ -66,10 +62,13 @@ export function buildSubagentTool<TContext>(
       controlFlow: true,
       display: { title: `Sub-agent: ${sub.name}`, detail: args.input },
       run: async (ctx) => {
+        if (parent.run.subagentExecutor) return dispatchChild(parent, parent.run.subagentExecutor, ctx, {
+          parent: spawner.parentName!, type: sub.name, prompt: args.input, background: false,
+        }, true);
         const continuation = childContinuation(parent, ctx.toolCallId);
         if (continuation) {
-          const result = await resumeInterruptedChild(sub, continuation, spawner, parent, ctx.toolCallId, parent.signal);
-          settleChild(parent, result, continuation.execution.usage);
+          const result = await resumeInterruptedChild(sub, continuation, spawner, parent, ctx.toolCallId, ctx.signal);
+          settleChild(parent, result, continuation.execution);
           return subagentResult(sub.name, result.output, result.usage, result.status, continuation.agentInstanceId);
         }
         // Per-instance shard, same scheme as the unified Agent tool. A fixed
@@ -80,8 +79,8 @@ export function buildSubagentTool<TContext>(
         const agentId = newAgentId(sub.name);
         const address = joinAddress(parent.address, agentId);
         // Meta record (as the Agent tool writes at spawn) so the shard is resumable by id.
-        if (parent.store !== undefined) {
-          await parent.store.appendRecord({
+        if (parent.run.store !== undefined) {
+          await parent.run.store.appendRecord({
             address,
             type: "custom",
             name: SUBAGENT_META,
@@ -94,10 +93,11 @@ export function buildSubagentTool<TContext>(
             } satisfies SubagentMeta,
           });
         }
-        const result = await runFreshChild(sub, spawner, parent, {
+        const result = await runChild(sub, spawner, parent, {
           address,
           agentInstanceId: agentId,
           prompt: args.input,
+          signal: ctx.signal,
           parentToolCallId: ctx.toolCallId,
         });
         settleChild(parent, result);
@@ -134,12 +134,14 @@ export function buildAgentTool<TContext>(
   parent: RunState<TContext>,
 ): Tool {
   const defaultName = spawner.defaultType;
-  const backgroundAvailable = asTaskRegistrar(parent.background) !== undefined && parent.store !== undefined;
-  const backgroundNote = backgroundAvailable
+  const backgroundAvailable = parent.run.execution.backgroundAgents;
+  const backgroundNote = parent.run.subagentExecutor
+    ? backgroundAvailable ? "Set run_in_background=true for a detached task. Its final answer will arrive automatically." : "Only foreground delegation is available."
+    : backgroundAvailable
     ? "When run_in_background=true, the subagent runs detached from this turn. Its completion notice arrives automatically — between your tool calls if you are still working — and carries its final answer in <result>. You do not need to poll or sleep, and there is no tool to fetch the result early. Continue with other work. Never fabricate or predict what the result will say."
-    : "Background execution requires both a BackgroundManager and a durable session store. Do not set run_in_background=true in this session.";
+    : "Only foreground delegation is available.";
   const description = [
-    "Launch a subagent to handle a task. The subagent runs as a same-session loop instance with its own context and journal shard.",
+    "Launch a subagent to handle a task. The subagent has its own conversation and execution history.",
     "",
     "Writing the prompt:",
     "- The subagent starts with zero context — it has not seen this conversation. Brief it like a colleague who just walked into the room: state the goal, list what you already know, hand over the specifics.",
@@ -151,7 +153,7 @@ export function buildAgentTool<TContext>(
     "- Pass `name` when you will refer to this subagent later — resuming it, or naming it to a teammate. `name` becomes its agent id, so Agent(resume=\"dba\") beats resuming an opaque generated id. Names must be unique within this session.",
     "- When the task continues earlier work a subagent already did, prefer resuming it (pass its agent_id via resume) over spawning a fresh instance — the resumed agent keeps its prior context. Requires a durable session store.",
     "- A subagent's result is only visible to you, not the user. When the user needs to see what a subagent produced, summarize the relevant parts yourself.",
-    "- Subagents use a fixed 30-minute timeout. If one times out, resume the same agent instead of starting over.",
+    parent.run.subagentExecutor ? "- Resume an agent that timed out to continue the same conversation." : "- Subagents use a fixed 30-minute timeout. If one times out, resume the same agent instead of starting over.",
     "- Skip delegation for trivial work you can do directly in a step or two — delegation has a context-handoff cost that only pays off on substantial tasks.",
     "",
     backgroundNote,
@@ -164,6 +166,9 @@ export function buildAgentTool<TContext>(
     (raw) => {
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
       const record = raw as Record<string, unknown>;
+      if (!backgroundAvailable && record.run_in_background === true) {
+        throw new Error(!parent.run.store ? "Background Agent execution requires a durable session store." : "Background delegation is unavailable.");
+      }
       if (typeof record["subagent_type"] === "string" && record["subagent_type"].length > 0) return raw;
       if (typeof record["resume"] === "string" && record["resume"].trim().length > 0) return raw;
       return { ...record, subagent_type: defaultName };
@@ -179,7 +184,7 @@ export function buildAgentTool<TContext>(
         ),
       subagent_type: z.string().optional().describe("One of the available agent types. Defaults to coder when available, otherwise the first available subagent."),
       resume: z.string().optional().describe("Agent ID (returned by a prior spawn) to continue that subagent with a new prompt."),
-      run_in_background: z.boolean().optional().describe("If true, return immediately without waiting for completion."),
+      ...(backgroundAvailable && { run_in_background: z.boolean().optional().describe("If true, return immediately without waiting for completion.") }),
     }),
   );
 
@@ -207,23 +212,23 @@ export function buildAgentTool<TContext>(
         run: async (ctx): Promise<ToolResult> => {
           const continuation = childContinuation(parent, ctx.toolCallId);
           if (continuation) {
-            if (parent.store === undefined) {
+            if (parent.run.store === undefined) {
               return errResult("Agent interruption resume requires a durable session store; none is configured.");
             }
-            const meta = await readSubagentMeta(parent.store, continuation.address);
+            const meta = await readSubagentMeta(parent.run.store, continuation.address);
             if (!meta) return errResult(`Cannot resume interrupted agent "${continuation.agentInstanceId}": subagent metadata is missing.`);
             const root = await spawner.resolve(meta.type);
             if (!root) return errResult(`Cannot resume interrupted agent: type "${meta.type}" is not available here.`);
             const home = recordedChildEnvironment(parent, meta);
             if ("error" in home) return errResult(home.error);
-            const deadline = createDeadline(parent.signal, AGENT_TIMEOUT_MS);
+            const deadline = createDeadline(ctx.signal, AGENT_TIMEOUT_MS);
             let result: RunResult;
             try {
               result = await resumeInterruptedChild(root, continuation, spawner, parent, ctx.toolCallId, deadline.signal, home.placement);
             } finally {
               deadline.clear();
             }
-            settleChild(parent, result, continuation.execution.usage);
+            settleChild(parent, result, continuation.execution);
             if (deadline.timedOut()) return timeoutResult(root.name, continuation.agentInstanceId);
             return spawnResult(root.name, continuation.agentInstanceId, "completed", result.output, result.usage, settleStatus(result.status));
           }
@@ -236,227 +241,114 @@ export function buildAgentTool<TContext>(
             return errResult("Cannot set name when resuming an existing agent — it already has one. Resume by agent id only.");
           }
 
-          // ── Resume an existing subagent by id: reload its shard and continue ──
-          if (resumeId !== undefined && resumeId.length > 0) {
-            if (parent.store === undefined) {
-              return errResult("Agent resume requires a durable session store; none is configured for this session.");
-            }
-            // Recover the subagent's type from the meta record in its OWN shard (written at
-            // spawn), so resume needs no registry/fold over the parent conversation. The shard
-            // address is the per-instance address, identical to how it was assigned at spawn.
-            const address = joinAddress(parent.address, resumeId);
-            const meta = await readSubagentMeta(parent.store, address);
-            if (meta === undefined) {
-              return errResult(`Unknown agent id "${resumeId}". Spawn a new subagent, or check the id returned by a prior spawn.`);
-            }
-            const sub = await spawner.resolve(meta.type);
-            if (sub === undefined) {
-              return errResult(`Cannot resume "${resumeId}": its agent type "${meta.type}" is not available here.`);
-            }
-            // A resumed subagent goes back to the environment it was sent to; it cannot move.
-            const home = recordedChildEnvironment(parent, meta);
-            if ("error" in home) return errResult(home.error);
-            const asked = requestedChildEnvironment(parent, ctx);
-            const recorded = home.placement?.homeEnvironment ?? parentHomeOf(parent);
-            if (asked !== undefined && asked.homeEnvironment !== recorded) {
-              return errResult(`Cannot resume "${resumeId}" on environment "${asked.homeEnvironment}": it runs on "${recorded}". Omit target when resuming.`);
-            }
-            const deadline = createDeadline(parent.signal, AGENT_TIMEOUT_MS);
-            const childState = spawner.derive({ address, signal: deadline.signal, parentToolCallId: ctx.toolCallId, steer: new SteerBus(), ...home.placement });
-            // Rebuild the subagent's context, validate the new prompt, then append it only
-            // after acceptance. A rejected prompt is audit-only in the child shard.
-            const childContext = await parent.session.openFrameContext(address);
-            const promptMessage: Message = { role: "user", content: [{ type: "text", text: args.prompt }], timestamp: Date.now() };
-            await guardSubagentInput(sub, [promptMessage], childState, spawner);
-            childContext.appendMessage(promptMessage);
-            // Same contract as a fresh spawn: the resumed frame is live at its address, so its
-            // inbox must be reachable via `session.steerTo` for the duration of the run.
-            const unregisterBus = parent.session.registerFrameBus(childState.address, childState.steer);
-            let result: RunResult;
-            try {
-              result = await spawner.run(sub, childContext, childState);
-            } finally {
-              deadline.clear();
-              unregisterBus();
-              await childContext.flush();
-            }
-            settleChild(parent, result);
-            if (deadline.timedOut()) return timeoutResult(sub.name, resumeId);
-            return spawnResult(sub.name, resumeId, "resumed", result.output, result.usage, settleStatus(result.status));
+          if (parent.run.subagentExecutor) {
+            const name = args.name?.trim();
+            const reason = name && invalidAgentName(name);
+            if (reason) return errResult(reason);
+            if (requestedChildEnvironment(parent, ctx)) return errResult("A scheduled agent must use the session environment.");
+            if (!resumeId && !spawner.available.some(a => a.name === requested)) return errResult("Unknown agent type: " + requested);
+            return dispatchChild(parent, parent.run.subagentExecutor, ctx, {
+              parent: spawner.parentName!, prompt: args.prompt, description: args.description,
+              ...(resumeId ? { resume: resumeId } : { type: requested, ...(name ? { name } : {}) }),
+              background: args.run_in_background === true,
+            }, false);
           }
 
-          // ── Fresh spawn: assign a per-instance id + shard, register, run ──
-          const sub = await spawner.resolve(requested);
-          if (sub === undefined) {
-            return errResult(`Unknown subagent_type "${requested}". Available: ${spawner.available.map((a) => a.name).join(", ")}`);
-          }
-          // A caller-chosen name IS the agent's id: it addresses the shard, resume looks it up,
-          // and peers message it by that name. So it has to be unique here — silently
-          // uniquifying it would hand the caller a name that reaches a different agent.
-          const chosenName = args.name?.trim();
-          if (chosenName !== undefined && chosenName.length > 0) {
-            const invalid = invalidAgentName(chosenName);
-            if (invalid !== undefined) return errResult(invalid);
-            if (parent.store !== undefined && (await readSubagentMeta(parent.store, joinAddress(parent.address, chosenName))) !== undefined) {
-              return errResult(
-                `Agent name "${chosenName}" is already taken in this session. Continue that agent with Agent(resume="${chosenName}", prompt=...), or choose a different name.`,
-              );
-            }
-          }
-          const agentId = chosenName !== undefined && chosenName.length > 0 ? chosenName : newAgentId(sub.name);
+          const child = resumeId !== undefined && resumeId.length > 0
+            ? await resumedChild(spawner, parent, ctx, resumeId)
+            : await freshChild(spawner, parent, ctx, requested, args.name?.trim());
+          if ("error" in child) return errResult(child.error);
+          const { sub, agentId, placement, continues } = child;
           const address = joinAddress(parent.address, agentId);
-          const placement = requestedChildEnvironment(parent, ctx);
           const background = args.run_in_background === true;
-          if (background && parent.store === undefined) {
+          if (background && parent.run.store === undefined) {
             return errResult("Background Agent execution requires a durable session store because the result lives in the subagent's conversation shard.");
           }
 
-          // Record the subagent's identity in its OWN shard so resume can recover its type by
-          // id without folding the parent conversation.
-          // `custom` entries are audit-only — never replayed into history — so this stays out
-          // of the run's context. Foreground subagents get one too: they are plain tool calls,
-          // but their shard is still resumable by id.
-          if (parent.store !== undefined) {
-            await parent.store.appendRecord({
-              address,
-              type: "custom",
-              name: SUBAGENT_META,
-              data: {
-                agentId,
-                type: sub.name,
-                description: args.description,
-                background,
-                parentAddress: parent.address,
-                parentToolCallId: ctx.toolCallId,
-                ...(placement !== undefined ? { environment: placement.homeEnvironment } : {}),
-              } satisfies SubagentMeta,
-            });
-          }
-
           const runSubagent = (signal: AbortSignal): Promise<RunResult> =>
-            runFreshChild(sub, spawner, parent, {
+            runChild(sub, spawner, parent, {
               address,
               agentInstanceId: agentId,
               prompt: args.prompt,
               parentToolCallId: ctx.toolCallId,
               signal,
-              description: args.description,
+              continues,
               ...(placement !== undefined ? { placement } : {}),
             });
 
-          if (background) {
-            const registrar = asTaskRegistrar(parent.background);
-            if (registrar === undefined) {
-              return errResult("Background agent execution is unavailable because no BackgroundManager is attached.");
-            }
-            const controller = new AbortController();
-            // `agentStatus` rides the task into the settle notification, whose journaled
-            // tag is the durable settle record the subagent fold reads. The answer rides with
-            // it: the notice is how the model gets it, as Claude Code's `<result>` is.
-            const taskId = registrar.registerTask(
-              new AgentBackgroundTask(() => runSubagent(controller.signal).then((result) => ({
-                agentStatus: settleStatus(result.status),
-                result: result.output,
-              })), args.description, {
-                timeoutMs: AGENT_TIMEOUT_MS,
-                subagentType: sub.name,
-                agentId,
-                address,
-                parentAddress: parent.address,
-                toolCallId: ctx.toolCallId,
-                abort: () => controller.abort(),
-              }),
-            );
-            const status = registrar.getTask(taskId)?.status ?? "running";
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: [
-                    `task_id: ${taskId}`,
-                    `agent_id: ${agentId}`,
-                    `status: ${status}`,
-                    `actual_subagent_type: ${sub.name}`,
-                    "automatic_notification: true",
-                    "",
-                    `description: ${args.description}`,
-                    "",
-                    `next_step: The completion notice arrives automatically and carries the agent's final answer — do not poll. Resume it later with Agent(resume="${agentId}", prompt=...).`,
-                  ].join("\n"),
-                },
-              ],
-              // The spawn ack IS the registry row: the fold opens the record from these details.
-              details: {
-                agent: sub.name,
-                agentId,
-                type: sub.name,
-                status: "running",
-                background: true,
-                taskId,
-                description: args.description,
-              } satisfies AgentSpawnDetails & { agent: string },
-            };
-          }
-
-          const detachSignal = ctx.detachSignal;
-          const fgRegistrar = detachSignal !== undefined && parent.store !== undefined ? asTaskRegistrar(parent.background) : undefined;
-
-          // Non-detachable foreground (no detach trigger or no manager): run inline as before.
-          if (detachSignal === undefined || fgRegistrar === undefined) {
-            const deadline = createDeadline(parent.signal, AGENT_TIMEOUT_MS);
-            let result: RunResult;
-            try {
-              result = await runSubagent(deadline.signal);
-            } finally {
-              deadline.clear();
-            }
-            settleChild(parent, result);
-            if (deadline.timedOut()) return timeoutResult(sub.name, agentId);
-            return spawnResult(sub.name, agentId, "completed", result.output, result.usage, settleStatus(result.status), args.description);
-          }
-
-          // Detachable foreground: run on our OWN controller (bridged from parent.signal + the
-          // agent timeout) so `ctx.detachSignal` can peel the still-running subagent into a
-          // background task without the turn's abort killing it. The completion promise carries
-          // the whole result, so a promise-based task adopts it cleanly — no stream handoff.
-          ctx.onUpdate?.({ kind: "custom", customKind: "detachable" }); // UI: offer "move to background"
-          const controller = new AbortController();
-          const bridge = (): void => controller.abort();
           let timedOut = false;
-          if (parent.signal.aborted) controller.abort();
-          else parent.signal.addEventListener("abort", bridge, { once: true });
-          const deadlineTimer = setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-          }, AGENT_TIMEOUT_MS);
-
-          const runPromise = runSubagent(controller.signal);
-          const detachP = new Promise<"detach">((resolve) => {
-            const onDetach = (): void => resolve("detach");
-            if (detachSignal.aborted) onDetach();
-            else detachSignal.addEventListener("abort", onDetach, { once: true });
-          });
-          const winner = await Promise.race([runPromise.then(() => "done" as const, () => "done" as const), detachP]);
-
-          if (winner === "detach") {
-            parent.signal.removeEventListener("abort", bridge); // drop the kill bridge: turn-end must not kill it
-            clearTimeout(deadlineTimer);
-            const completion = runPromise.then((result) => ({
-              agentStatus: settleStatus(result.status),
-              result: result.output,
-            }));
-            const taskId = fgRegistrar.registerTask(
-              new AgentBackgroundTask(() => completion, args.description, {
-                subagentType: sub.name,
-                agentId,
+          const start = async (attached: () => boolean): Promise<RunResult> => {
+            // Record the subagent's identity in its OWN shard so resume can recover its type by
+            // id without folding the parent conversation.
+            // `custom` entries are audit-only — never replayed into history — so this stays out
+            // of the run's context. Foreground subagents get one too: they are plain tool calls,
+            // but their shard is still resumable by id. A resumed one already has its record.
+            if (parent.run.store !== undefined && !continues) {
+              await parent.run.store.appendRecord({
                 address,
-                parentAddress: parent.address,
-                toolCallId: ctx.toolCallId,
-                abort: () => controller.abort(),
-              }),
-            );
-            ctx.onUpdate?.({ kind: "custom", customKind: "detached", customData: { taskId } });
-            const status = fgRegistrar.getTask(taskId)?.status ?? "running";
+                type: "custom",
+                name: SUBAGENT_META,
+                data: {
+                  agentId,
+                  type: sub.name,
+                  description: args.description,
+                  background,
+                  parentAddress: parent.address,
+                  parentToolCallId: ctx.toolCallId,
+                  ...(placement !== undefined ? { environment: placement.homeEnvironment } : {}),
+                } satisfies SubagentMeta,
+              });
+            }
+            ctx.signal.throwIfAborted();
+            if (background) return runSubagent(ctx.signal);
+            const deadline = createDeadline(ctx.signal, AGENT_TIMEOUT_MS, attached);
+            try { return await runSubagent(deadline.signal); }
+            finally { timedOut = deadline.timedOut(); deadline.clear(); }
+          };
+          const response = await ctx.runTask({
+            run: start, background, detachable: !!parent.run.store, output: { kind: "existing" },
+            adapter: ({ wait, stop }) => new AgentBackgroundTask(async () => {
+              const result = await wait();
+              return { agentStatus: settleStatus(result.status), result: result.output };
+            }, args.description, {
+              timeoutMs: background ? AGENT_TIMEOUT_MS : undefined,
+              subagentType: sub.name, agentId, address, parentAddress: parent.address,
+              toolCallId: ctx.toolCallId, abort: stop,
+            }),
+          });
+          if (response.kind === "detached") {
+            const { taskId } = response;
+            const status = "running";
+            if (background) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: [
+                      `task_id: ${taskId}`,
+                      `agent_id: ${agentId}`,
+                      `status: ${status}`,
+                      `actual_subagent_type: ${sub.name}`,
+                      "automatic_notification: true",
+                      "",
+                      `description: ${args.description}`,
+                      "",
+                      `next_step: The completion notice arrives automatically and carries the agent's final answer — do not poll. Resume it later with Agent(resume="${agentId}", prompt=...).`,
+                    ].join("\n"),
+                  },
+                ],
+                // The spawn ack IS the registry row: the fold opens the record from these details.
+                details: {
+                  agent: sub.name,
+                  agentId,
+                  type: sub.name,
+                  status: "running",
+                  background: true,
+                  taskId,
+                  description: args.description,
+                } satisfies AgentSpawnDetails & { agent: string },
+              };
+            }
             return {
               content: [
                 {
@@ -486,110 +378,170 @@ export function buildAgentTool<TContext>(
               } satisfies AgentSpawnDetails & { agent: string; movedToBackground: boolean },
             };
           }
-
-          parent.signal.removeEventListener("abort", bridge);
-          clearTimeout(deadlineTimer);
-          const result = await runPromise;
+          const result = response.value;
           settleChild(parent, result);
           if (timedOut) return timeoutResult(sub.name, agentId);
-          return spawnResult(sub.name, agentId, "completed", result.output, result.usage, settleStatus(result.status), args.description);
+          return spawnResult(sub.name, agentId, continues ? "resumed" : "completed", result.output, result.usage, settleStatus(result.status), args.description);
         },
       };
     },
   });
 }
 
+// ── Which child a call is for ────────────────────────────────────────────────────────────
+
+interface ChildTarget<TContext> {
+  readonly sub: Agent<TContext>;
+  readonly agentId: string;
+  readonly placement?: ChildPlacement;
+  /** The child already has a conversation in its shard. */
+  readonly continues: boolean;
+}
+
+/** The existing child `resume` names, with the type and environment recorded when it was spawned. */
+async function resumedChild<TContext>(
+  spawner: SubagentSpawner<TContext>,
+  parent: RunState<TContext>,
+  ctx: ToolRunContext,
+  agentId: string,
+): Promise<ChildTarget<TContext> | { readonly error: string }> {
+  if (parent.run.store === undefined) {
+    return { error: "Agent resume requires a durable session store; none is configured for this session." };
+  }
+  const address = joinAddress(parent.address, agentId);
+  const meta = await readSubagentMeta(parent.run.store, address);
+  if (meta === undefined) {
+    return { error: `Unknown agent id "${agentId}". Spawn a new subagent, or check the id returned by a prior spawn.` };
+  }
+  // Two runs appending to one conversation would interleave into nonsense.
+  if (parent.run.session.isAgentRunning(address)) {
+    return { error: `Agent "${agentId}" is still running. Its completion notice arrives automatically; resume it after that.` };
+  }
+  const sub = await spawner.resolve(meta.type);
+  if (sub === undefined) return { error: `Cannot resume "${agentId}": its agent type "${meta.type}" is not available here.` };
+  // A resumed subagent goes back to the environment it was sent to; it cannot move.
+  const home = recordedChildEnvironment(parent, meta);
+  if ("error" in home) return home;
+  const asked = requestedChildEnvironment(parent, ctx);
+  const recorded = home.placement?.homeEnvironment ?? parentHomeOf(parent);
+  if (asked !== undefined && asked.homeEnvironment !== recorded) {
+    return { error: `Cannot resume "${agentId}" on environment "${asked.homeEnvironment}": it runs on "${recorded}". Omit target when resuming.` };
+  }
+  return { sub, agentId, continues: true, ...(home.placement !== undefined ? { placement: home.placement } : {}) };
+}
+
+async function freshChild<TContext>(
+  spawner: SubagentSpawner<TContext>,
+  parent: RunState<TContext>,
+  ctx: ToolRunContext,
+  type: string,
+  name: string | undefined,
+): Promise<ChildTarget<TContext> | { readonly error: string }> {
+  const sub = await spawner.resolve(type);
+  if (sub === undefined) {
+    return { error: `Unknown subagent_type "${type}". Available: ${spawner.available.map((a) => a.name).join(", ")}` };
+  }
+  // A caller-chosen name IS the agent's id: it addresses the shard, resume looks it up,
+  // and peers message it by that name. So it has to be unique here — silently
+  // uniquifying it would hand the caller a name that reaches a different agent.
+  const chosen = name !== undefined && name.length > 0 ? name : undefined;
+  if (chosen !== undefined) {
+    const invalid = invalidAgentName(chosen);
+    if (invalid !== undefined) return { error: invalid };
+    if (parent.run.store !== undefined && (await readSubagentMeta(parent.run.store, joinAddress(parent.address, chosen))) !== undefined) {
+      return {
+        error: `Agent name "${chosen}" is already taken in this session. Continue that agent with Agent(resume="${chosen}", prompt=...), or choose a different name.`,
+      };
+    }
+  }
+  const placement = requestedChildEnvironment(parent, ctx);
+  return { sub, agentId: chosen ?? newAgentId(sub.name), continues: false, ...(placement !== undefined ? { placement } : {}) };
+}
+
 // ── Shared child-run flow ────────────────────────────────────────────────────────────────
 
 /**
- * Run a FRESH child to completion in its own journal shard: fork the frame, guard the
- * prompt, seed a new context, run, and always flush. The one spawn flow shared by the
- * static `agent_<name>` tool and the unified `Agent` tool's foreground and background
- * spawn paths (resume paths differ — they replay an existing shard instead of seeding).
+ * Run a child frame, reachable at its address for as long as it runs: `session.steerTo` finds it
+ * there, and so do the notices of background work it starts. Every child goes through here.
  */
-async function runFreshChild<TContext>(
-  sub: Agent<TContext>,
+export async function runChildFrame<TContext>(
   spawner: SubagentSpawner<TContext>,
-  parent: RunState<TContext>,
-  opts: {
-    readonly address: string;
-    readonly agentInstanceId: string;
-    readonly prompt: string;
-    readonly parentToolCallId: string;
-    /** Per-child abort (deadline / background cancel); defaults to the parent's. */
-    readonly signal?: AbortSignal;
-    /** Short task label, surfaced on the peer roster. */
-    readonly description?: string;
-  },
+  agent: Agent<TContext>,
+  context: ConversationContext,
+  state: RunState<TContext>,
+  resumeFrom?: AssistantMessage,
 ): Promise<RunResult> {
-  // Root-frame fan-out queues behind a session-wide limiter; a nested spawn does not (holding a
-  // permit while waiting for a child that needs one is a deadlock). See `spawnLimiterFor`.
-  const limiter = spawnLimiterFor(parent, parent.maxConcurrentSubagents);
-  return limiter === undefined ? runFreshChildInner(sub, spawner, parent, opts) : limiter.run(() => runFreshChildInner(sub, spawner, parent, opts));
-}
-
-async function runFreshChildInner<TContext>(
-  sub: Agent<TContext>,
-  spawner: SubagentSpawner<TContext>,
-  parent: RunState<TContext>,
-  opts: {
-    readonly address: string;
-    readonly agentInstanceId: string;
-    readonly prompt: string;
-    readonly parentToolCallId: string;
-    readonly signal?: AbortSignal;
-    readonly description?: string;
-    /** Send the child to another environment of the session's table. */
-    readonly placement?: ChildPlacement;
-  },
-): Promise<RunResult> {
-  // Its OWN SteerBus. Without this the child inherits the parent's (`deriveChild` spreads
-  // `steer`) and the two frames drain one queue: a message aimed at the child could be consumed
-  // by the parent, and — today, before any peer messaging exists — a user steer typed at the main
-  // session gets eaten by whichever subagent happens to be running. Separate queues are what make
-  // addressing a subagent meaningful at all.
-  const childState = spawner.derive({
-    address: opts.address,
-    parentToolCallId: opts.parentToolCallId,
-    agentInstanceId: opts.agentInstanceId,
-    steer: new SteerBus(),
-    ...(opts.signal ? { signal: opts.signal } : {}),
-    ...opts.placement,
-  });
-  const childMessages: Message[] = [
-    { role: "user", content: [{ type: "text", text: opts.prompt }], timestamp: Date.now() },
-  ];
-  await guardSubagentInput(sub, childMessages, childState, spawner);
-  // The sub-agent journals to its own shard (`main/<child>`), isolated for replay.
-  const childContext = new ConversationContext({
-    store: childState.store,
-    address: childState.address,
-    ...(childState.store === undefined
-      ? { onHistoryChange: historyChangeEmitter(childState.events, childState.sessionId) }
-      : {}),
-  });
-  childContext.seed(childMessages);
-  // Publish this frame's inbox for the duration of the run, so an external coordinator can reach
-  // it by address (`session.steerTo`). Unregistered on the way out — a finished frame must not
-  // keep receiving.
-  const unregisterBus = parent.session.registerFrameBus(childState.address, childState.steer);
+  const unregister = state.run.session.registerFrameBus(state.address, state.steer);
   try {
-    return await spawner.run(sub, childContext, childState);
+    return await spawner.run(agent, context, state, resumeFrom);
   } finally {
-    unregisterBus();
-    await childContext.flush();
+    unregister();
+    await context.flush();
   }
 }
 
+interface ChildRunOptions {
+  readonly address: string;
+  readonly agentInstanceId: string;
+  readonly prompt: string;
+  readonly parentToolCallId: string;
+  /** Per-child abort (deadline / background cancel); defaults to the parent's. */
+  readonly signal?: AbortSignal;
+  /** Send the child to another environment of the session's table. */
+  readonly placement?: ChildPlacement;
+  /** Continue the conversation already in the child's shard instead of starting one. */
+  readonly continues?: boolean;
+}
+
+/**
+ * Give a child a prompt and run it to completion in its own journal shard. The one flow behind
+ * the static `agent_<name>` tool and the `Agent` tool, foreground or background, new or resumed.
+ */
+async function runChild<TContext>(
+  sub: Agent<TContext>,
+  spawner: SubagentSpawner<TContext>,
+  parent: RunState<TContext>,
+  opts: ChildRunOptions,
+): Promise<RunResult> {
+  const run = async (): Promise<RunResult> => {
+    const state = spawner.derive({
+      address: opts.address,
+      parentToolCallId: opts.parentToolCallId,
+      agentInstanceId: opts.agentInstanceId,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...opts.placement,
+    });
+    const prompt: Message = { role: "user", content: [{ type: "text", text: opts.prompt }], timestamp: Date.now() };
+    // Appended only once accepted: a refused prompt is audit-only in the child's shard.
+    await guardSubagentInput(sub, [prompt], state, spawner);
+    let context: ConversationContext;
+    if (opts.continues === true) {
+      context = await parent.run.session.openFrameContext(opts.address);
+      context.appendMessage(prompt);
+    } else {
+      context = new ConversationContext({
+        store: state.run.store,
+        address: state.address,
+        ...(state.run.store === undefined ? { onHistoryChange: historyChangeEmitter(state.run.events, state.run.sessionId) } : {}),
+      });
+      context.seed([prompt]);
+    }
+    return runChildFrame(spawner, sub, context, state);
+  };
+  // Root-frame fan-out queues behind a session-wide limiter; a nested spawn does not (holding a
+  // permit while waiting for a child that needs one is a deadlock). See `spawnLimiterFor`.
+  const limiter = spawnLimiterFor(parent, parent.run.maxConcurrentSubagents);
+  return limiter === undefined ? run() : limiter.run(run);
+}
 
 /**
  * Fold a settled FOREGROUND child run into the parent frame: account its usage (minus
- * `priorUsage` when resuming a continuation whose earlier turns were already accounted)
+ * `prior.usage` when resuming a continuation whose earlier turns were already accounted)
  * and re-throw an interruption as the structured tool-suspension signal. Background
  * children never come through here — their usage stays in their own ledger.
  */
-function settleChild<TContext>(parent: RunState<TContext>, result: RunResult, priorUsage?: Usage): void {
-  parent.usage = addUsage(parent.usage, priorUsage !== undefined ? subtractUsage(result.usage, priorUsage) : result.usage);
+function settleChild<TContext>(parent: RunState<TContext>, result: RunResult, prior?: InterruptionExecution): void {
+  parent.budget.chargeChild(result.executionUsage ?? result, prior);
   bubbleInterruption(result);
 }
 
@@ -615,7 +567,7 @@ async function resumeInterruptedChild<TContext>(
   signal: AbortSignal,
   placement?: ChildPlacement,
 ): Promise<RunResult> {
-  if (!parent.store) throw new Error("Cannot resume an interrupted sub-agent without a durable session store.");
+  if (!parent.run.store) throw new Error("Cannot resume an interrupted sub-agent without a durable session store.");
   const active = spawner.resolveInGraph(root, frame.agent.key);
   if (!active) throw new Error(`Cannot resume sub-agent: active agent "${frame.agent.key}" is unavailable.`);
   const childState = spawner.derive({
@@ -623,20 +575,12 @@ async function resumeInterruptedChild<TContext>(
     parentToolCallId,
     signal,
     resumeFrame: frame,
-    steer: new SteerBus(),
     ...placement,
   });
-  const childContext = await parent.session.openFrameContext(frame.address);
-  childState.session.setLiveContext(frame.address, childContext);
+  const childContext = await parent.run.session.openFrameContext(frame.address);
+  childState.run.session.setLiveContext(frame.address, childContext);
   const resumeFrom = findAnchoredAssistant(childContext.messages, frame.anchor);
-  // Same contract as a fresh spawn: the resumed frame must be steerable at its address.
-  const unregisterBus = parent.session.registerFrameBus(frame.address, childState.steer);
-  try {
-    return await spawner.run(active, childContext, childState, resumeFrom);
-  } finally {
-    unregisterBus();
-    await childContext.flush();
-  }
+  return runChildFrame(spawner, active, childContext, childState, resumeFrom);
 }
 
 // ── Environment placement ───────────────────────────────────────────────────────────────
@@ -651,12 +595,12 @@ interface ChildPlacement {
 
 /** The placement on `name`, with that environment's subagent access applied. */
 function placementOn<TContext>(parent: RunState<TContext>, name: string, environment: Environment): ChildPlacement {
-  const homeOnly = parent.environments?.subagentAccessFor(name) === "home-only";
+  const homeOnly = parent.run.environments?.subagentAccessFor(name) === "home-only";
   return { homeEnvironment: name, environment, ...(homeOnly ? { reachableEnvironments: [name] } : {}) };
 }
 
 function parentHomeOf<TContext>(parent: RunState<TContext>): string | undefined {
-  return parent.homeEnvironment ?? parent.environments?.rootName;
+  return parent.homeEnvironment ?? parent.run.environments?.rootName;
 }
 
 /**
@@ -677,7 +621,7 @@ function recordedChildEnvironment<TContext>(
 ): { readonly placement?: ChildPlacement } | { readonly error: string } {
   const name = meta.environment;
   if (name === undefined || name === parentHomeOf(parent)) return {};
-  const entry = parent.environments?.get(name);
+  const entry = parent.run.environments?.get(name);
   if (entry === undefined) {
     return { error: `Cannot resume agent "${meta.agentId}": it ran on environment "${name}", which this session does not have.` };
   }
@@ -715,17 +659,17 @@ export async function guardSubagentInput<TContext>(
       agent: error.agentName ?? agent.name,
       message: error.message,
     } as const;
-    if (state.store) {
-      await state.store.appendRecord({
+    if (state.run.store) {
+      await state.run.store.appendRecord({
         ...blocked,
         address: state.address,
         input: [...input],
       });
     } else {
-      await state.events.emit({
+      await state.run.events.emit({
         ...blocked,
         address: state.address,
-        sessionId: state.sessionId,
+        sessionId: state.run.sessionId,
       });
     }
     throw error;
@@ -746,7 +690,7 @@ interface Deadline {
 
 /** A child abort signal that fires when `parent` aborts OR after `ms` elapses. `timedOut()`
  *  distinguishes the deadline from a parent/user abort so the caller reports the right cause. */
-function createDeadline(parent: AbortSignal, ms: number): Deadline {
+function createDeadline(parent: AbortSignal, ms: number, active: () => boolean = () => true): Deadline {
   const controller = new AbortController();
   let timedOut = false;
   const onParentAbort = (): void => controller.abort(parent.reason);
@@ -756,6 +700,7 @@ function createDeadline(parent: AbortSignal, ms: number): Deadline {
     parent.addEventListener("abort", onParentAbort, { once: true });
   }
   const timer = setTimeout(() => {
+    if (!active()) return; // A foreground deadline ends on successful adoption.
     timedOut = true;
     controller.abort(new Error("Agent deadline exceeded"));
   }, ms);
@@ -815,5 +760,33 @@ function spawnResult(
     // These details are the spawn/settle record the subagent fold reads — the tool result
     // is the registry row, not an input to some separate ledger.
     details: { agent: name, agentId, usage, type: name, status, background: false, description } satisfies AgentSpawnDetails & { agent: string },
+  };
+}
+
+async function dispatchChild<T>(
+  parent: RunState<T>, executor: SubagentExecutor, ctx: ToolRunContext,
+  request: Omit<SubagentRequest, "runId" | "toolCallId">, direct: boolean,
+): Promise<ToolResult> {
+  // A nested call cannot park its parent. Reject before enqueuing a child with no waiter.
+  if (ctx.nested && !request.background) return errResult("Call scheduled foreground agents directly.");
+  if (ctx.resumed) {
+    const result = ctx.resumed.answer as SubagentCompletion;
+    if (!result || result.taskId !== ctx.resumed.state) return errResult("Invalid subagent completion.");
+    parent.budget.chargeChild(result.executionUsage ?? result);
+    if (direct) return subagentResult(result.type, result.output, result.usage, result.status, result.agentId);
+    const status = settleStatus(result.status);
+    return {
+      ...spawnResult(result.type, result.agentId, status, result.output, result.usage, status, request.description),
+      ...(status === "completed" ? {} : { isError: true }),
+    };
+  }
+  const ticket = await executor.submit({ ...request, runId: parent.run.runId, toolCallId: ctx.toolCallId });
+  if (!request.background) return ctx.suspend({ kind: SUBAGENT_WAIT, display: { taskId: ticket.taskId } }, ticket.taskId);
+  return {
+    content: [{ type: "text", text: [
+      "task_id: " + ticket.taskId, "agent_id: " + ticket.agentId, "status: running",
+      "actual_subagent_type: " + ticket.type, "automatic_notification: true",
+    ].join("\n") }],
+    details: { ...ticket, agent: ticket.type, status: "running", background: true, description: request.description },
   };
 }

@@ -10,9 +10,8 @@ import { buildFullModelCatalog, buildModelCatalog, modelDisplayName, splitModelI
 import { isPermissionMode, PERMISSION_MODE_DISPLAY_NAMES } from '../src/utils/permission-mode.ts';
 import { isThinkingLevel, thinkingLabel, THINKING_LEVELS } from '../src/utils/thinking.ts';
 import { formatBackgroundTaskTranscript, isTerminalBackgroundTask } from '../src/utils/background-task-status.ts';
-import { pickDetachableToolCalls } from '../src/utils/foreground-task.ts';
 import { combineSteerInput } from '../src/utils/steer-input.ts';
-import { sumTokenUsage, type ToolCallBlockData } from '../src/types.ts';
+import { sumTokenUsage } from '../src/types.ts';
 
 test('the CLI resolves the startup controls it owns', () => {
   const parsed = parseCliArgs(['--model', 'openai/gpt-5', '--permission', 'workspace', '--thinking', 'high', '--plan', '-C', '.'], {});
@@ -200,21 +199,6 @@ test('every non-running status counts as terminal', () => {
   for (const status of ['completed', 'failed', 'paused', 'timed_out', 'killed', 'lost'] as const) {
     assert.equal(isTerminalBackgroundTask(task({ status } as Partial<BackgroundTaskInfo>)), true, status);
   }
-});
-
-function call(id: string, overrides: Partial<ToolCallBlockData> = {}): ToolCallBlockData {
-  return { id, name: 'Bash', args: {}, ...overrides };
-}
-
-test('Ctrl-B only offers calls the engine announced as detachable and that have not finished', () => {
-  const detachable = pickDetachableToolCalls([
-    call('a'),
-    call('b', { detachable: true, streamingStartedAtMs: 1 }),
-    call('c', { detachable: true, streamingStartedAtMs: 2 }),
-    call('d', { detachable: true, result: { tool_call_id: 'd', output: 'done' } }),
-  ]);
-  // Most recently started first, so Ctrl-B reaches for what is most likely still running.
-  assert.deepEqual(detachable.map((item) => item.id), ['c', 'b']);
 });
 
 test('steered items are joined by a blank line', () => {

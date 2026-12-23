@@ -111,11 +111,10 @@ async function main(): Promise<void> {
   const wiringLogger: Logger = { log: (level, message) => captured.push(`${level}:${message}`) };
   const boom: Capability = {
     name: "boom",
-    contract: "detachable",
     openSession: async () => { throw new Error("kapow"); },
   };
-  const session = await openTestSession({ environment: new LocalEnvironment(process.cwd()), events: new ListenerSink(), logger: wiringLogger, capabilities: [boom] });
-  await session.close();
+  const failure = await openTestSession({ environment: new LocalEnvironment(process.cwd()), events: new ListenerSink(), logger: wiringLogger, capabilities: [boom] }).catch((error) => error);
+  check("Session propagates the original failure", failure instanceof Error && failure.message === "kapow");
   check("Session routes a capability's openSession failure to the logger", captured.some((l) => l.startsWith("error:") && l.includes("boom")));
 
   const passed = checks.filter(([, ok]) => ok).length;

@@ -21,7 +21,6 @@ import {
 import { arch, homedir, release, hostname, cpus, totalmem, freemem } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import {
-  type DecodeErrors,
   type DirEntry,
   type OsInfo,
   type ByteRange,
@@ -261,7 +260,12 @@ export class LocalEnvironment extends BaseEnvironment {
     // Native cwd preserves argv literally and avoids a second shell (including on Windows).
     if (options.cwd !== undefined) {
       const sibling = this.withCwd(options.cwd) as LocalEnvironment;
-      return sibling.startCommand(command, { ...options, cwd: undefined });
+      return sibling.startCommand(command, {
+        ...options,
+        cwd: undefined,
+        outputFile: options.outputFile ? this.abs(options.outputFile) : undefined,
+        stderrFile: options.stderrFile ? this.abs(options.stderrFile) : undefined,
+      });
     }
     return super.startCommand(command, options);
   }

@@ -79,7 +79,7 @@ async function main(): Promise<void> {
     await harness.services.replace("shapes", { render: () => "v2" }).catch((error) => { replaced = String(error); });
     check("value channel: services default to NOT replaceable (a change is a restart)", replaced.includes("not replaceable"));
 
-    const plain = await harness.createSession();
+    const plain = await harness.sessions.create();
     check("session: born with the extension's per-session half", plain.attachedExtensionIds().includes("shapes"));
     faux.setResponses([fauxAssistantMessage(fauxToolCall("Shape", {}), { stopReason: "toolUse" }), fauxAssistantMessage("ok", { stopReason: "stop" })]);
     check("session: session() reaches the service, no params", toolResultText((await plain.prompt("x")).messages).includes("half:v1"));
@@ -87,14 +87,14 @@ async function main(): Promise<void> {
     check("uses: a consumer receives the provider's service resolved", toolResultText((await plain.prompt("x")).messages).includes("consumed:v1"));
 
     // params: routed to this session's session() as the third argument.
-    const tagged = await harness.createSession({
+    const tagged = await harness.sessions.create({
     config: { extensions: { shapes: { suffix: "-A" } } }
   });
     faux.setResponses([fauxAssistantMessage(fauxToolCall("Shape", {}), { stopReason: "toolUse" }), fauxAssistantMessage("ok", { stopReason: "stop" })]);
     check("params: this session's params reached its session()", toolResultText((await tagged.prompt("x")).messages).includes("half:v1-A"));
 
     // params false: the extension is skipped for this session.
-    const off = await harness.createSession({
+    const off = await harness.sessions.create({
     config: { extensions: { shapes: false } }
   });
     check("params: `false` skips the extension for that session", !off.attachedExtensionIds().includes("shapes"));
@@ -105,7 +105,7 @@ async function main(): Promise<void> {
     // params persist across resume: reopen picks the suffix back up without re-passing it.
     faux.setResponses([fauxAssistantMessage(fauxToolCall("Shape", {}), { stopReason: "toolUse" }), fauxAssistantMessage("ok", { stopReason: "stop" })]);
     await tagged.close();
-    const reopened = await harness.resumeSession(tagged.id);
+    const reopened = await harness.sessions.resume(tagged.id);
     check("params: a resumed session keeps its params without re-passing them", toolResultText((await reopened.prompt("x")).messages).includes("half:v1-A"));
 
     await harness.close();
@@ -135,7 +135,7 @@ async function main(): Promise<void> {
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
     check("async: nothing from an async harness() is visible synchronously", !harness.services.has("slow") && !harness.services.has("after"));
-    await harness.createSession();
+    await harness.sessions.create();
     check("async: a session waits until every harness() has run", harness.services.has("slow") && harness.services.has("after"));
     check("async: creates run in the order given, even across an async one", order.join(",") === "slow,after");
     await harness.close();
@@ -191,7 +191,7 @@ async function main(): Promise<void> {
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
     let failed = "";
-    await harness.createSession().catch((error) => { failed = String(error); });
+    await harness.sessions.create().catch((error) => { failed = String(error); });
     check("failure: the harness() error surfaces where a session is opened", failed.includes("boom"));
     check("failure: a throwing harness() published nothing", !harness.services.has("broken"));
     await harness.close();
@@ -208,7 +208,7 @@ async function main(): Promise<void> {
     extensions: [eager],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    await harness.createSession();
+    await harness.sessions.create();
     check("failure: opening a session from inside harness() is refused, not deadlocked", captured.includes("inside create()"));
     await harness.close();
   }

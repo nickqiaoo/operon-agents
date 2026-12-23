@@ -23,8 +23,8 @@ session when `E2B_API_KEY` is set, in a directory on the host otherwise; the **b
 [Chat SDK](https://chat-sdk.dev) app with the official Linear and GitHub adapters, bridged to
 that API.
 
-- **A Linear agent session is the managed session.** The managed id is derived from Linear's
-  session id; the session's event log is the transcript; the bot stores nothing.
+- **Linear session mapping.** Managed assigns the session ID. The bot finds it after a restart
+  using the Linear ID saved in session metadata. The event log holds the transcript.
 - **The issue names the repository.** A session's environment id is `owner/name`, read once at
   creation from the issue's label in the `repo` label group (`GITHUB_REPO` when it has none);
   the server clones whatever the id names. One server, every repository its GitHub App reaches.
@@ -169,7 +169,7 @@ documented at [linear.app/developers/agents](https://linear.app/developers/agent
 Linear webhook (AgentSessionEvent created/prompted) ─▶ @chat-adapter/linear ─▶ bot.onNewMention / onSubscribedMessage
                                                                                         │
   surface.ack ──────────── ephemeral thought (within Linear's 10s deadline) ◀───────────┤
-  sessions.create({ id: "lin-<agentSessionId>", environment_id: "owner/name" }) ─ 409 ok ┤  created only
+  sessions.create({ environment_id: "owner/name", metadata: { linear: … } }) ────────── ┤  created only
   events.stream() then events.send(user.message | answers) ────────────────────────────┤
   user.message echoed with processed_at ───────── anchor: from here on it is our turn ──┤
                                                                                         │

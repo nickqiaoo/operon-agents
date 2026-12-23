@@ -1,4 +1,4 @@
-import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
+import { auth, type OAuthClientProvider } from "@modelcontextprotocol/client";
 
 import { startCallbackServer, type CallbackServer } from "./callback-server.ts";
 import { McpOAuthClientProvider, type McpOAuthClientSettings } from "./provider.ts";
@@ -139,7 +139,7 @@ export class McpOAuthService {
         throw new Error("OAuth flow already completed or cancelled");
       }
       try {
-        const { code, state } = await callbackServer.waitForCode({
+        const { code, state, iss } = await callbackServer.waitForCode({
           ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
           ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         });
@@ -149,7 +149,7 @@ export class McpOAuthService {
         }
         const finalResult = await auth(provider as OAuthClientProvider, {
           serverUrl,
-          authorizationCode: code,
+          authorizationCode: code, iss,
         });
         if (finalResult !== "AUTHORIZED") {
           throw new Error(`OAuth code exchange returned "${finalResult}" instead of AUTHORIZED`);

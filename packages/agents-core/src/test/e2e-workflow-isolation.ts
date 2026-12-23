@@ -25,7 +25,6 @@ function check(label: string, ok: boolean, extra = ""): void {
   checks.push([label, ok]);
   console.log(ok ? `✅ ${label}` : `❌ ${label} ${extra}`);
 }
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 function git(cwd: string, ...args: string[]): void {
   execFileSync("git", ["-C", cwd, ...args], { stdio: "ignore" });
@@ -100,7 +99,7 @@ function toolResultText(messages: readonly Message[]): string {
     .join("\n");
 }
 
-async function testBackground(): Promise<void> {
+async function testBackground(dropOutcome = false): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "wf-bg-"));
   try {
     const store = new DiskSessionStore(join(root, "s"));
@@ -112,9 +111,16 @@ async function testBackground(): Promise<void> {
     const worker = defineAgent({ name: "worker", model, instructions: "Do." });
     const mainAgent = defineAgent({ name: "main", model, instructions: "Coord.", subagents: [worker] });
 
+    const append = store.appendRecord.bind(store);
+    store.appendRecord = async record => {
+      if (dropOutcome && record.type === "custom" && record.name === "wf_journal"
+        && (record.data as { type: string }).type === "outcome") throw new Error("journal offline");
+      return append(record);
+    };
+
     // A zero-agent script so the background run consumes no faux responses — keeps
     // the response queue deterministic between parent and the detached workflow.
-    const script = ["export const meta = { name: 'bg-demo', description: 'bg' }", "log('working')", "return { answer: 99 }"].join("\n");
+    const script = ["export const meta = { name: 'bg-demo', description: 'bg' }", "log('working')", "return [{ answer: 99 }, 'a'.repeat(9000), '尾巴']"].join("\n");
 
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("Workflow", { script, run_in_background: true }), { stopReason: "toolUse" }),
@@ -129,23 +135,26 @@ async function testBackground(): Promise<void> {
     check("Workflow returned a task_id (background mode)", taskId !== undefined, JSON.stringify(r.messages).slice(0, 160));
 
     if (taskId !== undefined) {
-      // Poll until the detached workflow settles.
-      let status = mgr.getTask(taskId)?.status;
-      for (let i = 0; i < 100 && status !== undefined && status !== "completed" && status !== "failed" && status !== "timed_out" && status !== "killed"; i++) {
-        await sleep(20);
-        status = mgr.getTask(taskId)?.status;
-      }
-      check("background workflow reached completed", status === "completed", String(status));
-
-      // The task holds no output: this is its journal, read back and rendered. It is the same
-      // record `resumeFromRunId` replays from and the same one a UI seeds its progress view
-      // with — not a copy the task kept, which is why it survives the process that wrote it.
-      const output = (await session.requireService("background").readOutput(taskId, 16 * 1024)).content;
-      check("task output is the run's journal, not a copy it kept", output.includes("workflow: bg-demo"), output.slice(0, 200));
-      check("journal carries the run's outcome", output.includes("outcome: completed"), output.slice(0, 200));
-      check("background workflow result is correct", output.includes('{"answer":99}'), output.slice(0, 200));
+      const task = await mgr.wait(taskId, 3000);
+      check("background workflow reached completed", task?.status === "completed", String(task?.status));
+      const preview = task?.kind === "workflow" ? task.result ?? "" : "";
+      check("long workflow notices are bounded", preview.includes("truncated") && preview.length <= 8000);
+      const output = (await mgr.readOutput(taskId, 16 * 1024)).content;
+      check("the task reads its workflow journal", output.includes("workflow: bg-demo"), output.slice(0, 200));
       check("the script's own log() narration is recorded", output.includes("working"), output.slice(0, 200));
+      if (dropOutcome) {
+        check("a missing outcome marks output incomplete without failing the run", task?.outputIncomplete === true && preview.includes("incomplete"));
+        check("a missing journal result is not advertised as available", !preview.includes("BackgroundOutput") && !output.includes("尾巴"));
+      } else {
+        check("long workflow notices point to BackgroundOutput", preview.includes("BackgroundOutput") && !preview.includes(".log"));
+        check("journal carries the run's outcome", output.includes("outcome: completed"), output.slice(0, 200));
+        check("journal keeps the full result", output.includes('{"answer":99}') && output.includes("尾巴"));
+        const first = await mgr.readOutputDelta(taskId, undefined, 8192);
+        const second = await mgr.readOutputDelta(taskId, first.nextCursor, 8192);
+        check("incremental reads cross a large outcome exactly once", first.hasMore === true && first.content + second.content === output);
+      }
     }
+    await session.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -174,10 +183,10 @@ async function testFailedWorkflowClosesItsJournal(): Promise<void> {
     if (taskId !== undefined) {
       const info = await mgr.wait(taskId, 3000);
       check("failed workflow maps to task failed", info?.status === "failed", String(info?.status));
-      const output = (await session.requireService("background").readOutput(taskId, 16 * 1024)).content;
+      const output = (await mgr.readOutput(taskId, 16 * 1024)).content;
       check("failed workflow journal has a terminal outcome", output.includes("outcome: failed") && output.includes("boom"), output);
       const projection = await SessionProjection.attach({ id: session.id, store, events: session.events });
-      check("failed workflow projection is no longer live", projection.snapshot().workflows.find((run) => run.runId === info?.runId)?.live === false);
+      check("failed workflow projection is no longer live", info?.kind === "workflow" && projection.snapshot().workflows.find((run) => run.runId === info.runId)?.live === false);
       projection.detach();
     }
     await session.close();
@@ -208,6 +217,7 @@ async function testStorelessWorkflowIsRejected(): Promise<void> {
 async function main(): Promise<void> {
   await testWorktree();
   await testBackground();
+  await testBackground(true);
   await testFailedWorkflowClosesItsJournal();
   await testStorelessWorkflowIsRejected();
   const failed = checks.filter(([, ok]) => !ok);

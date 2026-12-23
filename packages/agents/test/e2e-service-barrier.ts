@@ -58,8 +58,8 @@ async function reshapeHappyPath(): Promise<void> {
     extensions: [consumer("old")],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const a = await harness.createSession();
-  const b = await harness.createSession();
+  const a = await harness.sessions.create();
+  const b = await harness.sessions.create();
 
   let releaseRun!: () => void;
   const runBlocked = new Promise<void>((resolve) => { releaseRun = resolve; });
@@ -83,7 +83,7 @@ async function reshapeHappyPath(): Promise<void> {
   await harness.replaceExtension(consumer("dup")).catch(() => { mutexRejected = true; });
   check("barrier: a concurrent reshape is rejected (mutex)", mutexRejected);
 
-  const newborn = await harness.createSession();
+  const newborn = await harness.sessions.create();
   const newbornPrompt = newborn.prompt("newborn during barrier");
   check("barrier: a session born during the hold is gated too", await pendingAfter(newbornPrompt, 60));
 
@@ -120,7 +120,7 @@ async function reshapeTimeout(): Promise<void> {
     extensions: [consumer("old")],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const a = await harness.createSession();
+  const a = await harness.sessions.create();
 
   let releaseRun!: () => void;
   const runBlocked = new Promise<void>((resolve) => { releaseRun = resolve; });
@@ -162,8 +162,8 @@ async function streamAndReopen(): Promise<void> {
     extensions: [consumer("old")],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const a = await harness.createSession();
-  const b = await harness.createSession();
+  const a = await harness.sessions.create();
+  const b = await harness.sessions.create();
   const bId = b.id;
   await b.close();
 
@@ -181,7 +181,7 @@ async function streamAndReopen(): Promise<void> {
   await sleep(20);
 
   // promptStream on a HELD session: the handle must return immediately, the run start lazily.
-  const reopened = await harness.resumeSession(bId);
+  const reopened = await harness.sessions.resume(bId);
   const stream = reopened.promptStream("streamed during barrier");
   check("stream: the handle returns synchronously while held", typeof stream.completed?.then === "function");
   check("stream: but the run has not started (completed still pending)", await pendingAfter(stream.completed, 60));
@@ -209,8 +209,8 @@ async function idleWakeStandDown(): Promise<void> {
     extensions: [consumer("old")],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const a = await harness.createSession();
-  const b = await harness.createSession();
+  const a = await harness.sessions.create();
+  const b = await harness.sessions.create();
 
   const bRunStarts: number[] = [];
   const bAppended: string[] = [];

@@ -10,7 +10,7 @@
 
 ## 0 · In one sentence
 
-**A host-agnostic execution kernel wrapped in four rings: engine-level detachable modules
+**A host-agnostic execution kernel wrapped in four rings: session-scoped framework modules
 (capabilities), a process-level runtime (the harness), user-space behavior (extensions), and
 deployment hosts (local / managed) — with every choice about *where it runs, where it is stored, and
 which model it calls* pushed out to adapters in the outermost ring.** Dependencies point inward only,
@@ -37,13 +37,13 @@ and inner rings know nothing of outer ones. That is the onion.
                     │  │  │  │     extension runtime · loader/barrier ·     │  │  │ │
                     │  │  │  │     composition root (local)                 │  │  │ │
                     │  │  │  │  ┌───────────────────────────────────────┐  │  │  │ │
-                    │  │  │  │  │  ② Engine extension point: capability │  │  │  │ │
+                    │  │  │  │  │  ② kernel extension point: capability │  │  │  │ │
                     │  │  │  │  │     compaction · permission policy ·  │  │  │  │ │
                     │  │  │  │  │     background · skills · plan · mcp… │  │  │  │ │
                     │  │  │  │  │  ┌─────────────────────────────────┐  │  │  │  │ │
                     │  │  │  │  │  │  ① Kernel   agents-core          │  │  │  │  │ │
-                    │  │  │  │  │  │   Runner·Session·Engine          │  │  │  │  │ │
-                    │  │  │  │  │  │   runTurn·executeStep·runCalls   │  │  │  │  │ │
+                    │  │  │  │  │  │   Runner·Session·AgentRun        │  │  │  │  │ │
+                    │  │  │  │  │  │   AgentTurn·AgentStep·runCalls   │  │  │  │  │ │
                     │  │  │  │  │  │   protocol · LoopHooks · 3 seams │  │  │  │  │ │
                     │  │  │  │  │  │   (ChatModel/SessionStore/Environment)│  │  │  │  │ │
                     │  │  │  │  │  │                                   │  │  │  │  │ │
@@ -59,9 +59,9 @@ and inner rings know nothing of outer ones. That is the onion.
 
 | Ring | Package / directory | Responsibility in one line | Explicitly **not** responsible for |
 |---|---|---|---|
-| ① Kernel | `agents-core` (`agent/`, `loop/`, `protocol/`, `tool/`, `store/` contracts, `permission/`, `events/`) | The **semantics** of the agent loop: the turn/step/tool-call cycle, interruption and resume, the single point of permission enforcement, the contracts for events and persistence | Knows nothing of "another session", of what cron or todo are; does not load files; does not choose backends |
-| ② Capability | `agents-core/src/capabilities/`, `mcp/`, `plugins/` | Detachable modules that **change run semantics**, participating in the loop via `LoopHooks`/tools/injectors/gates/policies | Not cross-session, not hot-reloadable, never "skipped" (present means in effect) |
-| ③ Harness | `packages/agents` (`harness.ts`, `extensions/`, `local.ts`) | The process-level runtime: session fleet, service registry, extension runtime and loader, deployment presets | Contains no new engine behavior (pure composition of core primitives) |
+| ① Kernel | `agents-core` (`agent/`, `loop/`, `conversation/`, `protocol/`, `tool/`, `store/` contracts, `permission/`, `events/`) | The **semantics** of the agent loop: the turn/step/tool-call cycle, interruption and resume, the single point of permission enforcement, the contracts for events and persistence | Knows nothing of "another session", of what cron or todo are; does not load files; does not choose backends |
+| ② Capability | `agents-core/src/capabilities/`, `mcp/`, `plugins/` | Framework modules that **change run semantics**, participating in the loop via `LoopHooks`/tools/injectors/gates/policies | Fixed at session open |
+| ③ Harness | `packages/agents` (`harness.ts`, `session-manager.ts`, `extensions/`, `local.ts`, `server.ts`) | The process-level runtime: session fleet, service registry, extension runtime and loader, deployment presets | Contains no new engine behavior (pure composition of core primitives) |
 | ④ Extension | `packages/agents/src/cron/`, `agents-peers`, `examples/*-extension` | Behavior **on top of** the engine: tools, injection, commands, events, shared resources; attachable, time-limited, absent-tolerant | Carries no vetoing or safety logic |
 | ⑤ Host | `packages/agents/src/app-server/`, `managed-agents` | Exposes the harness to a person or a network: stdio JSON-RPC / SSE+HTTP / terminal | Does not change the engine; only injects backends |
 | ⑥ Adapter | `sandbox`, `os-sandbox`, `store/{disk,pg,redis}.ts`, `llm/` providers | Implements the three ports the kernel defines (Environment / SessionStore / ChatModel) | Contains no business logic |
@@ -78,23 +78,66 @@ mode in the engine**).
 
 ## 2 · ① The kernel: the execution path and three seams
 
-### 2.1 A five-layer execution path, with state that never settles on objects
+### 2.1 Execution frames and logical turns
 
 ```
 Runner.run(agent, input)           one run: open/close Session, run lock, ownership resolution, guardrail, teardown
- └─ Engine.run(agent, ctx, state)  turn loop: handoff, injection, assembling tools/hooks, interruption decisions
-     └─ runTurn()                  step loop: maxSteps, steer drain, HITL resume
-         └─ executeStep()          one model call: streaming retry, event decomposition, guardrail, append assistant message
+ └─ AgentRun(agent, ctx, state)    turn loop: handoff, injection, assembling tools/hooks, interruption decisions
+     └─ AgentTurn(run, model)      step loop: maxSteps, steer drain, HITL resume
+         └─ AgentStep(turn)        one model call: streaming retry, event decomposition, guardrail, append assistant message
              └─ runCalls()         one batch of tool calls: parse → authorize → schedule → execute → settle
 ```
 
-Each layer does one thing, and **all state flows through the `(agent, context, state)` parameters**;
-`Engine` itself holds no run state (see the class comment in `runner.ts`). Sub-agents derive a child
-frame through `deriveChild`, which is the **only** place in the project that mints a child frame.
+`AgentRun` schedules turns, follow-ups and handoffs. `deriveChild` creates a separate execution
+frame for each subagent. Each frame owns an `ExecutionBudget`. Its `executionUsage` snapshot
+tracks turns, steps, model attempts (including retries), actual tool invocations, active time
+and token usage. A resumed tool can run again within the same model step. The session counts
+its root model usage once per response. An active goal counts the same usage as it is charged and
+stops the turn at the step that reaches its token or time budget. It counts turns when they
+complete, before the scheduler chooses a follow-up or asks continuation hooks.
 
-> **Why**: concurrent sub-agents, usage accounting, the interruption tree, and workflow parallelism
-> are all built on the single concept of a frame. Because a frame is a value rather than object state,
-> nothing has to maintain shadow state and the question "which object holds the truth" never arises.
+Auto-approval responses count towards the same budget, including classifier retries and
+escalation to a second stage. `executionUsage.reviewCalls` and `reviewUsage` are subtotals.
+The journal identifies these charges with `source: "review"` and carries the stage, model
+and available request and response IDs. Only the agent's own request measures context usage.
+
+`TurnProgress` in `conversation/turn.ts` owns the step number, recovery count and accumulated turn usage.
+An approval suspends the turn. A live responder keeps it in memory. A durable pause stores
+serializable progress under `InterruptionFrame.execution.progress`. Both paths finish the pending
+tool batch before advancing the step number. A checkpoint written before this field existed
+resumes at step one. A second question from the same tool gets a new `approvalId`.
+
+`AgentTurn` resolves the instructions, permissions and hooks for the active frame. `AgentStep`
+reads the tools again after compaction, projects the catalog and applies request hooks. Each
+holds a reference to the object above it and reads what it needs from there. Only tool calls get
+a narrower input, `ToolCallInput`, because a tool that calls another swaps its signal and event
+sink. The context report uses the final request. A host can supply extensions by
+value and bind a `NullEnvironment` for a fileless session. It skips project instructions, skill
+discovery and default filesystem tools. Strict isolation disables automatic project instruction
+and skill discovery even with a sandbox. The host can still supply tools and explicit skill roots.
+
+Full compaction retains complete, text-only user prompts from the removed prefix after the
+summary. The opening request and recent instructions have priority. The allowance is capped
+at 20,000 estimated tokens, 10% of the effective window, half the savings and the remaining
+room below the compaction threshold. The checkpoint stores these messages and their origins
+once in `kept`. Live clients use `history.compacted.retained` indices into the old prefix.
+
+Compaction keeps what it knows per agent and per model: how often it failed, and how large the
+window really is. The window is the smallest of the model's own, `maxContextTokens` when the host
+sets it, and the size the provider last rejected. The summary request repeats the system prompt,
+tools and settings of the agent's last request, so the provider reads the history from its cache.
+Only a request that is too large, or a summary that ran out of room, is asked for again with less:
+first with more recent messages left verbatim, then without the oldest ones, which the model is told
+about. An earlier summary always stays in front and is updated rather than rewritten.
+
+A response that stops at the output limit is not an answer. The turn asks the model to go on, up to
+three times in a row, and `RunResult.output` joins the pieces. Tool calls in such a response are not
+run; each gets a result that says so. When the answer still does not end, the run ends with `error`
+and the partial output.
+
+A deferred MCP tool keeps its loaded description until the definition leaves history.
+Changes in parameters, output schema, version or side-effect hints retire the old executor.
+A server changing behavior without changing the schemas or hints should publish a new version.
 
 ### 2.2 Three seams: the kernel knows only interfaces
 
@@ -122,13 +165,18 @@ These belong to the kernel rather than a host, because skipping any one of them 
 
 - **Single owner**: runs on the same session are serialized (`withRunLock`; Invariant 2 in the code
   comments), and across processes this is guaranteed by the work table's lease plus a fencing token
-  (`SessionWork`, see §6.2; the kernel's own `SessionLock` is the in-process form of the same
-  contract).
+  (`SessionWork`, see §6.2). A bare `Runner` takes no lease: its host must own the session id.
 - **A single point of permission enforcement**: `PermissionManager` is a session-level singleton and
   `buildAuthorizer` is the sole authorization entry. The current frame's transcript and tool table
   that `auto` mode needs are bound per turn through a closure and never hung on the manager shared by
   concurrent frames; approval auditing has exactly one landing point. Four modes:
   `manual | workspace | yolo | auto`.
+  All configured rules validate their patterns and optional environment names when loaded.
+  A rule without an environment applies only to the root. Host `policy.permission.rules`
+  can deny an action or require fresh approval in every mode, even after a session grant.
+  A resumed approval is checked against the current host policy. The built-in classifiers
+  use direct prompts, follow-ups and structured question answers for user intent. Summaries
+  can carry restrictions. Messages from tools, peers and extensions cannot grant consent.
 - **Durable interruption**: "absence of an answerer makes it durable" — with a live approver present
   the loop asks one by one, otherwise `pauseRun` persists to disk; a tool's `ctx.suspend()` is always
   durable. If even one tool in a batch awaits approval, **the whole batch does not run** (repark),
@@ -145,49 +193,123 @@ These belong to the kernel rather than a host, because skipping any one of them 
   consumer (a UI opening, an SSE reconnect) finds each event either in the snapshot or in the live
   stream — **never dropped, never duplicated**.
 
+### 2.4 Tool execution and output ownership
+
+After authorization, `runAndFinalize` creates one `ToolExecution` per attempt.
+It owns the call signal and `ctx.output`. Nested dispatch inherits this signal.
+A resumed call has a fresh execution id, so an old UI action cannot move it.
+Ordinary calls stream directly to the live event channel. The default Server
+profile allocates no local log and offers no local transfer. Managed commands
+and delegates retain their remote submission and restoration protocols.
+
+| Output source | Foreground | After transfer |
+| --- | --- | --- |
+| Ordinary tool | Live progress and a final return value | No transfer |
+| RunCode | Bounded in-memory prefix, then structured records in a session shard | Same writer and one terminal record |
+| Bash with an attached driver | Tail the command's redirected file | Keep the same file and stop the live tap |
+| Agent, Workflow and MCP | Conversation, journal or MCP progress | Read the existing canonical source |
+
+`requestDetach` matches a specific offer, reserves a slot and flushes through
+the last accepted byte at request time. New chunks stay ordered behind that
+prefix. Completion, cancellation and pending approval can still win. A
+successful registration transfers the original controller and releases the
+foreground wait. Only then does the loop receive the task id. An explicit
+background request reserves capacity and prepares the output before running
+the tool. Registry admission is local. Durable status persistence runs
+asynchronously and a later restart uses the existing reconciliation rules.
+
+RunCode stores `code_output` events under a fresh `code-run:<uuid>` address.
+This output stream is separate from approval replay. The spill threshold
+and batch size default to 64 KiB. A 250 ms timer flushes smaller batches
+after spill. Pending payloads have a 1 MiB per-call limit and a shared
+8 MiB default per manager (`maxBufferedOutputBytes`). Preparation times
+out after 15 seconds. An individual store operation times out after 30
+seconds. An uncertain append ends the stream and marks it incomplete.
+No confirmed prefix is resent. Foreground completion waits at most 250 ms
+for the final flush. A confirmed stream publishes its `outputAddress`.
+An unconfirmed stream reports `outputIncomplete` so readers know the
+retained output may be partial. The tool result keeps its own status.
+
+A completion notice goes to the inbox of the frame that started the task. That frame waits before
+it finishes: up to `commandWaitMs` (10 minutes) for a command or MCP call, until the task ends for
+an agent, workflow or question, and not at all for a monitor. If the frame has ended, the
+nearest running ancestor receives the notice, which names who started the task.
+
+Workflow resume follows the structure of the script (`replay-scope.ts`), not the order agents
+finished in. Every `parallel()` thunk and `pipeline()` item is a line of its own. A call that ran
+live makes the rest of its line run live, since later steps may depend on files it changed, but
+not its siblings.
+
+Workflow completion notices include up to 8,000 characters. Larger results
+stay in the workflow journal, where `BackgroundOutput` can read them in
+pages. A journal write failure sets `outputIncomplete` on the task.
+
+`BackgroundManager.outputSource` binds a task to its original file, session
+records or current result. Snapshot cursors and delta cursors use the same
+opaque string protocol. File readers track UTF-8 byte offsets. Record
+readers track the last consumed sequence plus a byte position within the
+next record. Agent readers page through the latest answer by sequence and
+byte offset. A newer answer replaces the preview. Only active viewers
+schedule follow reads. Background command processes write their own logs
+without a pipe to the host. A restored file needs a unique match for the
+original environment. RunCode records survive removal of that environment.
+
 ---
 
-## 3 · ② Capability: the detachable part of the engine
+## 3 · ② Framework capabilities
 
 ### 3.1 The contract
 
 ```ts
 interface Capability {
   name;  tools?;  toolProviders?;  toolFilters?;        // add/remove tools
-  hooks?: Partial<LoopHooks>;                            // participate in the step environment (10 slots)
+  hooks?: Partial<LoopHooks>;                            // participate in the step environment (12 slots)
   injectors?;  policies?;  gates?;                       // injection, permission rules, arbitration
-  provides?: Provision[];                                // per session: { token, create(ctx), dispose? }
+  service?; services?;                                  // named handles
+  openSession?(ctx: SessionContext); closeSession?();   // per session
+  contributions?: readonly RunContributions[];          // ordered groups of run hooks and tools
+  accountUsage?(usage: Usage);                          // each root model call or review, as billed
+  accountTurn?(usage: Usage, completed: boolean);       // each root turn that ended
   start?(ctx: RunContext, signal); stop?(signal);        // per run
 }
 ```
 
-A capability's session-lived state is a **provision**: `Session.open` runs each `create` in order
-and publishes it as the capability's `service`, reachable as `session.service("goal")` and through
-the named accessors; `Session.close` runs `closeSession` in reverse. `openSession` receives the
-whole `SessionContext` (environment, store, events, steer, controls, the memoized log reader, and
-whatever earlier capabilities provided). There is no separate `openSession`/`closeSession`: the
-provision IS the session-tier lifecycle, and one teardown path serves capabilities, the session's
-own objects, and the harness alike (§5.7).
+Framework developers supply a fixed list of capabilities when opening a session.
+`Session.open` restores state and calls `openSession` in order, then publishes services.
+Closing the session unwinds the list in reverse. A failed open rolls back the components
+that already opened. Use `session.service("goal")` or the named accessor to read a service.
 
-The ten `LoopHooks` slots: `beforeRun / beforeStep / afterStep / beforeModelRequest /
-afterModelResponse / prepareToolExecution / authorizeToolExecution / finalizeToolResult /
+Application authors register an `ExtensionDefinition` through the harness. The single
+`ExtensionCapability` manages the active runtimes. Each extension retains its own id,
+state, records, exposed handle and handler deadlines. `attachExtension` and `detachExtension`
+serialize changes with runs so the current run keeps its original registrations.
+
+The twelve `LoopHooks` slots include `beforeRun / beforeInput / beforeStep / afterStep / beforeModelRequest /
+afterModelResponse / prepareToolExecution / reviewToolCall / authorizeToolExecution / finalizeToolResult /
 shouldContinueAfterStop / recoverStepError`. This is **the kernel's only extension surface** —
-permissions, compaction and guardrails all attach through those ten slots, and there is no second
+permissions, compaction and guardrails all attach through those twelve slots, and there is no second
 mechanism.
+
+User-configured [hooks](../packages/agents/HOOKS.md) use these slots. Input hooks see user submissions and child starts. Tool review runs after plan resolution and before authorization. Rewrites re-enter preparation. Hosts opt into HTTP and model handlers separately.
+
+The default bundle installs one user hook engine per session even when it starts empty.
+Each event reads one snapshot. The SDK can replace the session layer with `updateHooks()`.
+The local preset optionally watches trusted settings once per harness. Each session evaluates
+`ConfigChange` against its active hooks and updates only the accepted file's layer. No capability
+is detached or reassembled. Closing the session cancels pending reviews and unsubscribes it.
+Closing the harness stops the file watchers.
 
 ### 3.2 Assembly (`capabilities/assembler.ts`)
 
-At the start of every run, `assembleCapabilities()` composes a set of capabilities into one
-`AssembledCapabilities`:
+Each run assembles the session's capabilities in order. Duplicate names and startup failures
+reject assembly. A failed startup calls `stop` in reverse order, including the component that
+partially started. The default start and stop deadlines are 10 and 5 seconds. A timeout aborts
+the callback's signal. Cleanup errors become diagnostics so later cleanup can still run.
 
-- `start()` times out at 10s and `stop()` at 5s, and **a timeout means an abort signal plus that
-  capability being absent** — none of its contributions are registered (fault isolation). A broken
-  capability costs the run a feature rather than hanging it;
-- duplicate names are skipped and recorded as a diagnostic;
-- each hook is composed with **the semantics of its own slot** (`compose-hooks.ts`): `beforeStep` runs
-  in order and short-circuits on the first block; `authorizeToolExecution` is won by the first
-  non-undefined result; `finalizeToolResult` passes down a chain; `afterStep` and
-  `shouldContinueAfterStop` all run and are OR-ed.
+`compose-hooks.ts` applies each slot's semantics. For instance, `beforeStep` stops at the first
+block, `authorizeToolExecution` takes the first decision, and `finalizeToolResult` chains
+transformations. The handlers of an extension are composed by the same functions. Each user extension
+handles its own setup and handler errors.
 
 > **Why define composition per slot instead of a generic middleware chain**: each slot poses a
 > different question — "should this be blocked" is a short-circuit problem, "how is the result
@@ -208,9 +330,12 @@ signal to design a real middleware mechanism.
 ### 3.4 The kernel knows no capability by name
 
 compaction, background, goal, plan, task, todo, skills, workflow, user-hooks, mcp and plugins are all
-assembled per session. `defaultCapabilities()` (`harness.ts`) is the local host's default list; a
+assembled per session. `defaultCapabilities(ctx)` (`default-capabilities.ts`) is the local host's default list; a
 server does not install the local-only ones. The kernel and the assembler know only interfaces:
-nothing in `loop/` or `capabilities/assembler.ts` mentions one of those names.
+nothing in `loop/`, `conversation/` or `capabilities/assembler.ts` depends on one of them. What a
+tool call runs on (`protocol`, `store`, `llm`, `tool`, `conversation`, `permission`) never imports,
+even as a type, from what is built on it (`loop`, `agent`, `capabilities`, `mcp`, `plugins`,
+`config`); `e2e-layering.ts` checks.
 
 `Session`'s accessors are the one place core does name them, and that is a deliberate trade:
 `session.goal` over `session.requireService("goal")` at ~58 call sites, paid for by this class
@@ -238,22 +363,21 @@ which is why an outer ring is required:
 |---|---|
 | **Another session** | `ExtensionHost.newSession / fork / openSession / listSessions`; the peers spawn factory |
 | **A process-level shared instance** | `HarnessInfrastructure`, what the `infrastructure` hook returns (§5.7); extension services sit beside it by id in `ServiceRegistry` (`extensions/services.ts`) — indirect handles, lease counting, one generation serving only its own |
-| **A per-directory shared instance** | does not exist. Share it with the whole process, or build it per session (§5.7) |
-| **Extension runtime** | `extensionCapability` (`extensions/index.ts`) mounts each extension as its own `detachable` capability, named by its id; `ExtensionRuntime` (`extensions/runtime.ts`) translates between the engine and the extension API — `api` registrations into capability parts, hook slots **one by one** into extension events, each handler under its own budget. Assembly, attach/detach at a run boundary, state and records are the engine's, as for any capability |
+| **Local workspace resources** | The local harness owns the MCP pool and file caches. Session capabilities borrow individual endpoints (§5.7). |
+| **Extension runtime** | `ExtensionCapability` in `extensions/index.ts` manages an ordered set of `ExtensionRuntime` instances. Each translates user registrations to loop hooks and isolates handler failures. |
 | **File loading** | `extensions/loader.ts`: file → import → value → attach; manual approval accounted by mtime |
 | **Model provider registry** | `HarnessOptions.modelManager`: one per harness, edited in place through `harness.modelManager` — `register()` for plain configuration, `models.setProvider()` for a provider built with pi's `createProvider` |
-| **Deployment presets** | `createLocalHarness` in `local.ts`: disk sessions, LocalEnvironment, rolling logs, file-based MCP credentials, disk agent profiles, the cron extension |
+| **Deployment presets** | `createLocalHarness` wires local storage, workspace caches and cron. `createServerHarness` requires an owner and sets up fileless execution, strict isolation and committed publication. |
 
 The comment on `createHarness()` pins down its nature: **"pure composition of core primitives — no new
 engine behavior"**. The harness is not a second engine; it is a composition root.
 
-> **Composition is three hooks, config is data.** `createHarness` takes engine configuration as
-> plain values (model, turn caps, work dir, permission mode) and everything with a lifetime through
-> two hooks — `harness()` returns the process-lived parts, `session(ctx)` returns each session's
-> capabilities. `createLocalHarness` is a preset that
-> turns local conventions into those hooks; a server writes its own preset the same way
-> (`examples/managed-agents`), returning its own parts from `harness()` — which is what
-> the old "one `McpOAuthService` for every session" objection was missing.
+> The presets pass data and hooks to the same engine. `infrastructure` constructs shared
+> dependencies. The harness checks ownership, computes the effective configuration and validates
+> policy before calling `resolveBindings` on create, cold restore or fork. The resolver sees a
+> read-only configuration snapshot and supplies live dependencies. `sessionCapabilities` assembles
+> the session's capabilities. The [managed example](../examples/managed-agents/server.ts)
+> uses the server preset with an explicit environment registry.
 
 ---
 
@@ -273,7 +397,7 @@ interface ExtensionDefinition<TShared, TParams, TServices> {
 There is no second type, no `tier` option and no `getService`: providing is `harness` (once per
 process, its return value registered under `id`), consuming is `uses`, registration happens once
 (the `createHarness({ extensions })` array or `extensionDir`), and per-session variation is
-`createSession({ config: { extensions } })`. There is no tier between the process and a session (§5.7).
+`sessions.create({ config: { extensions } })`. There is no tier between the process and a session (§5.7).
 `session` only ever sees **handles** (`ctx.shared` / `ctx.services`) and never holds an instance —
 which is the precondition for hot replacement.
 
@@ -356,49 +480,100 @@ Two layers:
 
 ### 5.7 Lifetimes: who builds it, how many exist, how long it lives
 
-There are exactly TWO lifetimes, and nothing between them:
+A harness owns the repository, model runtime, logger and the harness half of each extension.
+Each loaded session owns its live bindings and the capabilities it opens. `harness.sessions`
+manages these runtimes and the durable catalog. `sessions.for(ownerKey)` is a lightweight view
+over the same manager. It carries the authenticated identity and requires no teardown.
 
-```
-Process   (one per harness)    HarnessInfrastructure: the repository, logger, model runtime, default
-                               environment, one set of MCP connections, one skill scan, plus the
-                               `harness` half of every extension (by id, in `ServiceRegistry`)
- └ Session (one per session)   everything a capability opens: goal, plan, todo, background, mcp, …
-```
+**Local sharing.** The local preset pools each shareable MCP endpoint by canonical work
+directory, name and configuration. Replacing one endpoint leaves other connections intact.
+The last borrower starts an idle timer, five minutes by default. Explicit session credentials
+and private endpoints stay out of the pool. Bounded instruction and skill caches validate file
+revisions when a new session reads them. A session with its own environment reads through it.
 
-There is no registry to look anything up in. A session is HANDED what it runs on
-(`Session.open(opts)`), a capability is handed the session (`openSession(ctx)`), and a dependency
-that was not handed over is a dependency that does not exist. What used to be a chain of scopes
-resolving a token by walking up tiers is now a plain argument, which is why the preset
-(`local.ts`, `examples/managed-agents/server.ts`) is the one place that decides what a deployment
-is built from.
+**Unloading.** `session.tryUnload()` checks runs, queued work, background tasks and holds
+before starting teardown. The local preset can opt into a sweep with `sessionIdleTimeoutMs`.
+The sweep leaves instances with per-open caller bindings loaded. Local callers restore a
+durable record with `sessions.resume(id)`. A resolver supplies any required live objects
+again. Managed workers open the runtime under a lease and close it before releasing the slot.
 
-**Why no tier in between.** There used to be a workspace tier — one scope per working directory,
-shared by its sessions. It cost a second set of lifetime rules, a second provision kind, a
-reference-counted hold on every open and close, and a whole `workspace` half on every extension;
-and what it bought (one MCP connection set and one skill scan per directory instead of per
-process) did not pay for that. A shared object is now shared by the WHOLE process or built per
-session. A host that genuinely needs per-tenant isolation runs a harness per tenant — which is
-what a server does anyway, since its sessions do not share a filesystem.
+**Session ownership.** `session-manager.ts` keeps one registry per harness. The trusted host,
+owner views and leased workers share its reservations and live handles. A plain resume joins
+an authorized open in progress. A leased worker always needs its own instance. A close before
+commit cancels the open. Once commit starts, it waits for the published instance and closes it.
+`harness-session.ts` owns the run gate, accepted runs and teardown of a single handle.
 
-**What replaced `scope.close()`.** Teardown is explicit and ordered by construction:
-`Session.close` runs each capability's `closeSession` in reverse open order, each under a
-deadline, each failure isolated and logged; an `invariant` capability that fails to open takes the
-ones already opened down before the error leaves; `harness.close` closes every session, then
-unregisters the extension services newest-first, then calls `HarnessInfrastructure.close()` — the one seam
-by which a preset tears down what it opened (its MCP connections, its handles).
+| File in `packages/agents/src` | Decides |
+|---|---|
+| `session-setup.ts` | What an open request means: stored setup, defaults, policy, bindings |
+| `session-assembler.ts` | The open transaction, and undoing it when a step fails |
+| `default-capabilities.ts`, `session-mcp.ts` | The standard bundle, and which MCP connections a session owns, borrows or views |
+| `session-agents.ts` | Which agent a session runs, with its own overrides |
+| `value-extensions.ts`, `extension-sessions.ts` | Services of by-value extensions, and the sessions extensions open |
+| `reshape-barrier.ts` | Holding every session at a run boundary while a shared service is replaced |
 
-The rule for what may sit in the process tier: **it must hold for every session in the process.**
-Anything derived from an ENVIRONMENT only if it is the harness's environment: the local preset
-scans skills through `HarnessInfrastructure.environment`, publishes no shared registry when that is a
-per-session factory, and a session that brings its own environment
-(`createSession({ bindings: { environment } })`) scans through it instead — the catalog the model sees is always the one whose scripts its tools
-can reach. Where MCP servers RUN is a separate axis: stdio servers are spawned by the host process
-(near the user's credentials and devices), remote ones are URLs; neither follows the environment,
-and a session on a remote environment with local connectors is the ordinary shape.
+**Opening and persistence.** `session-assembler.ts` reads the persisted runtime overrides once,
+validates the immutable configuration, resolves bindings and stages settings. The harness wires
+capabilities and listeners before committing. Core Session consumes the preloaded settings and
+log. Attaching to a live session skips assembly. Managed workers open through
+`leaseHost(harness)` (`operon-agents/internal`) and
+supply the agent registry's complete setup on each open. Built-in repositories return ownership
+and title with the handle. Legacy adapters fall back to a separate lookup. In-memory, disk, Postgres and
+Redis stores commit changed settings together. Custom stores without `putSessionSettings` use
+compensating writes if a write fails. Open listeners remain responsible for their external effects.
 
-Run and frame own no lifetime either: `RunState` is a snapshot the runner builds once per run, and
-the loop (`loop/`) never resolves anything — construction happens at open, the hot path reads
-plain fields. Where state OWNED by a frame goes is
+**Cold execution.** Assembly reads each shard from its checkpoint and shares those records with
+the projection and core. Under the same exclusive ownership, the first ordinary run reuses the
+live lifecycle frames. If the main shard has no handoff, the root agent owns the conversation.
+Transfers still require edge and acceptance checks. A standalone Runner acquires execution
+ownership before recovering from storage, even when its caller supplied preloaded history.
+
+**Durable pauses.** The core Session owns the current `interrupt` state while it holds execution
+rights. A new session starts with no pause. Reopening reads the state once alongside the log.
+Local turns reuse it until the session closes. A Managed worker opens a fresh session for each
+lease, and the gateway can enqueue input without loading this state. A standalone Runner checks
+storage after acquiring execution rights because ownership can change between runs.
+Hosts should use `respond` and `cancelInterruption` for a live session. Direct edits to its
+`interrupt` key bypass the run lock and become visible only on reopen.
+
+Every queued prompt checks for a pause under the run lock. A resume also checks the interruption
+ID and revision. The session updates its view after a successful write or delete. If the outcome
+is uncertain it rereads the state. If that read also fails, automatic wake-ups stay blocked until
+the next successful check.
+
+**Disk catalog.** A versioned snapshot plus an append-only index supports cold listing without
+reading the individual session states. Before changing identity, deletion, interruption or usage,
+the store records a pending update. It clears the marker after indexing the committed state.
+A local lock per session ID serializes state changes across processes and project directories.
+Create and fork recheck the ID under this lock, including soft-deleted entries. Recovery
+skips markers owned by active writers and rereads only the affected directories after a crash.
+Open repositories check the catalog file identity and length, fold appended bytes into their
+cached map and reload a replaced snapshot. A missing, outdated or malformed catalog triggers
+a full rebuild. I/O and parsing failures leave the authoritative state intact.
+On open, a healthy catalog with at least 256 operations and at least four operations
+per retained session is folded into one snapshot. Soft-deleted entries remain in the
+snapshot. Appends and snapshot replacement share a local writer lock. Compaction reads
+only the catalog and any pending updates. It runs without a background timer.
+
+On the first append to each shard, the store checks the final JSONL record under
+the append lock. It adds a missing newline to a complete record or truncates an
+incomplete write at the last line boundary before computing checkpoint offsets.
+
+**Cron.** One local harness owns the timer and the durable job registry. Session tools expose
+only jobs targeting their own session. A persistent job reserves a delivery ID before enqueue.
+The cursor advances when the session journal records consumption or discard. After a crash,
+the scheduler requeues an outstanding journal entry with its original ID. A busy target can
+retry on a later tick while other sessions proceed. Forking leaves jobs with the source. Deletion cancels them.
+
+Session teardown calls each component's `closeSession` in reverse order under a deadline.
+`harness.close()` stops admission on all live handles before waiting for any one of them.
+In-flight opens finish or roll back with their run gates held. Once the sessions have closed,
+the harness unregisters extension services newest first and calls `HarnessInfrastructure.close()`.
+
+Run and frame own no lifetime either: `RunState` is a plain object per agent (what
+the whole run shares sits in `RunState.run`, built once), and the loop (`loop/`) never resolves
+anything — construction happens at open, the hot path reads plain fields. Where state OWNED by a
+frame goes is
 [State and Lifetime](./state-and-lifetime.md): a lifetime decides when an object is destroyed, an
 identity (`address`, `turnId`) decides whose data it is, and the test for which mechanism applies
 is whether the thing has a `close()`.
@@ -441,8 +616,40 @@ Three parts, with hard boundaries between them:
 | Part | Responsibility | Key properties |
 |---|---|---|
 | `SessionService` | The API surface, shaped after Claude Managed Agents: session resources and the events sent to and emitted by them. **It never touches the framework**: creating a session writes a managed record, sending events persists them in the managed inbox, reading history reads the managed event log. It opens no sessions, writes nothing into a runtime journal, and holds no reference to a worker — not even in one process | Stateless and horizontally scalable; the gateway in front is an ordinary reverse proxy needing no owner affinity; **there is no `open()`** — otherwise every read could wake a billable sandbox |
-| `SessionWorker` | The execution half: claims sessions from the work table, holds the lease, **pulls** the session's pending events while the agent runs (every `inputPollIntervalMs`) and hands them to the Harness through its public interface — `steerTo` for a message, `cancel` for an interrupt, `respond` for a confirmation. The first claim creates the runtime session; later ones reopen it. Output is translated to managed events at this boundary, recorded under the lease, then broadcast | **"Processed" means the message is in the conversation** (`message.appended` carrying its id), not that it was pulled: a worker that dies holding it leaves it pending. One that dies after the conversation took it is recognised in the transcript by the next holder and not delivered twice; an unfinished turn is continued. **Failures are observable**: inside a turn as `session.error` + `session.status_idle`; outside one (environment, sandbox) as `session.error`, with the input still pending; a lapsed lease reads `rescheduling` and the next claim tells watchers the turn stopped |
-| `SessionWork` (the work table, `Memory` / `Pg`) plus metadata and the broadcaster | **The inbox, the history and the lock in one place**: `append` persists sent events and wakes the session in one statement; `claim` takes a woken or abandoned row with `FOR UPDATE SKIP LOCKED`, and holding it is holding the lease (with a fencing token that every holder write — acknowledge, record output — is checked against). A holder clears the wake before its last look, so an event that lands while it is releasing wakes the row for the next claim | No dispatcher, no Kafka, no LISTEN/NOTIFY, no push to a worker. Steady-state load: zero queries for an idle session; one indexed read per poll interval plus a renew every 2s for a running one; one indexed empty query per worker per second. `authorize` is **required** |
+| `SessionWorker` | Claims a session, opens it under its lease and pulls ordered input. A free slot immediately triggers another claim. | A replacement worker replays missing committed output from the runtime journal. The final idle broadcast follows release. |
+| `SessionWork` (memory, PostgreSQL or MySQL) | Stores the inbox, managed history, projection position and execution state. Claims advance a fencing token. | A keyed batch, its delivery receipt and its wake commit together. Termination seals the queue under the lease. Status queries read execution state directly. |
+
+Consumption fixes the input's outcome and position in history. A processed input keeps
+that position across retries. Once the runtime accepts a prompt, its turn includes model
+resolution and context setup. A setup failure therefore ends that turn before another
+prompt can reuse the session. The worker publishes the settled result on lease release
+or at the turn boundary for a resident session.
+
+The worker claims, and each claim runs one `session-execution.ts` under its lease. Its parts, in
+`managed-agents/src/server`:
+
+| File | Decides |
+|---|---|
+| `session-worker.ts`, `work-repair.ts` | When to claim, and redelivering what a dead holder left undone |
+| `session-execution.ts` | Whether a claimed session has anything to run, and what follows once it is drained |
+| `session-opener.ts` | Its environment and agent, and what a multi-tenant worker refuses |
+| `session-driver.ts` | The loop: read, act, wait, and when this holder may let go |
+| `inbox-reader.ts`, `input-handler.ts`, `input-ledger.ts` | Which inputs are next, what each kind does, and which are already dealt with |
+| `turn-output.ts` | What clients are told, and how the last turn ended |
+| `child-sessions.ts` | How a child's result or question reaches the session waiting for it |
+
+During takeover, `recovery.ts` reconstructs the unpublished journal suffix through the same
+translator and acknowledgement queue. The driver returns the execution result, and the execution
+finishes child routing and closes the handle.
+`worker-lease.ts` flushes ordered output, then releases the lease with that result or reschedules
+the work. A reschedule is a `failure`, which counts and backs off, or a `handoff` from a stopping
+worker, which does neither. A lease that lapsed counts as a failure when it is claimed. At
+`maxAttempts` in a row the execution fails the pending inputs without opening the session. Only the driver distinguishes a child wait from a human or MCP input request.
+
+Deployment and tenancy are independent. SQL workers default to distributed execution and
+check for a shared session catalog and fenced runtime repository before claiming work. PostgreSQL and Redis
+compare the current writer token at mutation time. The [Managed Agents guide](../packages/managed-agents/README.md#worker-deployment)
+covers single-process deployments and adapter requirements.
 
 Writing and observing are separated at the protocol level: `events.send()` returns the accepted
 events with `processed_at: null` (they are durable at that moment); `events.stream()` is live-only
@@ -463,23 +670,17 @@ own message coming back processed, so it is never ended early by the turn that w
 
 ### 6.3 What follows the environment, and what stays with the host
 
-A host that runs its sessions in a sandbox writes `new Harness({ environment: workspace.environment })`:
-the harness is a process here, the environment is a handle to somewhere else. Capabilities then split
-themselves along one line — whether they reach the world through `Environment` or through the host
-process — and the split is worth stating, because it is invisible in the capability list.
+A host passes a sandbox through `bindings.environment` on each open. The server preset
+otherwise uses `NullEnvironment`. Each capability chooses how it reaches the outside world.
 
 | | Where it runs | Why |
 |---|---|---|
-| Built-in tools, `background`, `user-hooks`, the skill scan | **Follow the environment** | All of them reach the world through `Environment` (`environment.run`, `environment.readBytes`), so pointing the environment at a sandbox moves them with it, with no capability aware that anything changed |
+| Built-in tools, `background`, command hooks, the skill scan | **Follow the environment** | All of them reach the world through `Environment` (`environment.run`, `environment.readBytes`), so pointing the environment at a sandbox moves them with it, with no capability aware that anything changed |
 | **MCP connections** | **Stay with the host** | `mcp/server.ts` does not mention `Environment` at all. An http server is a network call from the harness process; an stdio server is a **child process of it**. Neither follows the session's environment |
 | `todo`, `plan`, `goal`, `task`, `compaction` | Either — it makes no difference | Pure state over the session store; nothing touches the world |
 
-That MCP stays host-side is the **right default, not an oversight**. Most MCP servers are API
-clients (Linear, Notion, GitHub), and for those, host-side is where they belong: credentials never
-enter the sandbox, `McpOAuthService` and its swappable credential store keep working, and
-`HarnessInfrastructure.mcpServers` reuses one set of connections across every session of the process. Servers
-that genuinely need the workspace's files — filesystem, shell — are the case MCP is the wrong tool
-for; the built-in tools already run there.
+Locally the harness can reuse MCP connections in the same project. On a server a session
+typically connects to an HTTP gateway, with credentials supplied per owner on each connection.
 
 **Therefore stdio is a local-host transport.** It is fine, and normal, on a laptop or a
 single-tenant self-deployment. On a server host it is four separate problems: the child process
@@ -487,10 +688,10 @@ does not follow the environment into the sandbox, so it reads the *host's* disk 
 workspace; `HarnessInfrastructure.mcpServers`'s "one set of connections per process" stops holding across
 replicas and rolling restarts; a crashing `npx`-launched server takes down a process carrying every
 tenant's sessions; and stdio secrets travel in `config.env`, which has no tenant boundary. A server
-host therefore states its transports once, where it assembles capabilities:
+host therefore states its transports once, in the harness policy:
 
 ```ts
-defaultCapabilities({ ..., allowedMcpTransports: ["http"] })
+createHarness({ ..., config: { policy: { allowedMcpTransports: ["http"] } } })
 ```
 
 `createMcpServers` refuses anything else **while the set is being built** — not where the transport
@@ -500,9 +701,8 @@ not be able to miss, so `McpTransportNotPermittedError` names the offending serv
 controller exists. A server switched off with `enabled: false` is exempt: it spawns nothing, and
 that is how one config file serves both a laptop and a server.
 
-Stating it is the host's call rather than the kernel's, which is Invariant 7 again — the same shape
-as cron being local-only. And the default matters: `transport` defaults to `"stdio"`, so a server
-host that states nothing will spawn a process for a config that merely forgot the field.
+The server preset enforces the HTTP-only policy on every open. On a custom deployment
+the host must choose the transports it allows. The default MCP transport is `"stdio"`.
 
 > **The path not taken**: making stdio follow the environment (running the child *inside* the sandbox)
 > needs a stdin handle on `Environment`, which was deliberately not built. stdio MCP does not get
@@ -518,9 +718,9 @@ host that states nothing will spawn a process for a config that merely forgot th
 ① Runner.run → acquireSession → withRunLock (single owner)
 ① Runner.execute → beginRun → ② assembleCapabilities (10s start timeout, absence isolated)
 ① context = liveContext ?? replayContext (⑥ SessionStore cold replay)
-① Engine.run ─ turn loop: drainFollowUps → injectAtTurnBoundary (② injectors) → buildRunTools (② tools ∪ ④ registerTool, ② toolFilters)
-①   runTurn ─ step loop: drainSteering (④ peers / ④ cron arriving over SteerBus)
-①     executeStep: ② compaction.beforeStep → ⑥ ChatModel streaming → event decomposition → guardrail
+① AgentRun ─ turn loop: drainFollowUps → injectAtTurnBoundary (② injectors) → buildRunTools (② tools ∪ ④ registerTool, ② toolFilters)
+①   AgentTurn ─ step loop: drainSteering (④ peers / ④ cron arriving over SteerBus)
+①     AgentStep: ② compaction.beforeStep → ⑥ ChatModel streaming → event decomposition → guardrail
 ①       runCalls: prepare (②/④ rewrite) → ① authorize (the single point of enforcement) → ToolScheduler orders by resource conflict → ⑥ Environment.run
 ①         approval required and no answerer present → pauseRun persists (⑥ Store) → returns interrupted; otherwise continue
 ①   settleRun: flush the shard, ② stop (5s timeout)
@@ -539,7 +739,7 @@ provides.
 
 | Requirement | Lands in | Example |
 |---|---|---|
-| A safety/correctness invariant (permissions, compaction, single owner) | ① kernel / ② capability | permission, compaction, SessionLock |
+| A safety/correctness invariant (permissions, compaction, single owner) | ① kernel / ② capability | permission, compaction, `withRunLock` |
 | Changes run semantics, needs the compaction gate / a toolFilter / a session-lived `provides` service | ② capability | background, skills, mcp |
 | An object with a lifetime — shared by the process or owned by one session | the matching tier (§5.7): `infrastructure` / `sessionCapabilities`, or an extension's `harness` half | repository, MCP connections, a session's goal store |
 | Tools, injection, commands, notifications, telemetry, shared resources, external integrations | ④ extension | cron, peers, browser |
@@ -558,7 +758,7 @@ are not migrated — the criterion is applied only to new ones.
 | Decision | Why | Bought | Cost (recorded openly) |
 |---|---|---|---|
 | One kernel plus two host profiles, not two frameworks | None of the five things that diverge is the agent loop | 80% of the logic written once; the option of flipping priorities on the same kernel | Host requirements seep into kernel contracts (the store's whole-session sequence semantics is one instance — the cost is isolated, the contract complexity remains) |
-| A stateless Engine with state flowing through parameters | Only a frame that is a value can be made concurrent, derived and serialized | Sub-agents, usage, the interruption tree and workflows share one frame semantics | The five-layer path has a higher cognitive bar than a single-loop design |
+| One object per running agent (`AgentRun` over its own `RunState`) | Only a frame that is a value can be made concurrent, derived and serialized | Sub-agents, usage, the interruption tree and workflows share one frame semantics | The five-layer path has a higher cognitive bar than a single-loop design |
 | The three seams are interfaces; implementations live in outer rings | The difference between local and sandbox, disk and pg, does not belong in the loop | Four store backends on one contract; a replaceable Environment; `Invariant 7`, no mode | The interface must stay honest to the weakest backend (`exitCode: undefined`; mtime absence falls back to content comparison) |
 | A session-level permission singleton with a single enforcement point | When concurrent frames share a manager, the current frame's data must be closure-bound | Auditing has one landing point; the invariant can only tighten inward | — |
 | Durable interruption; absence of an answerer makes it durable | Processes die, and approvals and `suspend` must cross them | Kill the process, resume the next day | The store contract, the interruption tree and frame serialization must all land together |
@@ -581,7 +781,7 @@ are not migrated — the criterion is applied only to new ones.
 1. The split between kernel and host is real — the package structure delivers it rather than merely
    claiming it, and server capability is a neutral seam rather than an implementation grown around one
    particular cloud.
-2. Five converged layers with a stateless Engine, so a frame is a value and nothing maintains shadow
+2. Five converged layers with one `AgentRun` per agent, so a frame is a value and nothing maintains shadow
    state.
 3. Durable interruption: approval and `suspend` survive the death of the process, which requires the
    store contract, the interruption tree and frame serialization to be in place simultaneously.
@@ -605,11 +805,11 @@ to serve multiple hosts, while so far only one host has truly exercised it.
 
 | To understand | Read first | Then the code |
 |---|---|---|
-| How one prompt runs to completion | §2.1 and §7 of this document | `agent/runner.ts` → `loop/run-turn.ts` → `loop/turn-step.ts` → `loop/tool-call.ts` |
+| How one prompt runs to completion | §2.1 and §7 of this document | `agent/runner.ts` → `loop/agent-run.ts` → `loop/agent-turn.ts` → `loop/agent-step.ts` → `tool/execution/tool-call.ts` |
 | How a capability is composed into the loop | §3 of this document | `capabilities/capability.ts`, `assembler.ts`, `agent/compose-hooks.ts` |
-| What the harness has, and why | §4 of this document | `packages/agents/src/harness.ts`, `local.ts` |
+| What the harness has, and why | §4 and §5.7 of this document | `packages/agents/src/harness.ts`, `session-manager.ts`, `session-assembler.ts`, `harness-session.ts` |
 | Writing an extension | §5 of this document | `extensions/types.ts`, `examples/extension-template`, `examples/peers-extension` |
 | Hot replacement and the barrier | §5.5 of this document | `extensions/services.ts`, `extensions/manager.ts`, `extensions/loader.ts` |
-| How a server is assembled | §6.2 of this document | `managed-agents/src/server/{session-service,session-worker}.ts`, `examples/managed-agents` |
+| How a server is assembled | §6.2 of this document | `managed-agents/src/server/{session-service,session-worker,session-execution,session-driver,recovery,worker-lease}.ts`, `examples/managed-agents` |
 | Replacing the execution substrate | `examples/README.md` | `tool/environment.ts`, `packages/sandbox`, `packages/os-sandbox` |
 | Events and UI state | §2.3 of this document | `events/projection.ts`, `events/publisher.ts` |

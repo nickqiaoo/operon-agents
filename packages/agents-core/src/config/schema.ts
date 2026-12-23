@@ -1,13 +1,13 @@
 import { z } from "zod";
+import { CACHE_RETENTIONS, THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
+import { isHostOption, isModelApi } from "../llm/api-options.ts";
+import type { ModelSettings } from "../llm/model.ts";
+import { HookDefConfigSchema } from "../capabilities/user-hooks/schema.ts";
+import { parseHooksDocument } from "../plugins/hooks.ts";
+import { PermissionRuleConfigSchema } from "../permission/rule-schema.ts";
 
-export const PermissionRuleScopeSchema = z.enum(["turn-override", "session-runtime", "project", "user"]);
-
-export const PermissionRuleConfigSchema = z.object({
-  decision: z.enum(["allow", "deny", "ask"]),
-  scope: PermissionRuleScopeSchema,
-  pattern: z.string(),
-  reason: z.string().optional(),
-});
+export { PermissionRuleConfigSchema, PermissionRuleScopeSchema } from "../permission/rule-schema.ts";
+export type { PermissionRuleConfig, PermissionRuleScope } from "../permission/rule-schema.ts";
 
 // `auto`-mode judge tuning: the classifier's rule sections (each one, when set, replaces the
 // built-in list — a `"$defaults"` entry splices the built-in list back in), plus which classifier
@@ -40,6 +40,36 @@ export const ThinkingConfigSchema = z.object({
   effort: z.enum(["low", "medium", "high"]).optional(),
 });
 
+const sharedGenerationFields = {
+  temperature: z.number().optional(),
+  maxTokens: z.number().int().positive().optional(),
+  samplingParams: z.record(z.string(), z.unknown()).optional(),
+  cacheRetention: z.enum(CACHE_RETENTIONS).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  disableContinuation: z.boolean().optional(),
+};
+
+/** Keep credentials, callbacks and transport overrides out of saved sessions and project
+ * files. New API-specific fields pass through without duplicating pi's provider types. */
+const nativeSettings = z.looseObject(sharedGenerationFields).superRefine((fields, ctx) => {
+  for (const key of Object.keys(fields)) {
+    if (isHostOption(key)) ctx.addIssue({ code: "custom", path: [key], message: "This option is host-managed" });
+  }
+});
+
+export const ModelSettingsSchema: z.ZodType<ModelSettings> = z.strictObject({
+  ...sharedGenerationFields,
+  reasoning: z.enum(THINKING_LEVELS).optional(),
+  thinkingBudgets: z.strictObject({
+    minimal: z.number().int().nonnegative().optional(),
+    low: z.number().int().nonnegative().optional(),
+    medium: z.number().int().nonnegative().optional(),
+    high: z.number().int().nonnegative().optional(),
+  }).optional(),
+  toolChoice: z.enum(["auto", "none"]).optional(),
+  providerOptions: z.record(z.string().refine(isModelApi, "Expected a pi chat API id"), nativeSettings).optional(),
+});
+
 // A pre-registered OAuth client for an MCP server (Codex `.mcp.json` `oauth` block). When set, the
 // login flow uses this client instead of dynamic client registration — for providers that don't
 // support DCR (GitHub, Slack) and publish a public client for local agents.
@@ -61,6 +91,7 @@ const MCP_SNAKE_CASE_KEYS: Readonly<Record<string, string>> = {
   blocked_tools: "blockedTools",
   startup_timeout_ms: "startupTimeoutMs",
   tool_timeout_ms: "toolTimeoutMs",
+  auto_background_ms: "autoBackgroundMs",
 };
 const MCP_OAUTH_SNAKE_CASE_KEYS: Readonly<Record<string, string>> = {
   client_id: "clientId",
@@ -111,6 +142,8 @@ const McpServerConfigObjectSchema = z.object({
   enabled: z.boolean().optional(),
   startupTimeoutMs: z.number().int().min(1).optional(),
   toolTimeoutMs: z.number().int().min(1).optional(),
+  protocol: z.enum(["auto", "legacy", "2026-07-28"]).optional(),
+  autoBackgroundMs: z.number().int().positive().optional(),
   bearerTokenEnvVar: z.string().min(1).optional(),
   keepAliveIntervalMs: z.number().int().min(1).optional(),
   keepAliveTimeoutMs: z.number().int().min(1).optional(),
@@ -133,14 +166,16 @@ const McpServerConfigObjectSchema = z.object({
 
 export const McpServerConfigSchema = z.preprocess(normalizeMcpServerKeys, McpServerConfigObjectSchema);
 
-export const HookDefConfigSchema = z.object({
-  event: z.string(),
-  matcher: z.string().optional(),
-  command: z.string(),
-  timeout: z.number().int().positive().optional(),
-  /** Multi-environment sessions: fire only for tool calls in these environments. */
-  environments: z.array(z.string()).optional(),
-});
+export { HookDefConfigSchema };
+
+export const HooksConfigSchema = z.preprocess((value, ctx) => {
+  if (typeof value !== "object" || !value || Array.isArray(value)) return value;
+  const parsed = parseHooksDocument(value);
+  for (const diagnostic of parsed.diagnostics) {
+    if (diagnostic.severity !== "info") ctx.addIssue({ code: "custom", message: diagnostic.message });
+  }
+  return parsed.hooks;
+}, z.array(HookDefConfigSchema));
 
 export const PluginRefSchema = z.object({
   source: z.enum(["local-path", "zip-url", "github"]),
@@ -167,6 +202,8 @@ export const SubagentsConfigSchema = z.union([
  * Lives on the harness (`HarnessConfig.policy`), never on a session.
  */
 export const SessionPolicySchema = z.strictObject({
+  /** Require a non-empty owner at creation, restore and fork. Enabled by the server preset. */
+  requireOwnerKey: z.boolean().optional(),
   /** Every session is one tenant's among many: nothing process-shared reaches it, MCP over http only,
    *  and it must bring its own environment. */
   strictIsolation: z.boolean().optional(),
@@ -178,7 +215,7 @@ export const SessionPolicySchema = z.strictObject({
     .strictObject({
       /** Modes a session may run in. A mode outside the list is refused, never downgraded. */
       allowedModes: z.array(z.enum(["manual", "workspace", "yolo", "auto"])).optional(),
-      /** Rules in force for every session, appended after the session's own. */
+      /** Host deny and ask apply even in yolo mode and after a session grant. */
       rules: z.array(PermissionRuleConfigSchema).optional(),
     })
     .optional(),
@@ -187,6 +224,7 @@ export const SessionPolicySchema = z.strictObject({
 export const AgentFrameworkConfigSchema = z.object({
   /** Default model for sessions that name none: a `provider/model` id. */
   model: z.string().min(1).optional(),
+  modelSettings: ModelSettingsSchema.optional(),
   /** Name of a registered agent sessions run by default. */
   agent: z.string().min(1).optional(),
   /** Names of the registered tools the default agent may draw on by default (see `SessionConfig.tools`). */
@@ -206,7 +244,7 @@ export const AgentFrameworkConfigSchema = z.object({
   loopControl: LoopControlSchema.default({}),
   thinking: ThinkingConfigSchema.optional(),
   mcpServers: z.record(z.string(), McpServerConfigSchema).default({}),
-  hooks: z.array(HookDefConfigSchema).default([]),
+  hooks: HooksConfigSchema.default([]),
   plugins: z.array(PluginRefSchema).default([]),
   // Plugin marketplace registries (https/file URLs or local paths) to browse for installable
   // plugins. The framework provides the loader; the product/UI chooses the registries.
@@ -214,8 +252,6 @@ export const AgentFrameworkConfigSchema = z.object({
   flags: z.record(z.string(), z.boolean()).default({}),
 });
 
-export type PermissionRuleScope = z.infer<typeof PermissionRuleScopeSchema>;
-export type PermissionRuleConfig = z.infer<typeof PermissionRuleConfigSchema>;
 export type PermissionConfig = z.infer<typeof PermissionConfigSchema>;
 export type LoopControl = z.infer<typeof LoopControlSchema>;
 export type ThinkingConfig = z.infer<typeof ThinkingConfigSchema>;

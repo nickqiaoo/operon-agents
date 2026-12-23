@@ -1,8 +1,10 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
-import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { followTask } from "./follow-task.ts";
+import type { Client, Transport } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import type { OAuthClientProvider } from "@modelcontextprotocol/client";
+import { createAgentClient } from "./sdk-client.ts";
+import type { McpClient, McpToolPage } from "./client.ts";
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import type {
@@ -17,32 +19,7 @@ import type {
   UnexpectedCloseReason,
 } from "./types.ts";
 
-const CLIENT_INFO = { name: "operon", version: "0.0.0" };
-
 const STDERR_BUFFER_CAPACITY = 4 * 1024;
-
-interface CallToolParams {
-  name: string;
-  arguments?: Record<string, unknown>;
-  _meta?: Record<string, unknown>;
-}
-
-interface SdkClient {
-  connect(transport: unknown): Promise<void>;
-  close(): Promise<void>;
-  ping(options?: { signal?: AbortSignal; timeout?: number }): Promise<unknown>;
-  listTools(): Promise<{ tools: MCPTool[] }>;
-  callTool(
-    params: CallToolParams,
-    resultSchema?: unknown,
-    options?: { signal?: AbortSignal; timeout?: number },
-  ): Promise<MCPToolResult>;
-  listResources(params?: { cursor?: string }): Promise<MCPListResourcesResult>;
-  readResource(params: { uri: string }): Promise<MCPReadResourceResult>;
-  setRequestHandler(schema: typeof ListRootsRequestSchema, handler: () => McpRootsResult): void;
-  onclose?: (() => void) | undefined;
-  onerror?: ((error: Error) => void) | undefined;
-}
 
 interface McpRootsResult {
   roots: { uri: string; name?: string }[];
@@ -61,8 +38,10 @@ function rootsResult(roots: readonly string[]): McpRootsResult {
 
 interface SdkTransportConfig {
   readonly name: string;
-  readonly makeSdkTransport: () => unknown;
+  readonly makeSdkTransport: () => Transport;
   readonly toolTimeoutMs?: number;
+  readonly protocol?: "auto" | "legacy" | "2026-07-28";
+  readonly webhook?: { url: string; secretProvider?: () => string };
   readonly captureStderr: boolean;
   readonly isTerminalError?: (error: Error) => boolean;
   /** Absolute directories answered to `roots/list`. Omitted: the client declares no `roots` capability. */
@@ -73,7 +52,14 @@ class SdkMcpTransport implements MCPTransport {
   readonly name: string;
   private readonly cfg: SdkTransportConfig;
 
-  private client: SdkClient | undefined;
+  private client: Client | undefined;
+  clientView?: McpClient;
+  private readonly changes = new Set<() => void>();
+
+  onToolsChanged(listener: () => void): () => void {
+    this.changes.add(listener);
+    return () => this.changes.delete(listener);
+  }
   private readonly stderrBuffer = new BoundedTail(STDERR_BUFFER_CAPACITY);
   private started = false;
   private closed = false;
@@ -101,11 +87,9 @@ class SdkMcpTransport implements MCPTransport {
     const sdkTransport = this.cfg.makeSdkTransport();
     if (this.cfg.captureStderr) this.attachStderr(sdkTransport);
 
-    const roots = this.cfg.roots;
-    // The roots are fixed for the transport's lifetime, so `listChanged` is never sent.
-    const capabilities = roots !== undefined ? { roots: { listChanged: false } } : {};
-    const client = new Client(CLIENT_INFO, { capabilities }) as unknown as SdkClient;
-    if (roots !== undefined) client.setRequestHandler(ListRootsRequestSchema, () => rootsResult(roots));
+    const { client, connected } = createAgentClient({
+      ...this.cfg, roots: this.cfg.roots && rootsResult(this.cfg.roots).roots,
+    }, () => { for (const listener of this.changes) listener(); });
     this.client = client;
     // Hooks BEFORE the handshake so an onclose firing between handshake completion and our
     // wiring is never lost; the hooks themselves gate on `ready`.
@@ -120,6 +104,7 @@ class SdkMcpTransport implements MCPTransport {
       await this.closeStarted();
       throw new Error(`MCP transport "${this.name}" was closed during startup.`);
     }
+    this.clientView = connected();
     this.ready = true;
   }
 
@@ -129,12 +114,18 @@ class SdkMcpTransport implements MCPTransport {
     await this.closeStarted();
   }
 
+  async listToolPage(): Promise<McpToolPage> {
+    const result = await this.requireClient().listTools(undefined, { cacheMode: "refresh" });
+    return { tools: result.tools, ttlMs: typeof result.ttlMs === "number" ? result.ttlMs : undefined, cacheScope: result.cacheScope === "private" || result.cacheScope === "public" ? result.cacheScope : undefined };
+  }
+
   async listTools(): Promise<readonly MCPTool[]> {
     const res = await this.requireClient().listTools();
     return res.tools;
   }
 
   async ping(options?: MCPPingOptions): Promise<void> {
+    if (this.requireClient().getProtocolEra() === "modern") return;
     await this.requireClient().ping(buildRequestOptions(options?.timeoutMs, options?.signal));
   }
 
@@ -143,17 +134,12 @@ class SdkMcpTransport implements MCPTransport {
     args: Record<string, unknown> | null,
     options?: MCPCallToolOptions,
   ): Promise<MCPToolResult> {
-    // `arguments` and `_meta` are `.optional()` in the MCP schemas, which rejects an explicit
-    // `null`. Sending one makes the server fail JSON-RPC validation (-32700 parse error) before
-    // the tool ever runs, so omit the keys entirely instead.
-    const params: CallToolParams = { name: toolName };
-    if (args !== null) params.arguments = args;
-    if (options?.meta != null) params._meta = options.meta;
-    return this.requireClient().callTool(
-      params,
-      undefined,
-      buildRequestOptions(this.cfg.toolTimeoutMs, options?.signal),
-    );
+    const view = this.clientView;
+    if (!view) throw new Error("MCP client is disconnected");
+    const result = await view.tools.call(toolName, args, options);
+    if (result.type === "complete") return result.result;
+    if (result.type === "input_required") throw new Error("This MCP call requires an input handler");
+    return followTask(() => view, result.task, options?.signal);
   }
 
   async listResources(params?: { cursor?: string }): Promise<MCPListResourcesResult> {
@@ -177,7 +163,7 @@ class SdkMcpTransport implements MCPTransport {
     return this.stderrBuffer.snapshot();
   }
 
-  private requireClient(): SdkClient {
+  private requireClient(): Client {
     if (!this.client) throw new Error(`MCP transport "${this.name}" is not connected.`);
     return this.client;
   }
@@ -187,6 +173,7 @@ class SdkMcpTransport implements MCPTransport {
     this.started = false;
     const c = this.client;
     this.client = undefined;
+    this.clientView = undefined;
     await c?.close();
   }
 
@@ -199,7 +186,7 @@ class SdkMcpTransport implements MCPTransport {
     });
   }
 
-  private installHooks(client: SdkClient): void {
+  private installHooks(client: Client): void {
     if (this.hooksInstalled) return;
     this.hooksInstalled = true;
     client.onclose = () => {
@@ -261,13 +248,15 @@ export interface MCPStdioConfig {
   readonly env?: Record<string, string>;
   readonly cwd?: string;
   readonly toolTimeoutMs?: number;
+  readonly protocol?: "auto" | "legacy" | "2026-07-28";
+  readonly webhook?: { url: string; secretProvider?: () => string };
   /** Absolute directories the server may treat as the workspace (MCP `roots`). */
   readonly roots?: readonly string[];
 }
 
 export function mcpStdioTransport(config: MCPStdioConfig): MCPTransport {
   return new SdkMcpTransport({
-    name: config.name,
+    name: config.name, protocol: config.protocol, webhook: config.webhook,
     captureStderr: true,
     ...(config.roots !== undefined ? { roots: config.roots } : {}),
     ...(config.toolTimeoutMs !== undefined ? { toolTimeoutMs: config.toolTimeoutMs } : {}),
@@ -297,6 +286,8 @@ export interface MCPHttpConfig {
   readonly headers?: Record<string, string>;
   readonly bearerTokenEnvVar?: string;
   readonly toolTimeoutMs?: number;
+  readonly protocol?: "auto" | "legacy" | "2026-07-28";
+  readonly webhook?: { url: string; secretProvider?: () => string };
   readonly oauthProvider?: OAuthClientProvider;
   readonly envLookup?: (name: string) => string | undefined;
   /** Absolute directories the server may treat as the workspace (MCP `roots`). */
@@ -307,7 +298,7 @@ export function mcpStreamableHttpTransport(config: MCPHttpConfig): MCPTransport 
   const envLookup = config.envLookup ?? ((name) => process.env[name]);
   const headers = buildMcpHttpHeaders(config, envLookup);
   return new SdkMcpTransport({
-    name: config.name,
+    name: config.name, protocol: config.protocol, webhook: config.webhook,
     captureStderr: false,
     isTerminalError: isTerminalTransportError,
     ...(config.roots !== undefined ? { roots: config.roots } : {}),

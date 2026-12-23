@@ -19,7 +19,6 @@ import {
   type Message,
   readAudit,
 } from "../index.ts";
-import { runTurn } from "../internal.ts";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -137,26 +136,21 @@ async function testRecoveryCap(environment: LocalEnvironment): Promise<void> {
   const model = faux.getChatModel()!;
 
   const attempts: number[] = [];
-  const result = await runTurn({
-    turnId: "t1",
-    signal: new AbortController().signal,
-    model,
-    environment,
-    context: new ConversationContext({
-      history: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }],
-    }),
+  const runner = testRunner({ environment, capabilities: [{
+    name: "claimant",
     hooks: {
       recoverStepError: async (ctx) => {
         attempts.push(ctx.attempt);
         return { recovered: true };
       },
     },
-  });
+  }] });
+  const result = await runner.run(defineAgent({ name: "main", model, instructions: "x" }), "hi");
   faux.unregister();
 
   check("cap: exactly two recovery attempts", attempts.length === 2 && attempts[0] === 1 && attempts[1] === 2);
-  check("cap: turn settles as error after the cap", result.stopReason === "error");
-  check("cap: recovered re-runs never consumed the step budget", result.steps === 1);
+  check("cap: turn settles as error after the cap", result.status === "error");
+  check("cap: recovered re-runs never consumed the step budget", result.executionUsage?.steps === 1);
 }
 
 /** The compaction claimant only answers for context overflow. */

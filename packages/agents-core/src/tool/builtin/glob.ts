@@ -1,15 +1,24 @@
-import { normalize, posix, win32 } from "node:path";
+import { posix, win32 } from "node:path";
 import { z } from "zod";
-import { isAbortError } from "../../loop/errors.ts";
+import { isAbortError } from "../../conversation/errors.ts";
 import { ToolAccesses } from "../access.ts";
 import { defineTool } from "../define.ts";
+import { isWithinDirectory, type PathClass } from "../policies/path-access.ts";
 import { resolveRgCommand, rgUnavailableMessage } from "../support/rg-locator.ts";
-import { runRipgrep, stillRunningNote, type RipgrepRunOutcome, type RipgrepRunResult } from "../support/ripgrep-run.ts";
+import {
+  formatRipgrepError,
+  relativizeIfUnder,
+  ripgrepFailure,
+  ripgrepRanOutOfThreads,
+  runRipgrep,
+  splitRgLines,
+  stillRunningNote,
+  type RipgrepRunOutcome,
+} from "../support/ripgrep-run.ts";
 import { globApproval, resolveToolPath, SEARCH_ACCESS_POLICY } from "../support/tool-path.ts";
 import type { Environment } from "../environment.ts";
 import type { ToolResult } from "../types.ts";
 
-type PathClass = "posix" | "win32";
 
 const GlobInput = z.object({
   pattern: z.string().describe("Glob pattern to match files."),
@@ -91,13 +100,13 @@ async function execute(args: GlobInput, root: string, environment: Environment, 
   // buildRgArgs. Everything downstream therefore sees paths like `./src/a.ts`.
   const runOptions = { timeoutMs: DEFAULT_TIMEOUT_MS, maxOutputBytes: MAX_OUTPUT_BYTES, cwd: root };
   let outcome = await runRipgrep(environment, buildRgArgs(rgCommand, pattern), signal, runOptions);
-  const earlyExit = mapNonResult(outcome);
+  const earlyExit = ripgrepFailure("Glob", outcome);
   if (earlyExit) return earlyExit;
   let runResult = (outcome as Extract<RipgrepRunOutcome, { kind: "result" }>).result;
 
-  if (shouldRetryEagain(runResult)) {
+  if (ripgrepRanOutOfThreads(runResult)) {
     outcome = await runRipgrep(environment, buildRgArgs(rgCommand, pattern, true), signal, runOptions);
-    const retryExit = mapNonResult(outcome);
+    const retryExit = ripgrepFailure("Glob", outcome);
     if (retryExit) return retryExit;
     runResult = (outcome as Extract<RipgrepRunOutcome, { kind: "result" }>).result;
   }
@@ -108,11 +117,11 @@ async function execute(args: GlobInput, root: string, environment: Environment, 
   // failure — it means the run was cut short (timeout kill, or a backend that cannot
   // confirm completion), and whatever rg printed before that is still usable.
   if (exitCode !== undefined && exitCode !== 0 && exitCode !== 1 && !timedOut) {
-    return err(formatRgError(exitCode, stderrText, truncated));
+    return err(formatRipgrepError("glob", exitCode, stderrText, truncated ? MAX_OUTPUT_BYTES : undefined));
   }
   if (signal.aborted) return err("Glob aborted");
 
-  const lines = splitLines(stdoutText);
+  const lines = splitRgLines(stdoutText);
   // A byte-cap/timeout cut may have severed the last path mid-line; drop it.
   if ((truncated || timedOut) && lines.length > 0) lines.pop();
 
@@ -185,50 +194,6 @@ function relativizePattern(pattern: string, root: string, pathClass: PathClass):
   return relative === pattern ? pattern : relative;
 }
 
-/** Map an aborted/exec-error outcome to a tool result, or null when ripgrep ran. */
-function mapNonResult(outcome: RipgrepRunOutcome): ToolResult | null {
-  if (outcome.kind === "aborted") return err("Glob aborted");
-  if (outcome.kind === "exec-error") {
-    return err(
-      outcome.isEnoent
-        ? rgUnavailableMessage(outcome.error)
-        : outcome.error instanceof Error
-          ? outcome.error.message
-          : String(outcome.error),
-    );
-  }
-  return null;
-}
-
-function shouldRetryEagain(result: RipgrepRunResult): boolean {
-  // No exit code means the run was cut short, not that rg failed to spawn threads — a
-  // retry would just hit the same timeout.
-  if (result.exitCode === undefined) return false;
-  if (result.exitCode === 0 || result.exitCode === 1 || result.timedOut) return false;
-  return result.stderrText.includes("os error 11") || result.stderrText.includes("Resource temporarily unavailable");
-}
-
-function splitLines(text: string): string[] {
-  if (text === "") return [];
-  const lines = text.split("\n");
-  while (lines.length > 0 && lines.at(-1) === "") lines.pop();
-  return lines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
-}
-
-function formatRgError(exitCode: number, stderrText: string, truncated: boolean): string {
-  const stderr = stderrText.trim();
-  if (stderr.length === 0) return `Failed to glob: ripgrep exited with code ${String(exitCode)}`;
-  const summary =
-    stderr
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0)
-      .at(-1) ?? "ripgrep error";
-  const lines = [`Failed to glob: ${summary}`, "", "ripgrep stderr:", stderr];
-  if (truncated) lines.push(`[output truncated at ${String(MAX_OUTPUT_BYTES)} bytes]`);
-  return lines.join("\n");
-}
-
 /** ripgrep prefixes every path with the `.` target it was given. */
 function stripLeadingDotSlash(value: string): string {
   if (value.startsWith("./")) return value.slice(2);
@@ -239,25 +204,6 @@ function stripLeadingDotSlash(value: string): string {
 /** Join with the TARGET environment's path flavour — a local process may drive a posix environment. */
 function joinPath(pathClass: PathClass, dir: string, name: string): string {
   return (pathClass === "win32" ? win32 : posix).join(dir, name);
-}
-
-function relativizeIfUnder(candidate: string, base: string, pathClass: PathClass): string {
-  const normCandidate = normalize(candidate);
-  const normBase = normalize(base);
-  const comparableCandidate = pathClass === "win32" ? normCandidate.toLowerCase() : normCandidate;
-  const comparableBase = pathClass === "win32" ? normBase.toLowerCase() : normBase;
-  if (comparableCandidate === comparableBase) return ".";
-  const prefix = comparableBase.endsWith("/") ? comparableBase : comparableBase + "/";
-  if (comparableCandidate.startsWith(prefix)) return normCandidate.slice(prefix.length);
-  return normCandidate;
-}
-
-function isWithinDirectory(candidate: string, base: string, pathClass: PathClass): boolean {
-  const c = pathClass === "win32" ? normalize(candidate).toLowerCase() : normalize(candidate);
-  const b = pathClass === "win32" ? normalize(base).toLowerCase() : normalize(base);
-  if (c === b) return true;
-  const prefix = b.endsWith("/") ? b : b + "/";
-  return c.startsWith(prefix);
 }
 
 function errorCode(error: unknown): string | undefined {

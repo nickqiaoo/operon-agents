@@ -61,7 +61,7 @@ export async function measureRun(
         defaults: { permission: { mode: "yolo" }, limits: { maxStepsPerTurn: options.maxStepsPerTurn ?? 12 } },
       },
     });
-    const session = await harness.createSession({ bindings: { model } });
+    const session = await harness.sessions.create({ bindings: { model } });
     let steps = 0;
     let tokens = 0;
     let toolCalls = 0;

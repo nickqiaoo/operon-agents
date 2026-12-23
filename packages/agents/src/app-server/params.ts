@@ -6,6 +6,7 @@
  */
 import { z } from "zod";
 import { SessionConfigSchema, type Message, type QuestionItem, type SessionConfig } from "operon-agents-core";
+import { describeIssues } from "operon-agents-core/internal";
 import { ErrorCode, INVOKABLE_METHODS } from "./protocol.ts";
 import { RpcError } from "./codec.ts";
 import type {
@@ -109,16 +110,7 @@ export const ClientCancelRequestParamsSchema = z.object({ id: z.union([z.string(
 export function parseParams<S extends z.ZodType>(schema: S, params: unknown): z.output<S> {
   const result = schema.safeParse(params ?? {});
   if (result.success) return result.data;
-  throw new RpcError(ErrorCode.InvalidParams, describeIssues(result.error.issues));
-}
-
-function describeIssues(issues: readonly z.core.$ZodIssue[]): string {
-  return issues
-    .map((issue) => {
-      const path = issue.path.map(String).join(".");
-      return path.length > 0 ? `${path}: ${issue.message}` : issue.message;
-    })
-    .join("; ");
+  throw new RpcError(ErrorCode.InvalidParams, describeIssues(result.error.issues).join("; "));
 }
 
 export const INVOKABLE = new Set<string>(INVOKABLE_METHODS);

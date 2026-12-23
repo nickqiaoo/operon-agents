@@ -5,12 +5,13 @@ import type {
   ModelsSimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Model, PiTool, Provider, ProviderHeaders, ToolSchema, Transport } from "../protocol/index.ts";
-import { emptyUsage } from "../loop/usage.ts";
+import { emptyUsage } from "./usage.ts";
 import {
   forceRefreshOAuth,
   type ModelManager,
 } from "./model-manager.ts";
 import type { CallOptions, HttpExchange, LlmRequest } from "./model.ts";
+import { isHostOption, selectNativeOptions, toApiOptions } from "./api-options.ts";
 import { DEFAULT_REQUEST_RETRY_POLICY, type RequestRetryPolicy } from "./request-retry.ts";
 
 /** Node's longest timer, which is what "no cap" on a retry wait amounts to. */
@@ -47,7 +48,7 @@ type Attempt = { readonly resolved: true } | { readonly resolved: false; readonl
  * Set it for a whole provider with `ModelManager.register`, for one model with
  * `ModelManager.resolve`, or on a `ChatModel` built directly.
  */
-export interface ModelConnection {
+export interface ModelConnection extends Readonly<Pick<ModelsSimpleStreamOptions, "fetch" | "identity" | "env">> {
   /** Merged over provider and model defaults. A `null` value deletes a header pi would send. */
   readonly headers?: ProviderHeaders;
   /** HTTP request timeout, for providers/SDKs that support it. */
@@ -158,13 +159,10 @@ export class ChatModel {
 
   async complete(req: LlmRequest, call?: CallOptions): Promise<AssistantMessage> {
     const ctx = toContext(req);
+    const attempt = async () => (await this.prepare(req, call, ctx)).complete();
     let first: AssistantMessage;
     try {
-      first = await this.manager.models.completeSimple(
-        this.piModel,
-        ctx,
-        this.options(req, call),
-      );
+      first = await attempt();
     } catch (error) {
       first = this.errorMessage(messageOf(error));
     }
@@ -173,20 +171,43 @@ export class ChatModel {
     }
     try {
       if (!(await forceRefreshOAuth(this.manager, this.provider, call?.signal))) return first;
-      return await this.manager.models.completeSimple(
-        this.piModel,
-        ctx,
-        this.options(req, call),
-      );
+      return await attempt();
     } catch (error) {
       return this.errorMessage(messageOf(error));
     }
   }
 
-  private options(req: LlmRequest, call?: CallOptions): ModelsSimpleStreamOptions {
-    const options = toOptions(req, call, this.requestDefaults);
-    if (call?.onHttpExchange === undefined || !APIS_WITH_CUSTOM_FETCH.has(this.api)) return options;
-    return { ...options, fetch: observingFetch(options.fetch, call.onHttpExchange) };
+  /** Both call modes and every auth retry select options from the same resolved API. */
+  private async prepare(req: LlmRequest, call: CallOptions | undefined, ctx: Context) {
+    const { providerOptions, ...params } = req.params ?? {};
+    // A JavaScript caller can supply a request directly without parsing session config.
+    const reserved = Object.keys(params).find(isHostOption);
+    if (reserved) throw new Error(`modelSettings.${reserved} is host-managed`);
+    const native = selectNativeOptions(this.api, providerOptions, req.providerOptions);
+    const { onHttpExchange, ...callbacks } = call ?? {};
+    const options: ModelsSimpleStreamOptions & Record<string, unknown> = {
+      ...this.requestDefaults,
+      ...params,
+      ...native,
+      ...callbacks,
+      ...req.providerOptions,
+    };
+    if (onHttpExchange && APIS_WITH_CUSTOM_FETCH.has(this.api)) {
+      options.fetch = observingFetch(options.fetch, onHttpExchange);
+    }
+    const { models } = this.manager;
+    if (native !== undefined) {
+      const nativeCeiling = native.maxTokens !== undefined || req.providerOptions?.maxTokens !== undefined;
+      const full = await toApiOptions(this.piModel, ctx, options, nativeCeiling);
+      return {
+        stream: () => models.stream(this.piModel, ctx, full),
+        complete: () => models.complete(this.piModel, ctx, full),
+      };
+    }
+    return {
+      stream: () => models.streamSimple(this.piModel, ctx, options),
+      complete: () => models.completeSimple(this.piModel, ctx, options),
+    };
   }
 
   private async streamWithAuthRetry(
@@ -228,11 +249,8 @@ export class ChatModel {
     let streamedContent = false;
     let terminal: AssistantMessageEvent | undefined;
     try {
-      for await (const event of this.manager.models.streamSimple(
-        this.piModel,
-        ctx,
-        this.options(req, call),
-      )) {
+      const attempt = await this.prepare(req, call, ctx);
+      for await (const event of attempt.stream()) {
         if (event.type === "done" || event.type === "error") {
           terminal = event;
           break;
@@ -405,27 +423,5 @@ function toPiTool(tool: ToolSchema): PiTool {
     description: tool.description,
     // protocol-level params are a JSON Schema object; pi serializes it as the tool schema.
     parameters: tool.parameters as unknown as PiTool["parameters"],
-  };
-}
-
-/**
- * Map our request onto pi's simple stream options. Ordering IS the precedence rule, lowest
- * first: the model's build-time defaults (`apiKey` + `connection`), then `params` (agent
- * profile + session runtime, already folded by `resolveModelParams`), then the caller's
- * signal, and `providerOptions` last so the extension escape hatch overrides anything above it.
- *
- * The two lower tiers do not overlap by construction — `ModelConnection` is transport, `params`
- * is inference — so the order between them only matters if pi ever merges the two vocabularies.
- */
-function toOptions(
-  req: LlmRequest,
-  call: CallOptions | undefined,
-  defaults: Omit<ModelsSimpleStreamOptions, "signal">,
-): ModelsSimpleStreamOptions {
-  return {
-    ...defaults,
-    ...req.params,
-    ...(call?.signal !== undefined ? { signal: call.signal } : {}),
-    ...req.providerOptions,
   };
 }

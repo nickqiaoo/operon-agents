@@ -40,7 +40,7 @@ async function main(): Promise<void> {
   });
   const net = harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE);
 
-  const lead = await harness.createSession();
+  const lead = await harness.sessions.create();
   faux.setResponses([
     fauxAssistantMessage(fauxToolCall("Team", { op: "create", name: "alpha" }), { stopReason: "toolUse" }),
     fauxAssistantMessage(fauxToolCall("Team", { op: "spawn", type: "member", name: "dba", prompt: "PLAN_THE_SCHEMA" }), { stopReason: "toolUse" }),
@@ -55,13 +55,13 @@ async function main(): Promise<void> {
   if (dba === undefined) process.exit(1);
 
   // Park it: its session closes, the roster keeps the seat.
-  await harness.closeSession(dba.sessionId);
+  await harness.sessions.close(dba.sessionId);
   await settle();
-  check("setup: the teammate is parked and not loaded", (await net.getAgent(dba.agentId))?.status === "parked" && harness.getSession(dba.sessionId) === undefined);
+  check("setup: the teammate is parked and not loaded", (await net.getAgent(dba.agentId))?.status === "parked" && harness.sessions.get(dba.sessionId) === undefined);
 
   const wakesBefore = (await net.stats()).totals.wakes;
   let opened = 0;
-  harness.onSessionOpened(() => {
+  harness.sessions.onOpened(() => {
     opened += 1;
   });
   const history = await net.getMemberHistory(dba.agentId);
@@ -69,7 +69,7 @@ async function main(): Promise<void> {
   check("member: so is what it answered", texts(history).includes("DBA_PLAN_READY"));
   check("member: the peer delivery keeps its peer origin", history.items.some((item) => item.kind === "message" && item.origin?.kind === "external"));
   await settle();
-  check("member: reading did not resume it", opened === 0 && harness.getSession(dba.sessionId) === undefined);
+  check("member: reading did not resume it", opened === 0 && harness.sessions.get(dba.sessionId) === undefined);
   check("member: it is still parked", (await net.getAgent(dba.agentId))?.status === "parked");
   check("member: no wake was counted", (await net.stats()).totals.wakes === wakesBefore);
 

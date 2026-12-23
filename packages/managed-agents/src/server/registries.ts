@@ -1,8 +1,6 @@
 import type {
-  Agent,
   SessionConfig,
   SessionBindings,
-  Harness,
   Environment,
   EnvironmentFactory,
 } from "operon-agents";
@@ -16,6 +14,16 @@ import { ManagedInvalidRequestError } from "./errors.ts";
  * runs with.
  */
 export interface ManagedSessionContext {
+  /** Worker-stamped lineage. Hosts may use it to reconnect the root's sandbox. */
+  readonly subagent?: {
+    readonly rootSessionId: string;
+    readonly parentSessionId: string;
+    readonly taskId: string;
+    readonly agentId: string;
+    readonly type: string;
+    readonly depth: number;
+    readonly background: boolean;
+  };
   readonly sessionId: string;
   /** Stamped by `SessionService({ ownerKey })` at create. Trusted: no client can set it. */
   readonly ownerKey?: string;
@@ -73,14 +81,4 @@ export class StaticEnvironmentRegistry implements ManagedEnvironmentRegistry {
     if (resolution === undefined) throw new ManagedInvalidRequestError(`unknown environment "${ref.id}"`);
     return resolution;
   }
-}
-
-/** Convenience composition for a server that owns the Harness. Environment/sandbox lifecycle
- *  remains with the host; this merely makes that explicit at the managed-server boundary. */
-export interface ManagedHarnessOptions<TContext = unknown> {
-  readonly harness: Harness<TContext>;
-  readonly agents?: ManagedAgentRegistry<TContext>;
-  readonly environments: ManagedEnvironmentRegistry;
-  readonly defaultAgentId?: string;
-  readonly environment?: Environment | EnvironmentFactory;
 }

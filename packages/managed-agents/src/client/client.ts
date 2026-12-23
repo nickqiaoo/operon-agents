@@ -32,6 +32,7 @@ export interface ManagedAgentsClientOptions {
 export interface SendManagedEventsOptions {
   /** Retries with the same key are accepted once. */
   readonly idempotencyKey?: string;
+  readonly signal?: AbortSignal;
 }
 
 /** How many delivered event ids to remember for filtering a reconnect's overlap. */
@@ -42,6 +43,19 @@ const MAX_GAP_PAGES = 20;
 
 type Connect = () => Promise<AsyncIterator<SseFrame>>;
 type History = (page: string | undefined) => Promise<ListSessionEventsResponse>;
+
+/** Closing an iterator must also interrupt a retry delay. */
+function waitToReconnect(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
 
 /**
  * A session's live events as one continuous iterable, across however many connections it takes.
@@ -60,12 +74,14 @@ export class ManagedSessionEventStream<E extends ManagedStreamEvent = ManagedEve
   private consumed = false;
   /** The newest history event this stream has accounted for — where a gap fill stops. */
   private anchor: string | undefined;
-  private readonly delivered = new Set<string>();
+  private readonly delivered = new Map<string, boolean>();
   private attempts = 0;
 
   private readonly connect: Connect;
   private readonly history: History;
-  private readonly options: { readonly reconnect: boolean; readonly signal?: AbortSignal };
+  private readonly reconnect: boolean;
+  private readonly signal: AbortSignal;
+  private readonly controller: AbortController;
 
   constructor(
     connect: Connect,
@@ -73,10 +89,13 @@ export class ManagedSessionEventStream<E extends ManagedStreamEvent = ManagedEve
     first: AsyncIterator<SseFrame>,
     anchor: string | undefined,
     options: { readonly reconnect: boolean; readonly signal?: AbortSignal },
+    controller = new AbortController(),
   ) {
     this.connect = connect;
     this.history = history;
-    this.options = options;
+    this.controller = controller;
+    this.signal = options.signal ?? controller.signal;
+    this.reconnect = options.reconnect;
     this.frames = first;
     this.anchor = anchor;
   }
@@ -87,8 +106,13 @@ export class ManagedSessionEventStream<E extends ManagedStreamEvent = ManagedEve
     return {
       next: () => this.next(),
       return: async () => {
-        await this.frames?.return?.(undefined);
+        // Async generator return() alone queues behind a pending read, and an
+        // unread generator has not even entered its cleanup block.
+        this.controller.abort();
+        const frames = this.frames;
         this.frames = undefined;
+        this.buffered.length = 0;
+        await frames?.return?.(undefined);
         return { done: true, value: undefined };
       },
     };
@@ -96,6 +120,7 @@ export class ManagedSessionEventStream<E extends ManagedStreamEvent = ManagedEve
 
   private async next(): Promise<IteratorResult<E>> {
     for (;;) {
+      if (this.controller.signal.aborted) return { done: true, value: undefined };
       const queued = this.buffered.shift();
       if (queued !== undefined) {
         if (this.accept(queued)) return { done: false, value: queued as E };
@@ -106,9 +131,13 @@ export class ManagedSessionEventStream<E extends ManagedStreamEvent = ManagedEve
       try {
         result = await this.frames.next();
       } catch (error) {
-        if (!(await this.reopen())) throw error;
+        if (!(await this.reopen())) {
+          if (this.controller.signal.aborted) return { done: true, value: undefined };
+          throw error;
+        }
         continue;
       }
+      if (this.controller.signal.aborted) return { done: true, value: undefined };
       if (result.done) {
         if (!(await this.reopen())) return { done: true, value: undefined };
         continue;
@@ -122,29 +151,34 @@ export class ManagedSessionEventStream<E extends ManagedStreamEvent = ManagedEve
     }
   }
 
+  private isNew(event: ManagedEventResource): boolean {
+    const processed = this.delivered.get(event.id);
+    return processed === undefined || (!processed && event.processed_at !== null);
+  }
+
   private accept(event: ManagedEventResource): boolean {
-    if (this.delivered.has(event.id)) return false;
-    this.delivered.add(event.id);
+    // History can show an input as pending before its processed echo arrives.
+    if (!this.isNew(event)) return false;
+    this.delivered.set(event.id, event.processed_at !== null);
     if (this.delivered.size > DEDUPE_WINDOW) {
-      const oldest = this.delivered.values().next().value;
+      const oldest = this.delivered.keys().next().value;
       if (oldest !== undefined) this.delivered.delete(oldest);
     }
     // Sent events are echoed when processed, out of their place in the history; only what the
     // session emitted marks how far the history has been seen.
-    if (!event.type.startsWith("user.")) this.anchor = event.id;
+    if (!isInput(event)) this.anchor = event.id;
     return true;
   }
 
   /** Reconnect after a drop, then queue what the history holds that the drop cost us. */
   private async reopen(): Promise<boolean> {
     this.frames = undefined;
-    const aborted = (): boolean => this.options.signal?.aborted === true;
     for (;;) {
-      if (!this.options.reconnect || aborted()) return false;
+      if (!this.reconnect || this.signal.aborted || this.controller.signal.aborted) return false;
       const delay = RECONNECT_BACKOFF_MS[Math.min(this.attempts, RECONNECT_BACKOFF_MS.length - 1)]!;
       this.attempts += 1;
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      if (aborted()) return false;
+      await waitToReconnect(delay, this.signal);
+      if (this.signal.aborted || this.controller.signal.aborted) return false;
       try {
         // Subscribe first, then read back: anything emitted in between is in one or the other.
         this.frames = await this.connect();
@@ -166,13 +200,17 @@ export class ManagedSessionEventStream<E extends ManagedStreamEvent = ManagedEve
       const result = await this.history(page);
       for (const event of result.data) {
         if (event.id === this.anchor) return missed.reverse();
-        if (!this.delivered.has(event.id)) missed.push(event);
+        if (this.isNew(event)) missed.push(event);
       }
       if (result.next_page === null) break;
       page = result.next_page;
     }
     return missed.reverse();
   }
+}
+
+function isInput(event: ManagedEventResource): boolean {
+  return event.type.startsWith("user.") || event.type.startsWith("external.");
 }
 
 export class ManagedSessionsClient {
@@ -190,8 +228,8 @@ export class ManagedSessionsClient {
     return this.root.request(`/sessions${query(options)}`);
   }
 
-  retrieve(sessionId: string): Promise<ManagedSessionResource> {
-    return this.root.request(path(sessionId));
+  retrieve(sessionId: string, options?: { signal?: AbortSignal }): Promise<ManagedSessionResource> {
+    return this.root.request(path(sessionId), { signal: options?.signal });
   }
 
   update(sessionId: string, request: UpdateManagedSessionRequest): Promise<ManagedSessionResource> {
@@ -215,11 +253,12 @@ export class ManagedSessionsClient {
       this.root.request(`${path(sessionId)}/events`, {
         method: "POST",
         body: request,
+        signal: options.signal,
         ...(options.idempotencyKey !== undefined ? { headers: { "idempotency-key": options.idempotencyKey } } : {}),
       }),
 
-    list: (sessionId: string, options: ListSessionEventsOptions = {}): Promise<ListSessionEventsResponse> =>
-      this.root.request(`${path(sessionId)}/events${query(options)}`),
+    list: (sessionId: string, options: ListSessionEventsOptions & { signal?: AbortSignal } = {}): Promise<ListSessionEventsResponse> =>
+      this.root.request(`${path(sessionId)}/events${query(options)}`, { signal: options.signal }),
 
     /**
      * Follow live events. Open it BEFORE sending: a stream carries only what is emitted after it
@@ -229,24 +268,33 @@ export class ManagedSessionsClient {
       const deltas = new URLSearchParams();
       for (const type of options.event_deltas ?? []) deltas.append("event_deltas[]", type);
       const search = deltas.size === 0 ? "" : `?${deltas.toString()}`;
+      const controller = new AbortController();
+      const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
       const connect: Connect = async () => {
         const response = await this.root.raw(`${path(sessionId)}/events/stream${search}`, {
-          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          signal,
           headers: { accept: "text/event-stream" },
         });
         if (!response.ok) return throwApiError(response);
-        if (response.body === null) throw new Error("event stream response has no body");
-        return parseSse(response.body)[Symbol.asyncIterator]();
+        const body = response.body;
+        if (body === null) throw new Error("event stream response has no body");
+        const frames = parseSse(body, signal);
+        return {
+          next: () => frames.next(),
+          return: async () => {
+            // Gap fill can fail before the first read on this connection.
+            if (!body.locked) await body.cancel().catch(() => undefined);
+            return frames.return(undefined);
+          },
+        };
       };
-      const history: History = (page) => this.events.list(sessionId, { order: "desc", limit: 100, ...(page !== undefined ? { page } : {}) });
+      const history: History = (page) => this.events.list(sessionId, { order: "desc", limit: 100, page, signal });
       const reconnect = options.reconnect ?? true;
       const first = await connect();
       // Where the history stood when we subscribed: a gap fill after a drop stops here.
-      const anchor = reconnect ? (await history(undefined).catch(() => undefined))?.data.find((e) => !e.type.startsWith("user."))?.id : undefined;
-      return new ManagedSessionEventStream<ManagedStreamEvent>(connect, history, first, anchor, {
-        reconnect,
-        ...(options.signal !== undefined ? { signal: options.signal } : {}),
-      });
+      const anchor = reconnect ? (await history(undefined).catch(() => undefined))?.data.find(e => !isInput(e))?.id : undefined;
+      signal.throwIfAborted();
+      return new ManagedSessionEventStream<ManagedStreamEvent>(connect, history, first, anchor, { reconnect, signal }, controller);
     }) as StreamEvents,
   };
 }

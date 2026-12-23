@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import type { ConversationContext } from "../../loop/context.ts";
+import { describeContract, withSource, type Contract } from "../identity.ts";
+import type { ConversationContext } from "../../conversation/context.ts";
 import type { ToolSchema } from "../../protocol/index.ts";
 import type { LoadedToolSchema, ToolCatalogDeltaOrigin } from "../../store/origin.ts";
 import type { Tool } from "../types.ts";
@@ -30,20 +30,6 @@ export interface PreparedToolCatalog {
   readonly deferEnabled: boolean;
   /** Tools left out of this request's catalog, with the reason. Never fatal. */
   readonly warnings: readonly string[];
-}
-
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value !== null && typeof value === "object") {
-    return `{${Object.entries(value).filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-      .map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
-function fingerprint(schema: ToolSchema): string {
-  return createHash("sha256").update(canonical({ description: schema.description, parameters: schema.parameters })).digest("hex");
 }
 
 /** Replay the surviving announcements: what the model was last told is available / gone. */
@@ -91,6 +77,10 @@ function announcementText(input: {
   return parts.join("\n\n");
 }
 
+// Gateways can return fresh wrapper objects on every list. Retain only the last
+// projection for this conversation, without tools, credentials or resolve closures.
+const projections = new WeakMap<ConversationContext, ReadonlyMap<string, Contract>>();
+
 /** Called after beforeStep/compaction, once per model request, never during a tool batch. */
 export function prepareToolCatalog(
   context: ConversationContext,
@@ -99,60 +89,77 @@ export function prepareToolCatalog(
 ): PreparedToolCatalog {
   const enabled = snapshot.deferEnabled ?? snapshot.deferredToolNames.size > 0;
   if (!enabled) {
+    projections.delete(context);
     const schemas = snapshot.tools.map((tool) => tool.schema);
     return { tools: snapshot.tools, schemas, requestTools: schemas, loaded: new Map(), catalog: new Map(), deferEnabled: false, warnings: [] };
   }
 
   const warnings: string[] = [];
   const loaded = loadedToolSchemas(context);
+  // Index the recorded versions once per request. A large MCP catalog can have many
+  // more definitions than the model has loaded.
+  const byContract = new Map<string, LoadedToolSchema>();
+  for (const entry of loaded.values()) {
+    const key = entry.sourceName + ":" + describeContract(entry.schema).fingerprint;
+    if (!byContract.has(key)) byContract.set(key, entry);
+  }
   const immediate = snapshot.tools.filter((tool) => !snapshot.deferredToolNames.has(tool.schema.name) && tool.schema.name !== SEARCH_TOOL_NAME);
   const reserved = new Set([SEARCH_TOOL_NAME, ...immediate.map((tool) => tool.schema.name)]);
+  const prior = projections.get(context);
+  const next = new Map<string, Contract>();
   const catalog: Tool[] = [];
   const sources = new Map<string, string>();
   const entries: ToolCatalogDeltaOrigin["added"][number][] = [];
   for (const tool of snapshot.tools) {
     if (!snapshot.deferredToolNames.has(tool.schema.name)) continue;
     const sourceName = tool.schema.name;
-    const digest = fingerprint(tool.schema);
+    const contract = describeContract(tool.schema, prior?.get(sourceName));
+    next.set(sourceName, contract);
+    const digest = contract.fingerprint;
     // A definition the model already holds under this source keeps its wire name; a changed
     // definition gets a versioned name so the recorded one is never rewritten in place.
-    const previous = [...loaded.values()].find((entry) => entry.sourceName === sourceName && fingerprint(entry.schema) === digest);
-    const conflict = loaded.has(sourceName) && fingerprint(loaded.get(sourceName)!.schema) !== digest;
+    const previous = byContract.get(sourceName + ":" + digest);
+    const conflict = loaded.has(sourceName) && !previous;
     const name = previous?.schema.name ?? (conflict ? `${sourceName.slice(0, 47)}__v_${digest.slice(0, 12)}` : sourceName);
     if (reserved.has(name) || sources.has(name)) {
       warnings.push(`deferred tool "${sourceName}" omitted: wire name "${name}" collides with another tool`);
       continue;
     }
     const pinned = loaded.get(name);
-    if (pinned && (pinned.sourceName !== sourceName || fingerprint(pinned.schema) !== digest)) {
+    if (pinned && pinned !== previous) {
       warnings.push(`deferred tool "${sourceName}" omitted: wire name "${name}" is pinned to a different recorded definition`);
       continue;
     }
-    const schema = structuredClone(previous?.schema ?? { ...tool.schema, name });
-    catalog.push({
+    const schema = previous ? describeContract(previous.schema).schema
+      : name === sourceName ? contract.schema : Object.freeze({ ...contract.schema, name });
+    catalog.push(withSource({
       ...tool,
       schema,
       // Approval rules and actual MCP routing remain owned by the original tool.
       resolve: (args, ctx) => tool.resolve(args, ctx),
-    });
+    }, sourceName));
     sources.set(name, sourceName);
     entries.push({ name, sourceName, fingerprint: digest });
   }
+  projections.set(context, next);
   entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   const current = new Map(entries.map((entry) => [entry.name, entry.fingerprint]));
 
   if (options.announce !== false) {
     const { available: announced, unavailable } = announcedTools(context);
+    // A loaded name only survives when the recorded contract still matches. Older
+    // announcements included description text in their digest, so reuse the name.
+    for (const name of loaded.keys()) {
+      const digest = current.get(name);
+      if (digest !== undefined && announced.has(name)) announced.set(name, digest);
+    }
     const added = entries.filter((entry) => announced.get(entry.name) !== entry.fingerprint);
     const removed = [...new Set([
       ...[...announced.keys()].filter((name) => current.get(name) !== announced.get(name)),
       ...[...loaded.keys()].filter((name) => !current.has(name) && !unavailable.has(name)),
     ])].sort();
     if (added.length || removed.length) {
-      const isActive = (name: string): boolean => {
-        const entry = loaded.get(name);
-        return entry !== undefined && fingerprint(entry.schema) === current.get(name);
-      };
+      const isActive = (name: string): boolean => loaded.has(name) && current.has(name);
       // A definition already recorded in history (a reconnect, or a call that outlived
       // compaction) is callable now; only unloaded names need a search.
       const unloaded = added.filter((entry) => !isActive(entry.name));

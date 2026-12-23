@@ -19,8 +19,8 @@ import { ManagedAgentsClient } from "../src/client/client.ts";
 import { run } from "../src/client/run.ts";
 import type { ManagedEventResource } from "../src/protocol/types.ts";
 import { MemoryEventBroadcaster } from "../src/server/broadcast.ts";
-import { allowAllRequests, createManagedHttpServer } from "../src/server/http-server.ts";
-import { MemoryManagedSessionMetadataStore } from "../src/server/metadata.ts";
+import { createManagedHttpServer } from "../src/server/http-server.ts";
+import { MemoryManagedSessionStore } from "../src/server/metadata.ts";
 import type { ManagedEnvironmentRegistry } from "../src/server/registries.ts";
 import { SessionService } from "../src/server/session-service.ts";
 import { SessionWorker } from "../src/server/session-worker.ts";
@@ -54,7 +54,7 @@ function fixture(name: string, options: { readonly permission?: "yolo" | "manual
   mkdirSync(workDir, { recursive: true });
   const faux = registerFauxProvider();
   const repository = new DiskSessionRepository(join(root, "sessions"));
-  const metadataStore = new MemoryManagedSessionMetadataStore();
+  const metadataStore = new MemoryManagedSessionStore();
   const environments: ManagedEnvironmentRegistry = { resolve: () => ({ workDir }) };
   const work = new MemorySessionWork({ ttlMs: 2_000 });
   const broadcaster = new MemoryEventBroadcaster();
@@ -67,7 +67,6 @@ function fixture(name: string, options: { readonly permission?: "yolo" | "manual
   const worker = new SessionWorker({
     profile: "single-tenant",
     harness,
-    repository,
     metadataStore,
     environments,
     work,
@@ -177,6 +176,18 @@ async function interrupt(): Promise<void> {
 async function toolConfirmation(): Promise<void> {
   const f = fixture("pull-confirm", { permission: "manual" });
   const file = join(f.root, "work", "out.txt");
+  const write = f.work.recordOutput.bind(f.work);
+  let failures = 0;
+  let atomic = false;
+  f.work.recordOutput = async (id, events, fence, cursor) => {
+    const request = events.find(e => e.type === "agent.tool_use" && e.evaluated_permission === "ask");
+    if (request) {
+      atomic = events.some(e => e.type === "session.status_idle" && e.stop_reason.type === "requires_action" &&
+        e.stop_reason.event_ids.includes(request.id));
+      if (failures++ < 2) throw new Error("transient output failure");
+    }
+    return write(id, events, fence, cursor);
+  };
   f.faux.setResponses([
     fauxAssistantMessage(fauxToolCall("Write", { path: file, content: "ok\n" }), { stopReason: "toolUse" }),
     fauxAssistantMessage("wrote it", { stopReason: "stop" }),
@@ -187,6 +198,7 @@ async function toolConfirmation(): Promise<void> {
   const blocking = paused?.type === "session.status_idle" && paused.stop_reason.type === "requires_action" ? paused.stop_reason.event_ids : [];
   const toolUse = (await f.history(session.id)).find((e) => e.id === blocking[0]);
   check("confirm: paused with requires_action naming an agent.tool_use", toolUse?.type === "agent.tool_use" && toolUse.name === "Write");
+  check("confirm: approval and pause retried as one commit", failures === 3 && atomic);
   check("confirm: a paused session reads idle", (await waitFor(async () => (await f.service.retrieve(session.id)).status === "idle")) === true);
   // A message sent while paused waits for the answer instead of failing the session.
   const [held] = (await f.service.sendEvents(session.id, { events: [text("and then?")] })).data;
@@ -246,7 +258,7 @@ async function anotherWorkerAnswers(): Promise<void> {
     config: { eventPublication: "committed", defaults: { ...f.faux.harnessModel().config.defaults, permission: { mode: "manual" } } }
   });
   const other = new SessionWorker({
-    profile: "single-tenant", harness, repository: f.repository, metadataStore: f.metadataStore,
+    profile: "single-tenant", harness, metadataStore: f.metadataStore,
     environments: { resolve: () => ({ workDir: f.workDir }) }, work: f.work, broadcaster: f.broadcaster,
     inputPollIntervalMs: 30, claimIntervalMs: 20, onError: () => undefined,
   });
@@ -270,10 +282,11 @@ async function recoveryDoesNotRedeliver(): Promise<void> {
     async () => { calls += 1; return fauxAssistantMessage("should not run", { stopReason: "stop" }); },
   ]);
   const session = await f.service.create({ agent: "default", environment_id: "default" });
-  const [message] = (await f.service.sendEvents(session.id, { events: [text("only once")] })).data;
+  const sent = await f.service.sendEvents(session.id, { events: [text("only once")] });
+  const [message] = sent.data;
   // A previous holder put it in the conversation and finished the turn, then died before
   // marking it processed.
-  const old = await f.harness.createSession({ id: session.id, workDir: f.workDir });
+  const old = await f.harness.sessions.create({ id: session.id, workDir: f.workDir });
   await old.steerTo("main", "only once", { kind: "user" }, { id: message!.id }).journaled;
   await old.whenIdle();
   await old.close();
@@ -282,6 +295,13 @@ async function recoveryDoesNotRedeliver(): Promise<void> {
   await waitFor(async () => !(await f.work.peek(session.id)));
   check("recover: the message is marked processed", processed === true);
   check("recover: the agent was not asked twice", calls === 1);
+  const answers = (await f.history(session.id)).filter(e => e.type === "agent.message");
+  check("recover: the previous holder's answer was projected once", answers.length === 1 &&
+    answers[0]?.content[0]?.text === "answered by the old holder");
+  const result = await f.service.listEvents(session.id, { page: sent.result_page });
+  check("recover: the reply starts after the recovered input", !!sent.result_page &&
+    result.data[0]?.id === message!.id && result.data.some(e => e.id === answers[0]?.id) &&
+    result.data.at(-1)?.type === "session.status_idle");
   const handle = await f.repository.open(session.id);
   const page = await handle!.store.readRecordPage({ limit: 500 });
   await handle!.store.close?.();
@@ -299,14 +319,33 @@ async function overHttp(): Promise<void> {
     fauxAssistantMessage("first answer", { stopReason: "stop" }),
     fauxAssistantMessage("second answer", { stopReason: "stop" }),
   ]);
-  const http = createManagedHttpServer({ service: f.service, authorize: allowAllRequests });
+  const http = createManagedHttpServer({
+    service: f.service,
+    authorize: request => ({ ownerKey: request.headers.authorization === "Bearer test-b" ? "bob" : "alice" }),
+  });
   await http.listen(0, "127.0.0.1");
   const address = http.server.address();
   const port = typeof address === "object" && address !== null ? address.port : 0;
   const client = new ManagedAgentsClient({ baseUrl: `http://127.0.0.1:${String(port)}/v1` });
   try {
+    const supplied = await fetch(`http://127.0.0.1:${port}/v1/sessions`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "caller", agent: "default", environment_id: "default" }),
+    });
+    check("http: caller-supplied session ids are rejected", supplied.status === 400);
     const session = await client.sessions.create({ agent: "default", environment_id: "default", title: "over http" });
     check("http: created a session resource", session.type === "session" && session.title === "over http" && session.status === "idle");
+    const asBob = (path: string) => fetch(`http://127.0.0.1:${port}/v1/sessions${path}`, {
+      headers: { authorization: "Bearer test-b" }, signal: AbortSignal.timeout(2500),
+    });
+    check("http: owner comes from authorization", (await f.metadataStore.get(session.id))?.ownerKey === "alice");
+    const other = await (await asBob("")).json() as { data: unknown[] };
+    check("http: a different account sees an empty list", other.data.length === 0);
+    for (const suffix of ["", "/events", "/events/stream"]) {
+      const result = await asBob(`/${session.id}${suffix}`);
+      check(`http: foreign session${suffix} returns 404`, result.status === 404);
+      await result.body?.cancel();
+    }
     const first = await run(client, session.id, "question one", { timeoutMs: 8_000 });
     check("http: run() returned the agent's answer", first.output === "first answer");
     const second = await run(client, session.id, "question two", { timeoutMs: 8_000 });
@@ -323,8 +362,9 @@ async function overHttp(): Promise<void> {
     let gone = false;
     try { await client.sessions.retrieve(session.id); } catch (error) { gone = (error as { status?: number }).status === 404; }
     check("http: deleted sessions are gone", gone);
-    const cleaned = await waitFor(async () => (await f.metadataStore.get(session.id)) === undefined);
-    check("http: the worker removed the runtime session and the tombstone", cleaned === true && (await f.repository.get(session.id))?.deletedAt !== undefined);
+    const hidden = await waitFor(async () => (await f.repository.get(session.id))?.deletedAt !== undefined);
+    check("http: runtime and managed metadata are soft-deleted", hidden === true &&
+      (await f.metadataStore.get(session.id, { includeDeleted: true }))?.deletedAt !== undefined);
   } finally {
     await http.close();
     await f.close();

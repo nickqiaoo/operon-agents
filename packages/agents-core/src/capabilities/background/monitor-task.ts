@@ -1,35 +1,8 @@
-import { errorMessage } from "../../loop/errors.ts";
+import { errorMessage } from "../../conversation/errors.ts";
 import type { CommandStarter, MonitorSpawnOptions, MonitorTiming } from "../../tool/background.ts";
 import type { Environment } from "../../tool/environment.ts";
-import { COMMAND_NOT_STOPPED_REASON, type CommandBackgroundTaskInfo } from "./command-task.ts";
-import type { BackgroundTask, BackgroundTaskInfoBase, BackgroundTaskSink, TaskOutputLocation } from "./task.ts";
-
-/**
- * A command whose stdout is an event stream: every line it prints reaches the model as it
- * happens, at the next step boundary, instead of once when the command ends.
- *
- * This is the Monitor tool's task. A background Bash command answers "tell me when it is done"
- * (one settle); a monitor answers "tell me every time X happens" (one notice per occurrence,
- * then a settle when the stream ends). The constants and wording follow Claude Code's Monitor
- * so a model trained on one reads the other the same way.
- *
- * Output lives where every command's does — in files on the Environment. stdout goes to the
- * task's log (its {@link TaskOutputLocation}) and stderr to a sibling file; the monitor receives
- * stdout through the command handle. The complete file remains available for Read after
- * the observation ends.
- */
-export interface MonitorTaskInfo {
-  /** Notices that reached the conversation (event batches, not lines). */
-  readonly eventsDelivered: number;
-  /** Batches dropped by the rate limit. */
-  readonly eventsSuppressed: number;
-  /** Where the command's stderr went. stderr never becomes an event. */
-  readonly stderrPath: string;
-  /** The deadline the watch was armed with. */
-  readonly timeoutMs: number;
-  /** Why the watch ended, when the monitor ended it rather than the command. */
-  readonly endedBy?: "expired" | "too_much_output";
-}
+import { COMMAND_NOT_STOPPED_REASON } from "../../tool/command-task.ts";
+import type { BackgroundTask, BackgroundTaskInfoBase, BackgroundTaskSink, CommandBackgroundTaskInfo, MonitorTaskInfo, TaskOutputLocation } from "../../tool/background-task.ts";
 
 /** How a notice reaches the conversation. `housekeeping` marks the monitor's own notices
  *  (suppression, expiry) as opposed to the command's output. */
@@ -48,8 +21,21 @@ const MAX_LINE_CHARS = 500;
 const MAX_BATCH_CHARS = 3_000;
 /** An unterminated line is never buffered past this; its head is dropped. */
 const MAX_PENDING_CHARS = 1_048_576;
-/** Bytes read per poll. More than this waiting means the rate limit will drop most of it anyway. */
 
+/**
+ * A command whose stdout is an event stream: every line it prints reaches the model as it
+ * happens, at the next step boundary, instead of once when the command ends.
+ *
+ * This is the Monitor tool's task. A background Bash command answers "tell me when it is done"
+ * (one settle); a monitor answers "tell me every time X happens" (one notice per occurrence,
+ * then a settle when the stream ends). The constants and wording follow Claude Code's Monitor
+ * so a model trained on one reads the other the same way.
+ *
+ * Output lives where every command's does — in files on the Environment. stdout goes to the
+ * task's log (its {@link TaskOutputLocation}) and stderr to a sibling file; the monitor receives
+ * stdout through the command handle. The complete file remains available for Read after
+ * the observation ends.
+ */
 export class MonitorBackgroundTask implements BackgroundTask {
   readonly kind = "process" as const;
   readonly idPrefix = "monitor";
@@ -60,7 +46,6 @@ export class MonitorBackgroundTask implements BackgroundTask {
   readonly timeoutMs: number;
   readonly outputLocation: TaskOutputLocation;
   private readonly environment: Environment;
-  private readonly logPath: string;
   private readonly stderrPath: string;
   private readonly start_: CommandStarter;
   private readonly timing: Required<MonitorTiming>;
@@ -76,7 +61,6 @@ export class MonitorBackgroundTask implements BackgroundTask {
     this.command = command;
     this.description = description;
     this.environment = options.environment;
-    this.logPath = options.logPath;
     this.stderrPath = options.stderrPath;
     this.timeoutMs = options.timeoutMs;
     this.parentAddress = options.parentAddress;
@@ -132,6 +116,10 @@ export class MonitorBackgroundTask implements BackgroundTask {
       batcher.flush(true);
       if (controller.signal.aborted && !result.terminated) {
         await sink.settle({ status: "failed", stopReason: COMMAND_NOT_STOPPED_REASON });
+        return;
+      }
+      if (result.outputIncomplete && !controller.signal.aborted) {
+        await sink.settle({ status: "failed", stopReason: "Could not read all monitor events. Check the output log." });
         return;
       }
       if (this.endedBy === "expired") {

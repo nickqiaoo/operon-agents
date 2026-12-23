@@ -1,4 +1,4 @@
-import { commandLine, runViaHandle, wrapForTaskLog, codedError as processError } from 'operon-agents-core';
+import { commandLine, runViaHandle, attachFileOutput, prepareFileCommand, codedError as processError } from 'operon-agents-core';
 import type { Command, CommandHandle, CommandStartOptions, CommandConnectOptions, EnvironmentCommands, ProcessInfo } from 'operon-agents-core';
 import { posix } from "node:path";
 import type {
@@ -24,6 +24,8 @@ export interface CloudflareEnvironmentOptions {
   readonly cwd?: string;
   /** Cloudflare scopes every call to a session id; one environment, one session. */
   readonly sessionId?: string;
+  /** Stable identity of the route's backing sandbox. Session ids alone can repeat across Workers. */
+  readonly fileSystemId?: string;
   readonly shellPath?: string;
   /** Applied when `RunCommandOptions.timeoutMs` is absent. */
   readonly defaultTimeoutMs?: number;
@@ -48,16 +50,20 @@ export class CloudflareEnvironment extends SandboxEnvironment {
   readonly name = "cloudflare";
   readonly osInfo: OsInfo;
 
-  private readonly clientRef: CloudflareClientRef;
+  private readonly clientRef: CloudflareClientRef | CloudflareSandboxClient;
   private readonly cwd: string;
   private readonly sessionId: string;
+  private readonly routeId?: string;
+  readonly fileSystemId?: string;
   private readonly defaultTimeoutMs: number | undefined;
 
   constructor(client: CloudflareClientRef | CloudflareSandboxClient, options: CloudflareEnvironmentOptions = {}) {
     super();
-    this.clientRef = typeof client === "function" ? client : () => client;
+    this.clientRef = client;
     this.cwd = normalizeAbs(options.cwd ?? DEFAULT_CWD);
     this.sessionId = options.sessionId ?? "default";
+    this.routeId = options.fileSystemId;
+    if (this.routeId) this.fileSystemId = JSON.stringify([this.routeId, this.sessionId]);
     this.defaultTimeoutMs = options.defaultTimeoutMs;
     const shellPath = options.shellPath ?? "/bin/bash";
     this.osInfo = {
@@ -70,7 +76,7 @@ export class CloudflareEnvironment extends SandboxEnvironment {
   }
 
   private get client(): CloudflareSandboxClient {
-    return this.clientRef();
+    return typeof this.clientRef === "function" ? this.clientRef() : this.clientRef;
   }
 
   // ---- identity & paths ----
@@ -91,6 +97,7 @@ export class CloudflareEnvironment extends SandboxEnvironment {
     const clone = new CloudflareEnvironment(this.clientRef, {
       cwd: this.resolve(cwd),
       sessionId: this.sessionId,
+      fileSystemId: this.routeId,
       shellPath: this.osInfo.shellPath,
       ...(this.defaultTimeoutMs !== undefined ? { defaultTimeoutMs: this.defaultTimeoutMs } : {}),
     });
@@ -112,7 +119,7 @@ export class CloudflareEnvironment extends SandboxEnvironment {
    * asked for cancellation, incremental output or an output cap takes the process path. The
    * caller states intent once; which mechanism delivers it stays in here.
    */
-  private live = new Map<number, { id: string; info: ProcessInfo }>();
+  private live = new Map<number, { id: string; info: ProcessInfo; client: CloudflareSandboxClient }>();
   private nextPid = -1;
   override readonly commands: EnvironmentCommands = {
     run: (command, options = {}) => {
@@ -124,30 +131,35 @@ export class CloudflareEnvironment extends SandboxEnvironment {
     list: async () => [...this.live.values()].map(entry => entry.info),
     connect: async (pid, opts) => {
       const entry = this.live.get(pid); if (!entry) throw processError(`No such process: ${pid}`, 'ESRCH');
-      return this.connectProcess(pid, entry.id, opts ?? {});
+      return this.connectProcess(entry.client, pid, entry.id, opts ?? {});
     },
-    kill: async pid => { const entry = this.live.get(pid); return entry ? this.kill(entry.id) : false; },
+    kill: async pid => { const entry = this.live.get(pid); return entry ? this.kill(entry.client, entry.id) : false; },
     sendStdin: async () => { throw new Error('CloudflareEnvironment: stdin unavailable'); },
     closeStdin: async () => { throw new Error('CloudflareEnvironment: stdin unavailable'); },
   };
   protected override async startCommand(command: Command, options: CommandStartOptions): Promise<CommandHandle> {
     if (options.stdin) throw new Error('CloudflareEnvironment: this transport has no stdin channel');
-    if (options.outputFile) {
-      await this.files.write(options.outputFile, '');
-      await this.files.remove(`${options.outputFile}.exit`);
-      if (options.stderrFile) await this.files.write(options.stderrFile, '');
-      command = wrapForTaskLog(commandLine(command), options.outputFile, options.stderrFile, true);
-    }
-    const started = await this.client.processes.startProcess(commandLine(command), this.sessionId, { cwd: options.cwd === undefined ? this.cwd : this.resolve(options.cwd), env: options.env });
+    const client = this.client;
+    const pinned = typeof this.clientRef === "function"
+      ? new CloudflareEnvironment(client, { cwd: this.cwd, sessionId: this.sessionId, shellPath: this.osInfo.shellPath,
+          defaultTimeoutMs: this.defaultTimeoutMs, fileSystemId: this.routeId })
+      : this;
+    const path = options.outputFile ? this.resolve(options.outputFile) : undefined;
+    const line = path
+      ? await prepareFileCommand(pinned.files, commandLine(command), path, options.stderrFile ? this.resolve(options.stderrFile) : undefined)
+      : commandLine(command);
+    const cwd = options.cwd === undefined ? this.cwd : this.resolve(options.cwd);
+    const started = await client.processes.startProcess(line, this.sessionId, { cwd, env: options.env });
     const pid = started.pid ?? this.nextPid--;
-    this.live.set(pid, { id: started.processId, info: { pid, cmd: commandLine(command), args: [], envs: options.env ?? {}, cwd: options.cwd ?? this.cwd } });
-    return this.connectProcess(pid, started.processId, options);
+    this.live.set(pid, { id: started.processId, client, info: { pid, cmd: line, args: [], envs: options.env ?? {}, cwd } });
+    const handle = await this.connectProcess(client, pid, started.processId, path ? { retainOutput: false } : options);
+    return path ? attachFileOutput(handle, pinned.files, path, options.onStdout, options.retainOutput !== false) : handle;
   }
-  private async connectProcess(pid: number, id: string, options: CommandConnectOptions): Promise<CommandHandle> {
+  private async connectProcess(client: CloudflareSandboxClient, pid: number, id: string, options: CommandConnectOptions): Promise<CommandHandle> {
     let stdout = '', stderr = '', exitCode: number | undefined;
     let disconnected = false, stopped = false;
     const controller = new AbortController();
-    const stream = await this.client.processes.streamProcessLogs(id);
+    const stream = await client.processes.streamProcessLogs(id);
     const done = (async () => {
       try {
         for await (const event of readLogEvents(stream, controller.signal)) {
@@ -158,15 +170,15 @@ export class CloudflareEnvironment extends SandboxEnvironment {
             else { if (options.retainOutput !== false) stderr += data; options.onStderr?.(data); }
           } else if (event.type === 'error' && !stopped) throw new Error(event.data ?? 'Cloudflare command stream failed');
         }
-        if (exitCode === undefined && !stopped && !disconnected) exitCode = await this.exitCodeOf(id);
+        if (exitCode === undefined && !stopped && !disconnected) exitCode = await this.exitCodeOf(client, id);
         return { stdout, stderr, exitCode: stopped ? undefined : exitCode };
-      } finally { if (!disconnected) this.live.delete(pid); }
+      } finally { if (!disconnected && this.live.get(pid)?.id === id && this.live.get(pid)?.client === client) this.live.delete(pid); }
     })();
     done.catch(() => {});
     return {
       pid, get stdout() { return stdout; }, get stderr() { return stderr; }, get exitCode() { return exitCode; },
       wait: () => done,
-      kill: async () => { stopped = true; return this.kill(id); },
+      kill: async () => { stopped = true; return this.kill(client, id); },
       disconnect: async () => { disconnected = true; controller.abort(); await done; },
       sendStdin: async () => { throw new Error('CloudflareEnvironment: stdin unavailable'); },
       closeStdin: async () => { throw new Error('CloudflareEnvironment: stdin unavailable'); },
@@ -193,18 +205,18 @@ export class CloudflareEnvironment extends SandboxEnvironment {
   }
 
   /** Real termination, reported honestly: `false` means the command may still be running. */
-  private async kill(processId: string): Promise<boolean> {
+  private async kill(client: CloudflareSandboxClient, processId: string): Promise<boolean> {
     try {
-      await this.client.processes.killProcess(processId);
+      await client.processes.killProcess(processId);
       return true;
     } catch {
       return false;
     }
   }
 
-  private async exitCodeOf(processId: string): Promise<number | undefined> {
+  private async exitCodeOf(client: CloudflareSandboxClient, processId: string): Promise<number | undefined> {
     try {
-      return (await this.client.processes.getProcess(processId)).process.exitCode;
+      return (await client.processes.getProcess(processId)).process.exitCode;
     } catch {
       return undefined;
     }
@@ -253,6 +265,7 @@ export class CloudflareEnvironment extends SandboxEnvironment {
     if (range !== undefined) {
       const window = await readWindowViaShell(this, this.resolve(path), range);
       if (window !== undefined) return window;
+      if (range.bounded) throw new Error("Sandbox cannot read a bounded output window");
       // Fall through: no `tail`/`head`/`base64` in this image. Correct, just expensive.
     }
     const { content } = await this.client.files.readFile(this.resolve(path), this.sessionId, { encoding: "base64" });

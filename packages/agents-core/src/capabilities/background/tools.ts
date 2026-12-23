@@ -3,7 +3,7 @@ import { defineTool } from "../../tool/define.ts";
 import { ToolAccesses } from "../../tool/access.ts";
 import { globApproval } from "../../tool/support/tool-path.ts";
 import type { Tool, ToolResult } from "../../tool/types.ts";
-import { isBackgroundTaskTerminal, type BackgroundTaskInfo } from "./task.ts";
+import { isBackgroundTaskTerminal, type BackgroundTaskInfo } from "../../tool/background-task.ts";
 import type { BackgroundManager } from "./manager.ts";
 
 function text(s: string, isError = false): ToolResult {
@@ -24,7 +24,7 @@ function formatTaskInfo(info: BackgroundTaskInfo): string {
     outputKind: info.outputRef?.kind,
     outputPath: info.outputRef?.kind === "file" ? info.outputRef.path : undefined,
     outputAddress:
-      info.outputRef?.kind === "conversation" || info.outputRef?.kind === "workflow-run"
+      info.outputRef?.kind === "code-run" || info.outputRef?.kind === "conversation" || info.outputRef?.kind === "workflow-run"
         ? info.outputRef.address
         : undefined,
   });
@@ -88,6 +88,7 @@ export function backgroundStopTool(manager: BackgroundManager): Tool {
       display: { title: `Stop task ${args.task_id}` },
       run: async (): Promise<ToolResult> => {
         const info = manager.getTask(args.task_id);
+        if (!info && await manager.cancelRemote?.(args.task_id)) return text("Cancellation requested for " + args.task_id);
         if (!info) return text(`Task not found: ${args.task_id}`, true);
 
         const trimmed = args.reason?.trim();
@@ -101,6 +102,47 @@ export function backgroundStopTool(manager: BackgroundManager): Tool {
         const result = await manager.stop(args.task_id, reason);
         if (!result) return text(`Failed to stop task: ${args.task_id}`, true);
         return text(`task_id: ${result.taskId}\nstatus: ${result.status}\nreason: ${result.stopReason ?? reason}`);
+      },
+    }),
+  });
+}
+
+/** Session records only. File-backed commands retain Read's path and environment checks. */
+export function backgroundOutputTool(manager: BackgroundManager): Tool {
+  return defineTool({
+    name: "BackgroundOutput",
+    description: [
+      "Read a page of output from a background RunCode program, workflow or subagent started by this conversation.",
+      "Omit cursor to start at the beginning. Pass next_cursor back unchanged to continue. Wait for completion notices instead of polling.",
+      "For commands, use Read on the output_log returned by Bash.",
+    ].join("\n"),
+    parameters: z.object({
+      task_id: z.string().regex(/^[A-Za-z0-9_-]{1,160}$/),
+      cursor: z.string().min(1).max(64).optional(),
+      max_bytes: z.number().int().min(4).max(32 * 1024).optional(),
+    }),
+    resolve: (args) => ({
+      ...globApproval("BackgroundOutput", args.task_id),
+      accesses: ToolAccesses.none(),
+      display: { title: `Read output of ${args.task_id}` },
+      run: async (ctx): Promise<ToolResult> => {
+        const info = manager.getTask(args.task_id);
+        if (!info || (info.parentAddress ?? "main") !== (ctx.address ?? "main")) {
+          return text("Task not found in this conversation.", true);
+        }
+        const kind = info.outputRef?.kind;
+        if (kind === "file") return text("Use Read on the command's output_log.", true);
+        if (kind !== "code-run" && kind !== "workflow-run" && kind !== "conversation") {
+          return text("This task has no session output.", true);
+        }
+        const limit = args.max_bytes ?? 16 * 1024;
+        const page = await manager.readOutputDelta(info.taskId, args.cursor, limit);
+        const fields = {
+          task_id: info.taskId, status: info.status, next_cursor: page.nextCursor,
+          has_more: page.hasMore === true, replace: page.replace === true,
+          output_incomplete: info.outputIncomplete === true,
+        };
+        return { ...text(formatPlainObject(fields) + "\n\n" + page.content), details: fields };
       },
     }),
   });

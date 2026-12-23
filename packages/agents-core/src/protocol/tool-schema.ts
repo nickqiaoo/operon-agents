@@ -8,4 +8,6 @@ export interface ToolSchema {
    * contract for a program calling the tool (Code Mode), which receives the value instead of text.
    */
   readonly outputSchema?: Readonly<Record<string, unknown>>;
+  /** Catalog identity only. Never sent as part of a model's tool definition. */
+  readonly executionVersion?: string;
 }

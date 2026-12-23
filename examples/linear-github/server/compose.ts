@@ -12,14 +12,11 @@ import { ConsoleSink, defaultCapabilities, DiskSessionRepository, sinkLogger, ty
 import { createHarness, type ModelManager } from "operon-agents";
 import {
   allowAllRequests,
-  createManagedHttpServer,
-  DiskManagedSessionMetadataStore,
+  createManagedServer,
+  DiskManagedSessionStore,
   ManagedInvalidRequestError,
   ManagedUnauthorizedError,
-  MemoryEventBroadcaster,
   MemorySessionWork,
-  SessionService,
-  SessionWorker,
   type ManagedEnvironmentRegistry,
 } from "operon-managed-agents/server";
 import { AGENT_ID, SYSTEM_PROMPT } from "./agent-config.ts";
@@ -66,7 +63,7 @@ export async function composeServer(options: ServerOptions) {
     }),
     extensions: [pullRequestExtension(options.github)],
     sessionCapabilities: (ctx) => {
-      const base = defaultCapabilities({ session: ctx });
+      const base = defaultCapabilities(ctx);
       if (sandboxes === undefined) return base;
       // The sandbox lease is session-lived, so it is a capability: closing the session releases
       // it, in reverse order with everything else the session opened.
@@ -75,7 +72,6 @@ export async function composeServer(options: ServerOptions) {
         ...base,
         {
           name: "sandbox-lease",
-          contract: "detachable" as const,
           closeSession: async () => {
             const paused = await sandboxes.releaseSession(sessionId);
             if (!paused && options.log) console.warn(`[sandbox] ${sessionId}: could not pause; the sandbox runs until its timeout`);
@@ -91,7 +87,7 @@ export async function composeServer(options: ServerOptions) {
     },
   });
 
-  const metadataStore = new DiskManagedSessionMetadataStore(join(options.home, "managed"));
+  const metadataStore = new DiskManagedSessionStore(join(options.home, "managed"));
   // An environment per repository, named by it. Nothing to register: the id is parsed, and
   // whether the repository exists (and the credential reaches it) is git's answer at clone time.
   const environments: ManagedEnvironmentRegistry = {
@@ -109,14 +105,15 @@ export async function composeServer(options: ServerOptions) {
       };
     },
   };
-  const broadcaster = new MemoryEventBroadcaster();
-  const work = new MemorySessionWork();
-  const worker = new SessionWorker({ harness, repository, metadataStore, environments, broadcaster, work, defaultAgentId: AGENT_ID });
-  worker.start();
-  const service = new SessionService({
-    work,
+  const apiKey = options.apiKey;
+  const managed = createManagedServer({
+    harness,
     metadataStore,
-    broadcaster,
+    environments,
+    work: new MemorySessionWork(),
+    defaultAgentId: AGENT_ID,
+    ownerKey: "linear-github",
+    heartbeatMs: options.heartbeatMs,
     // Refuse a session whose environment names no repository, before it exists. Parsing is the
     // whole check — nothing is cloned or booted here; the worker does that on first claim.
     validateCreate: ({ environment }) => {
@@ -126,11 +123,6 @@ export async function composeServer(options: ServerOptions) {
         throw new ManagedInvalidRequestError(`environment "${environment.id}" is not a repository ("owner/name")`);
       }
     },
-  });
-  const apiKey = options.apiKey;
-  const managed = createManagedHttpServer({
-    service,
-    ...(options.heartbeatMs !== undefined ? { heartbeatMs: options.heartbeatMs } : {}),
     authorize:
       apiKey === undefined
         ? allowAllRequests
@@ -138,5 +130,5 @@ export async function composeServer(options: ServerOptions) {
             if (request.headers.authorization !== `Bearer ${apiKey}`) throw new ManagedUnauthorizedError();
           },
   });
-  return { managed, service, worker, harness, sandboxes };
+  return { managed, harness, sandboxes };
 }

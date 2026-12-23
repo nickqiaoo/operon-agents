@@ -1,4 +1,5 @@
 import { redactDeep, redactText, type RedactOptions } from "./redact.ts";
+import type { Sink } from "./sinks.ts";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -59,8 +60,8 @@ export interface SinkLoggerOptions {
   readonly redact?: boolean | RedactOptions;
 }
 
-/** A `Logger` that writes structured records to a {@link import("./sinks.ts").Sink}. */
-export function sinkLogger(sink: import("./sinks.ts").Sink, options: SinkLoggerOptions = {}): Logger {
+/** A `Logger` that writes structured records to a {@link Sink}. */
+export function sinkLogger(sink: Sink, options: SinkLoggerOptions = {}): Logger {
   const min = LEVEL_ORDER[options.minLevel ?? "info"];
   const redactOpts: RedactOptions | undefined =
     options.redact === false ? undefined : typeof options.redact === "object" ? options.redact : {};

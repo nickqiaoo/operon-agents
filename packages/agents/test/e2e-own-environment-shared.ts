@@ -46,10 +46,10 @@ async function main(): Promise<void> {
     config: { workDir: dir, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
 
-    const onHarness = await harness.createSession({ workDir: dir });
+    const onHarness = await harness.sessions.create({ workDir: dir });
     check("harness env: the session sees the process-shared servers", (onHarness.mcp?.list() ?? []).map((v) => v.name).join(",") === "ws");
 
-    const sandboxed = await harness.createSession({
+    const sandboxed = await harness.sessions.create({
     workDir: sandboxDir,
     bindings: { environment: new LocalEnvironment(sandboxDir) }
   });

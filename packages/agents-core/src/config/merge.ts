@@ -26,6 +26,7 @@ function mergeOne(base: AgentFrameworkConfig, layer: PartialConfig): AgentFramew
     // merged file keeps "not set" distinct from "set to empty".
     ...pickDefined({
       model: layer.model ?? base.model,
+      modelSettings: layer.modelSettings ?? base.modelSettings,
       agent: layer.agent ?? base.agent,
       tools: layer.tools ?? base.tools,
       disabledTools: layer.disabledTools ?? base.disabledTools,

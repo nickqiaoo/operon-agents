@@ -1,3 +1,5 @@
+import type { McpAnswers, McpClient, McpToolPage } from "./client.ts";
+
 export interface MCPTool {
   readonly name: string;
   readonly description?: string;
@@ -57,6 +59,9 @@ export interface MCPReadResourceResult {
 }
 
 export interface MCPCallToolOptions {
+  readonly inputResponses?: McpAnswers;
+  readonly requestState?: unknown;
+  readonly onProgress?: (progress: { progress: number; total?: number; message?: string }) => void;
   readonly signal?: AbortSignal;
   readonly meta?: Record<string, unknown> | null;
 }
@@ -74,6 +79,9 @@ export interface UnexpectedCloseReason {
 export type UnexpectedCloseListener = (reason: UnexpectedCloseReason) => void;
 
 export interface MCPTransport {
+  readonly clientView?: McpClient;
+  listToolPage?(): Promise<McpToolPage>;
+  onToolsChanged?(listener: () => void): () => void;
   readonly name: string;
   connect(): Promise<void>;
   close(): Promise<void>;

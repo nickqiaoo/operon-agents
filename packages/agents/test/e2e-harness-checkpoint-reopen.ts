@@ -110,7 +110,7 @@ async function main(): Promise<void> {
     ...faux.harnessModel(),
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    const recovered = await harness.resumeSession(handle.id);
+    const recovered = await harness.sessions.resume(handle.id);
     const main = recovered.snapshot().agents.find((entry) => entry.address === "main");
     check("harness reopen: the orphan turn is closed", main?.turn === undefined && main.live === false);
     const lifecycle = (await readAll(reader)).flatMap((record) => (record.type === "event.lifecycle" ? [record.event] : []));

@@ -7,35 +7,38 @@ import type {
   ThinkingLevel,
   ToolSchema,
 } from "../protocol/index.ts";
-import type { SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { ApiOptionsMap, ModelsSimpleStreamOptions, ProviderRequestOptions } from "@earendil-works/pi-ai";
 
 export type { ThinkingBudgets, ThinkingLevel };
 
-/**
- * How the model should behave for one request — the knobs that legitimately vary per agent
- * and per turn. A subset of pi's `SimpleStreamOptions`, under pi's names: connection-tier
- * settings (transport/timeouts/retries/headers) are not part of an agent's configuration
- * surface, and `deferred` returns a handle the turn loop can't stream. Anything else reaches the
- * wire through `providerOptions` if something genuinely needs it.
- *
- * One type serves both `AgentConfig.modelSettings` and `LlmRequest.params` on purpose. They
- * used to be separate look-alike shapes, and the loop forwarded only `thinking` — so a
- * `temperature` set on an agent was silently dropped. Sharing the type makes that class of
- * drift a compile error instead of a silent no-op.
- */
-export type ModelSettings = Readonly<
-  Pick<
-    SimpleStreamOptions,
-    | "temperature"
-    | "maxTokens"
-    | "reasoning"
-    | "thinkingBudgets"
-    | "toolChoice"
-    | "samplingParams"
-    | "cacheRetention"
-    | "metadata"
-  >
->;
+/** Owned by the host, the running turn, or the provider's auth store. Session settings
+ * are serializable and can come from a remote client or a project file. */
+type RuntimeOption = keyof ProviderRequestOptions | "transformHeaders" | "onProviderStreamEvent"
+  | "sessionId" | "transport" | "websocketConnectTimeoutMs" | "deferred";
+
+export const RUNTIME_OPTIONS = {
+  signal: true, telemetry: true, apiKey: true, fetch: true, env: true, headers: true, identity: true,
+  timeoutMs: true, maxRetries: true, maxRetryDelayMs: true, transport: true, websocketConnectTimeoutMs: true,
+  onPayload: true, onResponse: true, onProviderStreamEvent: true, transformHeaders: true,
+  sessionId: true, deferred: true,
+} satisfies Record<RuntimeOption, true>;
+
+/** Additional host-only options on specific pi APIs. */
+export const PROVIDER_CONNECTION_OPTIONS = {
+  client: true, bearerToken: true, profile: true, azureBaseUrl: true, azureResourceName: true,
+} as const;
+
+/** Options keyed by the resolved model's pi API, e.g. `"openai-responses"`. The API
+ * determines the type of toolChoice, reasoning controls and other native fields. */
+export type ModelProviderOptions = {
+  readonly [A in keyof ApiOptionsMap]?: Readonly<Omit<ApiOptionsMap[A], RuntimeOption | keyof typeof PROVIDER_CONNECTION_OPTIONS>>;
+};
+
+/** Common generation settings on agents, sessions and individual requests. The
+ * matching API entry takes precedence over the common settings for that request. */
+export type ModelSettings = Readonly<Omit<ModelsSimpleStreamOptions, RuntimeOption>> & {
+  readonly providerOptions?: ModelProviderOptions;
+};
 
 export interface LlmRequest {
   readonly systemPrompt?: string;
@@ -44,6 +47,8 @@ export interface LlmRequest {
    *  by `system` messages in `messages` (pi's `toolsAdded`). */
   readonly tools?: readonly ToolSchema[];
   readonly params?: ModelSettings;
+  /** Flat, trusted per-request overrides and callbacks installed by the host or extensions.
+   * For model selection across APIs use `params.providerOptions` instead. */
   readonly providerOptions?: Readonly<Record<string, unknown>>;
 }
 
@@ -54,8 +59,7 @@ export interface HttpExchange {
   readonly headers: Readonly<Record<string, string>>;
 }
 
-export interface CallOptions {
-  readonly signal?: AbortSignal;
+export interface CallOptions extends Readonly<Pick<ModelsSimpleStreamOptions, "signal" | "telemetry" | "onProviderStreamEvent">> {
   /**
    * Called after every HTTP request, failed ones included, unlike pi's `onResponse`. Not called
    * for APIs that accept no custom `fetch`: Google, Vertex and Bedrock.

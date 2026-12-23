@@ -14,7 +14,7 @@ export const DESCRIPTION_PARAM_DESCRIPTION =
   'Clear, concise description of what this program does in active voice, 5-10 words (shown in the UI). Examples: "Count TODO markers across packages"; "Read failing test and its fixture".';
 
 export const BACKGROUND_PARAM_DESCRIPTION =
-  "Run the program detached and return a task_id immediately — for a long program (polling, many slow tool calls) that should not hold the turn. Its console output and final result go to a log file whose path the result names; Read that file when you need it; a completion notice arrives on its own — do not poll. Requires the background capability.";
+  "Run the program detached and return a task_id immediately — for a long program (polling, many slow tool calls) that should not hold the turn. Use BackgroundOutput with that task_id for console output and the final result. A completion notice arrives automatically. Do not poll. Requires the background capability.";
 
 export interface RunCodePromptInput {
   /** The members of `declare const tools: { … }`, already rendered (see `declarations.ts`). */
@@ -22,6 +22,7 @@ export interface RunCodePromptInput {
   readonly maxOutputBytes: number;
   /** True when the other tools are reachable only through a program (`hide: "all"`). */
   readonly hidesAll: boolean;
+  readonly allowBackground?: boolean;
   /**
    * Present under `hide: "catalog"`: the declared tools are a budgeted slice of a larger set that
    * is reachable only through the program; `shown` of `total` are declared below.
@@ -42,6 +43,7 @@ export function runCodeDescription(input: RunCodePromptInput): string {
     : input.hidesAll
       ? "\n\nMost tools are reachable ONLY through this program; the few listed beside it are the exceptions."
       : "";
+  const backgroundNote = input.allowBackground === false ? "" : `\n- A long program (polling, many slow calls) can run detached: pass \`run_in_background: true\`; use BackgroundOutput with its task_id to read console output and the result. A detached program cannot pause for an approval — a call that needs one fails inside it.`;
   const heading = catalog === undefined
     ? "## Available tools"
     : partial
@@ -59,8 +61,7 @@ Use it when the same operation applies to many items (read N files and grep each
 - What you \`return\` comes back to you — make it the answer: structured data (objects, arrays) rather than prose, summarized inside the program instead of raw file contents. \`console.log\` lines come back too, after the return value under "Logs:"; use them for notes along the way, not for the result. Output beyond ${cap} is cut, logs first.
 - The program runs in a fresh, isolated environment: no filesystem, network, timers, imports, or state from earlier calls. Every effect goes through \`tools.*\`, with the same permissions as a direct call.
 - When the program finishes, unawaited promises are discarded silently — await everything you need.
-- \`ALL_TOOLS\` lists every callable tool as \`{ name, description }\`, including any not declared below. \`await searchTools("github issues")\` returns the best matches with their full declarations (\`{ name, description, declaration }[]\`; also \`searchTools({ query, limit })\`) — never guess a tool's arguments: look it up, then call it as \`tools[name](args)\`.
-- A long program (polling, many slow calls) can run detached: pass \`run_in_background: true\`; its console output and result go to a log file you Read later (the result names the path). A detached program cannot pause for an approval — a call that needs one fails inside it.
+- \`ALL_TOOLS\` lists every callable tool as \`{ name, description }\`, including any not declared below. \`await searchTools("github issues")\` returns the best matches with their full declarations (\`{ name, description, declaration }[]\`; also \`searchTools({ query, limit })\`) — never guess a tool's arguments: look it up, then call it as \`tools[name](args)\`.${backgroundNote}
 
 ${heading}
 \`\`\`ts

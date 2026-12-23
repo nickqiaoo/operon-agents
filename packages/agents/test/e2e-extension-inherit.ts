@@ -37,21 +37,21 @@ async function main(): Promise<void> {
   const harness = createHarness({ ...faux.harnessModel(), extensions: [capture] });
   const create = (options: Parameters<ExtensionHostContext["createSession"]>[0]) => host!.createSession(options);
 
-  const lead = await harness.createSession();
+  const lead = await harness.sessions.create();
   const onDefault = await create({ from: lead.id, inherit: ["model"] });
-  check("default: a source on the harness default has no model to copy", harness.getSession(onDefault.id)?.modelSetting === undefined);
+  check("default: a source on the harness default has no model to copy", harness.sessions.get(onDefault.id)?.modelSetting === undefined);
 
   lead.setModel("faux/other");
   const inherited = await create({ from: lead.id, inherit: ["model"] });
-  check("loaded: the source's current model is copied", harness.getSession(inherited.id)?.modelSetting === "faux/other");
+  check("loaded: the source's current model is copied", harness.sessions.get(inherited.id)?.modelSetting === "faux/other");
   const own = await create({ from: lead.id, inherit: ["model"], config: { model: "faux/third" } });
-  check("own: a model the new session names wins", harness.getSession(own.id)?.modelSetting === "faux/third");
+  check("own: a model the new session names wins", harness.sessions.get(own.id)?.modelSetting === "faux/third");
   const plain = await create({ from: lead.id });
-  check("opt-in: without inherit the model is not copied", harness.getSession(plain.id)?.modelSetting === undefined);
+  check("opt-in: without inherit the model is not copied", harness.sessions.get(plain.id)?.modelSetting === undefined);
 
-  await harness.closeSession(lead.id);
+  await harness.sessions.close(lead.id);
   const fromStored = await create({ from: lead.id, inherit: ["model"] });
-  check("stored: a source that is not loaded is read where it is stored", harness.getSession(lead.id) === undefined && harness.getSession(fromStored.id)?.modelSetting === "faux/other");
+  check("stored: a source that is not loaded is read where it is stored", harness.sessions.get(lead.id) === undefined && harness.sessions.get(fromStored.id)?.modelSetting === "faux/other");
 
   check("refused: inherit needs from", await rejects(() => create({ inherit: ["model"] }), "needs one"));
   check("refused: an unknown setting", await rejects(() => create({ from: lead.id, inherit: ["tools" as "model"] }), "`inherit` lists settings"));

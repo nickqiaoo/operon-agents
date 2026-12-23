@@ -28,7 +28,7 @@
     "clean": "rm -rf dist *.tsbuildinfo",
     "build": "pnpm --filter operon-agents-core build && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "for f in src/test/e2e*.ts; do echo \"\\n▶ $f\"; node --experimental-strip-types --no-warnings \"$f\" || exit 1; done",
+    "test": "node ../../scripts/run-tests.mjs src/test",
     "prepack": "pnpm build"
   },
   "dependencies": {

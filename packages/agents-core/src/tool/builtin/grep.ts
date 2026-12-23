@@ -1,16 +1,26 @@
 import { normalize } from "node:path";
 import { z } from "zod";
-import { isAbortError } from "../../loop/errors.ts";
+import { isAbortError } from "../../conversation/errors.ts";
 import { defineTool } from "../define.ts";
+import type { PathClass } from "../policies/path-access.ts";
 import { isSensitiveFile, SENSITIVE_DOT_VARIANT_SUFFIXES } from "../policies/sensitive.ts";
 import { resolveRgCommand, rgUnavailableMessage } from "../support/rg-locator.ts";
-import { runRipgrep, stillRunningNote, type RipgrepRunOutcome, type RipgrepRunResult } from "../support/ripgrep-run.ts";
+import {
+  formatRipgrepError,
+  relativizeIfUnder,
+  ripgrepFailure,
+  ripgrepRanOutOfThreads,
+  runRipgrep,
+  splitRgLines,
+  stillRunningNote,
+  stripTrailingCarriageReturn,
+  type RipgrepRunOutcome,
+} from "../support/ripgrep-run.ts";
 import { ToolResultBuilder } from "../support/result-builder.ts";
 import { globApproval, resolveToolPath, SEARCH_ACCESS_POLICY } from "../support/tool-path.ts";
 import type { Environment } from "../environment.ts";
 import type { ToolResult } from "../types.ts";
 
-type PathClass = "posix" | "win32";
 const NUL = "\u0000";
 
 const GrepInput = z.object({
@@ -180,12 +190,12 @@ async function execution(
 
   const runOptions = { timeoutMs: DEFAULT_TIMEOUT_MS, maxOutputBytes: MAX_OUTPUT_BYTES };
   let outcome = await runRipgrep(environment, buildRgArgs(rgPath, args, searchPaths), signal, runOptions);
-  const earlyExit = mapNonResult(outcome);
+  const earlyExit = ripgrepFailure("Grep", outcome);
   if (earlyExit) return earlyExit;
   let runResult = (outcome as Extract<RipgrepRunOutcome, { kind: "result" }>).result;
-  if (shouldRetryRipgrepEagain(runResult)) {
+  if (ripgrepRanOutOfThreads(runResult)) {
     outcome = await runRipgrep(environment, buildRgArgs(rgPath, args, searchPaths, true), signal, runOptions);
-    const retryExit = mapNonResult(outcome);
+    const retryExit = ripgrepFailure("Grep", outcome);
     if (retryExit) return retryExit;
     runResult = (outcome as Extract<RipgrepRunOutcome, { kind: "result" }>).result;
   }
@@ -196,7 +206,7 @@ async function execution(
   // An `undefined` code is not a failure — it means the run was cut short (timeout kill, or
   // a backend that cannot confirm completion), and the partial output is still usable.
   if (exitCode !== undefined && exitCode !== 0 && exitCode !== 1 && !timedOut) {
-    return errResult(formatRipgrepError(exitCode, stderrText, truncated));
+    return errResult(formatRipgrepError("grep", exitCode, stderrText, truncated ? MAX_OUTPUT_BYTES : undefined));
   }
 
   const mode = args.output_mode ?? "files_with_matches";
@@ -276,32 +286,6 @@ async function execution(
   const builder = new ToolResultBuilder();
   builder.write(combined);
   return builder.ok(sideChannelMessages.join("\n"));
-}
-
-/** Map an aborted/exec-error outcome to a tool result, or null when ripgrep ran. */
-function mapNonResult(outcome: RipgrepRunOutcome): ToolResult | null {
-  if (outcome.kind === "aborted") return errResult("Grep aborted");
-  if (outcome.kind === "exec-error") {
-    return errResult(
-      outcome.isEnoent
-        ? rgUnavailableMessage(outcome.error)
-        : outcome.error instanceof Error
-          ? outcome.error.message
-          : String(outcome.error),
-    );
-  }
-  return null;
-}
-
-function shouldRetryRipgrepEagain(result: RipgrepRunResult): boolean {
-  // No exit code means the run was cut short, not that rg failed to spawn threads — a
-  // retry would just hit the same timeout.
-  if (result.exitCode === undefined) return false;
-  return result.exitCode !== 0 && result.exitCode !== 1 && !result.timedOut && isEagainRipgrepError(result.stderrText);
-}
-
-function isEagainRipgrepError(stderr: string): boolean {
-  return stderr.includes("os error 11") || stderr.includes("Resource temporarily unavailable");
 }
 
 async function sortFilesWithMatchesByMtime(
@@ -390,13 +374,6 @@ function buildRgArgs(rgPath: string, args: GrepInput, searchPaths: readonly stri
   return cmd;
 }
 
-function splitRgLines(text: string): string[] {
-  if (text === "") return [];
-  const lines = text.split("\n");
-  while (lines.length > 0 && lines.at(-1) === "") lines.pop();
-  return lines.map((line) => stripTrailingCarriageReturn(line));
-}
-
 function parseRipgrepOutput(text: string, mode: GrepMode): ParsedGrepLine[] {
   if (text === "") return [];
   if (!text.includes(NUL)) {
@@ -477,17 +454,6 @@ function formatDisplayLine(
   return text;
 }
 
-function relativizeIfUnder(candidate: string, base: string, pathClass: PathClass): string {
-  const normCandidate = normalize(candidate);
-  const normBase = normalize(base);
-  const comparableCandidate = pathClass === "win32" ? normCandidate.toLowerCase() : normCandidate;
-  const comparableBase = pathClass === "win32" ? normBase.toLowerCase() : normBase;
-  if (comparableCandidate === comparableBase) return ".";
-  const prefix = comparableBase.endsWith("/") ? comparableBase : comparableBase + "/";
-  if (comparableCandidate.startsWith(prefix)) return normCandidate.slice(prefix.length);
-  return normCandidate;
-}
-
 function omitIncompleteTrailingRecord(text: string, mode: GrepMode): string {
   if (!text.includes(NUL)) return omitIncompleteTrailingLine(text);
   if (mode === "files_with_matches") {
@@ -527,23 +493,6 @@ function omitIncompleteTrailingRecord(text: string, mode: GrepMode): string {
 function omitIncompleteTrailingLine(text: string): string {
   const lastNewline = text.lastIndexOf("\n");
   return lastNewline >= 0 ? text.slice(0, lastNewline) : "";
-}
-
-function formatRipgrepError(exitCode: number, stderrText: string, truncated: boolean): string {
-  const stderr = stderrText.trim();
-  if (stderr.length === 0) return `Failed to grep: ripgrep exited with code ${String(exitCode)}`;
-  const summary = summarizeRipgrepStderr(stderr);
-  const lines = [`Failed to grep: ${summary}`, "", "ripgrep stderr:", stderr];
-  if (truncated) lines.push(`[output truncated at ${String(MAX_OUTPUT_BYTES)} bytes]`);
-  return lines.join("\n");
-}
-
-function summarizeRipgrepStderr(stderr: string): string {
-  const lines = splitRgLines(stderr)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  const errorLine = lines.findLast((line) => line.toLowerCase().startsWith("error:"));
-  return errorLine ?? lines.at(-1) ?? "ripgrep error";
 }
 
 function filterSensitiveLines(
@@ -605,10 +554,6 @@ function noLineNumberContentSeparatorIndex(line: string, pathClass: PathClass): 
 function contentPayloadPathSeparator(payload: string): ":" | "-" {
   const m = /^(\d+)([:-])/.exec(payload);
   return m?.[2] === "-" ? "-" : ":";
-}
-
-function stripTrailingCarriageReturn(value: string): string {
-  return value.endsWith("\r") ? value.slice(0, -1) : value;
 }
 
 function formatCountSummary(lines: readonly ParsedGrepLine[], redactedSensitive: boolean): string {

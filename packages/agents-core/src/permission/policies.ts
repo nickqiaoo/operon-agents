@@ -1,20 +1,22 @@
+import * as pathe from "pathe";
+import { sourceNameOf } from "../tool/identity.ts";
 import { isSensitiveFile } from "../tool/policies/sensitive.ts";
 import { isWithinDirectory, relativePathParts, type PathClass } from "../tool/policies/path-access.ts";
 import { isReadOnlyBashCommand } from "../tool/support/bash-read-only.ts";
 import {
   findGitWorkTreeMarker,
+  isInsideBareRepository,
   isGitControlPath,
   type GitWorkTreeMarker,
   type GitWorkTreeEnvironment,
 } from "../tool/support/git-worktree.ts";
 import type { ToolFileAccess } from "../tool/access.ts";
 import { matchPermissionRule, type PermissionRuleMatch } from "./matches-rule.ts";
-import { parseSessionGrantKey, callScopeName, ruleAppliesTo } from "./environment-scope.ts";
+import { grantPrefix, parseSessionGrantKey, callScopeName, ruleAppliesTo } from "./environment-scope.ts";
 import type {
   PermissionMode,
   PermissionPolicy,
   PermissionPolicyContext,
-  PermissionPolicyResult,
   PermissionRule,
   PermissionRuleDecision,
   PermissionRuleScope,
@@ -60,7 +62,7 @@ function scopeOf(state: PermissionState, ctx: PermissionPolicyContext): CallScop
 const USER_CONFIGURED_SCOPES = new Set<PermissionRuleScope>(["turn-override", "project", "user"]);
 
 const DEFAULT_APPROVE_TOOLS = new Set([
-  "Read", "Grep", "Glob", "SetTodoList", "TodoList", "BackgroundList",
+  "Read", "Grep", "Glob", "SetTodoList", "TodoList", "BackgroundList", "BackgroundOutput",
   "TaskCreate", "TaskUpdate", "TaskList", "TaskGet",
   "CronList", "WebSearch", "WebFetch", "Agent", "AskUserQuestion", "Skill",
   "GetGoal", "SetGoalBudget", "UpdateGoal",
@@ -76,7 +78,7 @@ function firstMatchingRule(
 ): PermissionRuleMatch | undefined {
   for (const rule of rules) {
     if (rule.decision !== decision) continue;
-    const match = matchPermissionRule({ rule, toolName: ctx.toolCall.name, execution: ctx.plan });
+    const match = matchPermissionRule({ rule, toolName: sourceNameOf(ctx), execution: ctx.plan });
     if (match !== undefined) return match;
   }
   return undefined;
@@ -134,7 +136,7 @@ export function createPolicies(
     return probe;
   };
   return [
-    // PreToolUse hook returned a block → deny. [STAGED slot: user HookEngine]
+    // Reserved for host policies. User hook decisions are applied during plan review.
     slot("pre-tool-call-hook"),
 
     // yolo mode + AskUserQuestion → deny.
@@ -181,12 +183,15 @@ export function createPolicies(
       name: "session-approval-history",
       evaluate(ctx) {
         const scope = callScopeName(ctx.environment);
-        for (const key of state.sessionApprovalRulePatterns()) {
+        const keys = state.sessionApprovalRulePatterns();
+        if (keys.length === 0) return undefined;
+        const prefix = grantPrefix(ctx);
+        for (const key of keys) {
           const { environment, pattern } = parseSessionGrantKey(key);
-          if (environment !== scope) continue;
+          if (environment !== scope || !pattern.startsWith(prefix)) continue;
           const match = matchPermissionRule({
-            rule: { decision: "allow", scope: "session-runtime", pattern, reason: "approve for session" },
-            toolName: ctx.toolCall.name,
+            rule: { decision: "allow", scope: "session-runtime", pattern: pattern.slice(prefix.length), reason: "approve for session" },
+            toolName: sourceNameOf(ctx),
             execution: ctx.plan,
           });
           if (match !== undefined) {
@@ -285,11 +290,17 @@ export function createPolicies(
     // the same answer. Unrecognized commands return undefined and continue down the chain.
     {
       name: "bash-read-only-approve",
-      evaluate(ctx) {
+      async evaluate(ctx) {
         if (ctx.toolCall.name !== "Bash") return undefined;
-        const command = (ctx.args as { command?: unknown } | undefined)?.command;
-        if (typeof command !== "string") return undefined;
-        return isReadOnlyBashCommand(command) ? { kind: "approve", reason: { bash_read_only: true } } : undefined;
+        const { command, cwd } = (ctx.args ?? {}) as { command?: unknown; cwd?: unknown };
+        if (typeof command !== "string" || !isReadOnlyBashCommand(command)) return undefined;
+        // Reading with git is only as safe as the repository it finds (`gh` runs git too).
+        if (/\b(?:git|gh)\b/.test(command)) {
+          const scope = scopeOf(state, ctx);
+          const at = typeof cwd === "string" ? pathe.resolve(scope.cwd, cwd) : scope.cwd;
+          if (scope.environment === undefined || await isInsideBareRepository(scope.environment, at)) return undefined;
+        }
+        return { kind: "approve", reason: { bash_read_only: true } };
       },
     },
 

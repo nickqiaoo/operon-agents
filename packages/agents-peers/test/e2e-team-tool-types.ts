@@ -54,7 +54,7 @@ async function leadReceivesTheTypes(): Promise<void> {
     })],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } },
   });
-  const lead = await harness.createSession();
+  const lead = await harness.sessions.create();
   let teamTool: unknown;
   faux.setResponses([
     (context) => {

@@ -67,7 +67,7 @@ async function testResumeSteering(mode: "complete" | "gated" | "reinterrupt" | "
     fauxAssistantMessage("consumed late messages", { stopReason: "stop" }),
   ]);
   try {
-    const session = await harness.createSession({
+    const session = await harness.sessions.create({
     bindings: { agent: defineAgent({ name: "picker", model, instructions: "x", tools: [pick] }) }
   });
     const first = await session.prompt("pick");
@@ -176,7 +176,7 @@ async function main(): Promise<void> {
     infrastructure: () => ({ sessionRepository: new DiskSessionRepository(home) }),
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    const session1 = await harness1.createSession({
+    const session1 = await harness1.sessions.create({
     bindings: { agent: picker }
   });
     const sessionId = session1.id;
@@ -196,7 +196,7 @@ async function main(): Promise<void> {
     infrastructure: () => ({ sessionRepository: new DiskSessionRepository(home) }),
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-    const session2 = await harness2.resumeSession(sessionId, {
+    const session2 = await harness2.sessions.resume(sessionId, {
     bindings: { agent: picker }
   });
     check("input-resume: reopened durable pause reports interrupted", session2.status.state === "interrupted");

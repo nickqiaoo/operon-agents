@@ -19,7 +19,6 @@ export type { WorkflowSnapshot, WorkflowSnapshotStatus } from "../../agent/workf
 export function workflowCapability(manager: WorkflowManager = new WorkflowManager()): Capability {
   return {
     name: "workflow",
-    contract: "detachable",
     service: manager,
     openSession: (ctx) => {
       // Bookkeeping goes through the SessionStore, never the Environment: without a durable

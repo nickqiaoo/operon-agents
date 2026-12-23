@@ -22,16 +22,13 @@
  *
  * ── Running in the background ──
  *
- * A long program (polling, many slow tool calls) need not hold the turn. Started with
- * `run_in_background`, or moved there while running (the session's `detachTool`), it becomes a
- * background task whose log the model `Read`s; its console lines, each nested call's
- * outcome and the final result go to a log file on the environment, the way a background command's
- * bytes do. A program in the background has no turn to pause, so an approval nobody can give
- * fails inside it instead — the same as with no journal.
+ * The execution owns the console stream from the first line. An explicit background
+ * request or a successful requestDetach promotes output to a dedicated session record shard.
+ * The task joins the same program. Once detached it cannot pause its original turn.
  */
 import { z } from "zod";
-import { asTaskRegistrar, CodeBackgroundTask, defineTool, prepareBackgroundLog, searchDeferredTools, ToolAccesses, writeTextFile } from "operon-agents-core";
-import type { ApprovalResponse, ImageContent, Environment, NestedCallInterrupt, Tool, ToolResult, ToolResultContent, ToolRunContext, ToolSchema } from "operon-agents-core";
+import { CodeBackgroundTask, defineTool, searchDeferredTools, ToolAccesses } from "operon-agents-core";
+import type { ApprovalResponse, ImageContent, NestedCallInterrupt, PendingApprovalInterrupt, Tool, ToolResult, ToolResultContent, ToolRunContext, ToolSchema } from "operon-agents-core";
 import { briefOf, renderToolDeclarations, scriptNames } from "./declarations.ts";
 import { BACKGROUND_PARAM_DESCRIPTION, CODE_PARAM_DESCRIPTION, DESCRIPTION_PARAM_DESCRIPTION, RUN_CODE_NAME } from "./prompt.ts";
 import { ToolCallFailure } from "./runtime.ts";
@@ -71,6 +68,8 @@ export interface RunCodeJournalStore {
 export interface RunCodeToolOptions {
   readonly runtime: CodeRuntime;
   readonly limits?: Partial<RunCodeLimits>;
+  /** Disable both starting detached and moving a running program to the background. */
+  readonly allowBackground?: boolean;
   /** Tools a program may never call, on top of RunCode itself. */
   readonly exclude?: readonly string[];
   /** The description to advertise. The extension replaces it per request with the declarations rendered in. */
@@ -103,6 +102,10 @@ export interface RunCodeDetails {
   readonly divergedAt?: number;
   /** Present when the program went to the background: the task to read its output from. */
   readonly taskId?: string;
+  /** Foreground output retained after exceeding the in-memory threshold. */
+  readonly outputAddress?: string;
+  /** The foreground result is valid, but a complete output record was not confirmed. */
+  readonly outputIncomplete?: true;
   readonly movedToBackground?: boolean;
 }
 
@@ -111,6 +114,8 @@ export interface RunCodeSuspendState {
   readonly version: 1;
   /** Sequence number of the nested call waiting for the answer. */
   readonly pendingCall: number;
+  /** The original program input and the engine's private review of the resolved call. */
+  readonly pending?: { readonly name: string; readonly args: string; readonly review?: PendingApprovalInterrupt };
   readonly journalKey: string;
 }
 
@@ -137,18 +142,17 @@ type Journal = Record<string, JournalEntry>;
 
 const JOURNAL_KEY_PREFIX = "code-mode:journal:";
 const PAUSING = "the program is pausing for the user's approval";
-/** How often the background log on the environment is rewritten while a program runs. */
-const LOG_FLUSH_INTERVAL_MS = 250;
-
 const RunCodeInput = z.object({
   code: z.string().describe(CODE_PARAM_DESCRIPTION),
   description: z.string().describe(DESCRIPTION_PARAM_DESCRIPTION),
   run_in_background: z.boolean().optional().describe(BACKGROUND_PARAM_DESCRIPTION),
 });
+// Reject a stale background request instead of silently running it in the foreground.
+const ForegroundInput = RunCodeInput.omit({ run_in_background: true }).strict();
 
 /** How a program run ends, before it is rendered for the model. */
 type ProgramOutcome =
-  | { readonly kind: "result"; readonly result: ToolResult; readonly isError: boolean }
+  | { readonly kind: "result"; readonly result: ToolResult; readonly isError: boolean; readonly aborted?: boolean; readonly answer?: string }
   | { readonly kind: "paused"; readonly request: RunCodeApprovalRequest; readonly state: RunCodeSuspendState };
 
 export function createRunCodeTool(options: RunCodeToolOptions): Tool {
@@ -157,10 +161,10 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
   return defineTool({
     name: RUN_CODE_NAME,
     description: options.description,
-    parameters: RunCodeInput,
+    parameters: options.allowBackground === false ? ForegroundInput : RunCodeInput,
     // The program is what the `auto`-mode judge should read; each nested call is judged on its own.
     toAutoApprovalInput: (args) => args.code,
-    resolve(args) {
+    resolve(args: z.infer<typeof RunCodeInput>) {
       if (args.description.trim().length === 0) throw new Error("description must not be empty");
       return {
         approvalRule: RUN_CODE_NAME,
@@ -181,56 +185,37 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
     if (dispatch === undefined) {
       return errorResult("RunCode needs an engine that supports nested tool calls (ToolRunContext.dispatch); this one does not provide it.");
     }
-    const registrar = asTaskRegistrar(ctx.background);
-    if (runInBackground && registrar === undefined) {
-      return errorResult("run_in_background requested but this session has no background capability; run the program in the foreground.");
-    }
-
-    // The program runs on its OWN controller, bridged from the turn's signal only while the
-    // program is attached: moving it to the background drops the bridge, so the end of the
-    // turn no longer kills it.
-    const controller = new AbortController();
-    const bridge = (): void => controller.abort();
-    if (ctx.signal.aborted) controller.abort();
-    else ctx.signal.addEventListener("abort", bridge, { once: true });
-    let detached = runInBackground;
-    const detachable = registrar !== undefined && (runInBackground || ctx.detachSignal !== undefined);
-    const log = detachable ? await TaskLog.open(ctx.environment) : undefined;
-
-    const program = runProgram({
-      code,
-      description,
-      ctx,
-      dispatch,
-      signal: controller.signal,
-      canPause: () => !detached && options.journal !== undefined,
-      onLine: (line) => {
-        if (!detached) ctx.onUpdate?.({ kind: "stdout", text: line });
-        log?.append(line);
+    let pausing = false;
+    const response = await ctx.runTask<ProgramOutcome>({
+      background: runInBackground,
+      detachable: options.allowBackground !== false,
+      canDetach: () => !pausing,
+      output: {
+        kind: "records",
+        final: outcome => {
+          if (outcome.kind === "paused") return { type: "error", text: "Waiting for approval" };
+          if (outcome.aborted) return { type: "error", text: "Stopped" };
+          return { type: outcome.isError ? "error" : "result", text: outcome.answer ?? textOf(outcome.result.content) };
+        },
       },
+      run: attached => runProgram({
+        code, description, ctx, dispatch, signal: ctx.signal,
+        canPause: () => attached() && options.journal !== undefined,
+        onPausing: () => { pausing = true; },
+        onLine: line => { ctx.output.tryWrite(line + "\n"); },
+      }),
+      adapter: ({ wait, stop, outputAddress }) => new CodeBackgroundTask(async () => {
+        const outcome = await wait();
+        if (outcome.kind === "paused") return { ok: false, stopReason: "Approval unavailable in background" };
+        if (outcome.aborted && ctx.signal.aborted) throw new DOMException("Program stopped", "AbortError");
+        return { ok: !outcome.isError, result: outcome.answer, ...(outcome.isError ? { stopReason: firstLine(textOf(outcome.result.content)) } : {}) };
+      }, description, {
+        outputAddress: outputAddress!, environment: ctx.environment, parentAddress: ctx.address,
+        toolCallId: ctx.toolCallId, abort: stop,
+      }),
     });
-
-    /** Hand the running program to the background: register the task, unhook it from the turn. */
-    const moveToBackground = (): ToolResult => {
-      ctx.signal.removeEventListener("abort", bridge);
-      detached = true;
-      const taskId = registrar!.registerTask(
-        new CodeBackgroundTask(
-          async () => {
-            const outcome = await program;
-            const done = outcome.kind === "result"
-              ? outcome
-              : { isError: true, result: errorResult(`the program needed an approval (${outcome.request.toolName}) that a background program cannot wait for`) };
-            log!.append(done.isError ? "--- failed ---" : "--- result ---");
-            log!.append(textOf(done.result.content));
-            await log!.close();
-            return { ok: !done.isError, ...(done.isError ? { stopReason: firstLine(textOf(done.result.content)) } : {}) };
-          },
-          description,
-          { logPath: log!.path, environment: ctx.environment, parentAddress: ctx.address, toolCallId: ctx.toolCallId, abort: () => controller.abort() },
-        ),
-      );
-      ctx.onUpdate?.({ kind: "custom", customKind: "detached", customData: { taskId } });
+    if (response.kind === "detached") {
+      const { taskId } = response;
       return {
         content: [
           {
@@ -240,39 +225,21 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
               `program: ${description}`,
               "automatic_notification: true",
               "",
-              `output_log: ${log!.path}`,
+              `task_id: ${taskId}`,
               "",
-              `next_step: A completion notice arrives automatically. Read ${log!.path} for the program's console output so far and, once it ends, its result. Do not poll.`,
+              `next_step: A completion notice arrives automatically. Use BackgroundOutput with task_id ${taskId} for console output and the final result. Do not poll.`,
             ].join("\n"),
           },
         ],
         details: { dispatches: [], toolCalls: 0, truncated: false, replayed: 0, taskId, movedToBackground: true } satisfies RunCodeDetails,
       };
-    };
-
-    if (runInBackground) return moveToBackground();
-
-    let outcome: ProgramOutcome;
-    if (detachable && ctx.detachSignal !== undefined) {
-      const detachSignal = ctx.detachSignal;
-      ctx.onUpdate?.({ kind: "custom", customKind: "detachable" }); // UI: offer "move to background"
-      const detachRequested = new Promise<"detach">((resolve) => {
-        if (detachSignal.aborted) resolve("detach");
-        else detachSignal.addEventListener("abort", () => resolve("detach"), { once: true });
-      });
-      const winner = await Promise.race([program.then(() => "done" as const), detachRequested]);
-      if (winner === "detach") return moveToBackground();
-      ctx.signal.removeEventListener("abort", bridge);
-      outcome = await program;
-      await log?.close();
-    } else {
-      try {
-        outcome = await program;
-      } finally {
-        ctx.signal.removeEventListener("abort", bridge);
-      }
     }
+    const outcome = response.value;
     if (outcome.kind === "paused") ctx.suspend({ kind: "approval", display: outcome.request }, outcome.state);
+    if (response.outputAddress || response.outputIncomplete) {
+      const retention = response.outputIncomplete ? { outputIncomplete: true } : { outputAddress: response.outputAddress };
+      return { ...outcome.result, details: { ...outcome.result.details as RunCodeDetails, ...retention } };
+    }
     return outcome.result;
   }
 
@@ -284,6 +251,7 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
     readonly signal: AbortSignal;
     /** Whether an approval nobody can give may pause the run right now (attached, with a journal). */
     readonly canPause: () => boolean;
+    readonly onPausing: () => void;
     readonly onLine: (line: string) => void;
   }
 
@@ -299,12 +267,15 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
     // ── continuation of a paused program ──
     const resume = continuationOf(ctx);
     const journalKey = resume?.journalKey ?? `${JOURNAL_KEY_PREFIX}${ctx.toolCallId}`;
-    const journal: Journal = resume !== undefined && options.journal !== undefined ? ((await options.journal.get<Journal>(resume.journalKey)) ?? {}) : {};
+    const journal = resume ? await options.journal?.get<Journal>(resume.journalKey) : {};
+    if (!journal) {
+      return { kind: "result", isError: true, result: errorResult("Cannot resume RunCode without its replay journal.") };
+    }
     let replaying = resume !== undefined;
     let replayed = 0;
     let divergedAt: number | undefined;
     const inFlight = new Set<Promise<unknown>>();
-    let pause: { readonly sequence: number; readonly interrupt: NestedCallInterrupt } | undefined;
+    let pause: { readonly sequence: number; readonly interrupt: NestedCallInterrupt; readonly pending: RunCodeSuspendState["pending"] } | undefined;
     const pauseController = new AbortController();
     const signal = AbortSignal.any([run.signal, pauseController.signal]);
 
@@ -345,8 +316,14 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
         try {
           // The call that asked for the approval gets the user's answer; the engine applies it
           // the way a resumed batch applies its answers.
-          const approval = resume !== undefined && sequence === resume.pendingCall ? resume.answer : undefined;
-          const promise = dispatch.call(name, args, approval !== undefined ? { approval } : undefined);
+          const answered = resume !== undefined && sequence === resume.pendingCall;
+          if (answered && (!replaying || resume.pending?.name !== name || resume.pending.args !== argsJson)) {
+            throw new ToolCallFailure(name, "The program changed after the approval request. Request approval again.");
+          }
+          const promise = dispatch.call(name, args, {
+            sequence,
+            ...(answered ? { approval: resume.answer, pendingApproval: resume.pending?.review } : {}),
+          });
           inFlight.add(promise);
           let result;
           try {
@@ -357,7 +334,8 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
           if (result.interrupt !== undefined && run.canPause()) {
             // Nobody can approve this now. Stop the program here; the run pauses once everything
             // still in flight has settled and been journaled.
-            pause ??= { sequence, interrupt: result.interrupt };
+            run.onPausing();
+            pause ??= { sequence, interrupt: result.interrupt, pending: { name, args: argsJson, review: result.pendingApproval } };
             pauseController.abort();
             throw new ToolCallFailure(name, PAUSING);
           }
@@ -367,9 +345,7 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
           const value = structured && !isError ? structuredValueOf(result, text) : undefined;
           dispatches.push({ name, ok: !isError, ms });
           journal[String(sequence)] = { name, args: argsJson, text, isError, ...(value !== undefined ? { value } : {}) };
-          const status = `tools.${name} -> ${isError ? "error" : "ok"} (${String(ms)} ms)`;
-          ctx.onUpdate?.({ kind: "status", text: status });
-          run.onLine(`[${status}]`);
+          run.ctx.output.toolCompleted({ name, ok: !isError, ms });
           if (isError) throw new ToolCallFailure(name, text.length > 0 ? text : "the tool reported an error");
           for (const part of result.content) if (part.type === "image") images.push(part);
           return value !== undefined ? value : text;
@@ -406,7 +382,7 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
       return {
         kind: "paused",
         request: { ...pause.interrupt, sequence: pause.sequence, program: run.description },
-        state: { version: 1, pendingCall: pause.sequence, journalKey },
+        state: { version: 1, pendingCall: pause.sequence, pending: pause.pending, journalKey },
       };
     }
     if (resume !== undefined && options.journal !== undefined) {
@@ -432,6 +408,8 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
       return {
         kind: "result",
         isError: true,
+        aborted: result.error.kind === "abort",
+        answer: `RunCode failed (${result.error.kind}${where}): ${result.error.message}${hint}${divergence}`,
         result: {
           content: [{ type: "text", text: `RunCode failed (${result.error.kind}${where}): ${result.error.message}${hint}${captured}${divergence}` }],
           isError: true,
@@ -444,69 +422,23 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
     const logs = result.logs.join("\n");
     let text = value.length > 0 && logs.length > 0
       ? `${value}\n\nLogs:\n${logs}`
-      : value.length > 0 ? value : logs.length > 0 ? logs : "(RunCode completed with no output)";
+      : value.length > 0 ? value : logs.length > 0 ? logs : calls === 0 && isOnlyFunction(run.code) ? NOTHING_RAN : "(RunCode completed with no output)";
     if (result.truncated) {
       text += `\n\n[output cut at ${String(limits.maxOutputBytes)} bytes; summarize inside the program instead of returning raw data]`;
     }
-    return { kind: "result", isError: false, result: { content: [{ type: "text", text: text + divergence }, ...images], details } };
-  }
-}
-
-/**
- * The background log of a program: a file on the environment, rewritten with everything so far at
- * most every {@link LOG_FLUSH_INTERVAL_MS} while the program runs, and once more when it ends.
- * Writes are chained so a slow environment never sees them out of order.
- */
-class TaskLog {
-  private readonly lines: string[] = [];
-  private dirty = false;
-  private timer: ReturnType<typeof setTimeout> | undefined;
-  private chain: Promise<void> = Promise.resolve();
-  readonly path: string;
-  private readonly environment: Environment;
-  private constructor(path: string, environment: Environment) {
-    this.path = path;
-    this.environment = environment;
-  }
-
-  static async open(environment: Environment): Promise<TaskLog> {
-    return new TaskLog(await prepareBackgroundLog(environment), environment);
-  }
-
-  append(line: string): void {
-    this.lines.push(line);
-    this.dirty = true;
-    this.timer ??= setTimeout(() => {
-      this.timer = undefined;
-      this.flush();
-    }, LOG_FLUSH_INTERVAL_MS);
-  }
-
-  private flush(): void {
-    if (!this.dirty) return;
-    this.dirty = false;
-    const content = `${this.lines.join("\n")}\n`;
-    this.chain = this.chain.then(() => writeTextFile(this.environment, this.path, content)).then(() => undefined, () => undefined);
-  }
-
-  /** Write everything out and wait for it; the log is complete when this resolves. */
-  async close(): Promise<void> {
-    if (this.timer !== undefined) {
-      clearTimeout(this.timer);
-      this.timer = undefined;
-    }
-    this.flush();
-    await this.chain;
+    return { kind: "result", isError: false, answer: value + divergence, result: { content: [{ type: "text", text: text + divergence }, ...images], details } };
   }
 }
 
 /** The saved state and the user's answer when this call is the re-run of a paused one. */
-function continuationOf(ctx: ToolRunContext): { readonly pendingCall: number; readonly journalKey: string; readonly answer: ApprovalResponse } | undefined {
+function continuationOf(ctx: ToolRunContext): (RunCodeSuspendState & { readonly answer: ApprovalResponse }) | undefined {
   const resumed = ctx.resumed;
   if (resumed === undefined) return undefined;
   const state = resumed.state;
-  if (!isRecord(state) || state.version !== 1 || typeof state.pendingCall !== "number" || typeof state.journalKey !== "string") return undefined;
-  return { pendingCall: state.pendingCall, journalKey: state.journalKey, answer: approvalOf(resumed.answer) };
+  if (!isRecord(state) || state.version !== 1 || typeof state.pendingCall !== "number" || typeof state.journalKey !== "string") {
+    throw new Error("Invalid RunCode continuation.");
+  }
+  return { version: 1, pendingCall: state.pendingCall, pending: state.pending as RunCodeSuspendState["pending"], journalKey: state.journalKey, answer: approvalOf(resumed.answer) };
 }
 
 /** The answer as an `ApprovalResponse`; anything else counts as a rejection, never an approval. */
@@ -559,12 +491,13 @@ class Gate {
       this.inside += 1;
       return;
     }
+    // The leaver hands its place over, so `inside` already counts whoever wakes here.
     await new Promise<void>((resolve) => this.waiting.push(resolve));
-    this.inside += 1;
   }
   leave(): void {
-    this.inside -= 1;
-    this.waiting.shift()?.();
+    const next = this.waiting.shift();
+    if (next) next();
+    else this.inside -= 1;
   }
 }
 
@@ -597,6 +530,14 @@ function structuredValueOf(result: ToolResult, text: string): unknown {
 function hintFor(error: CodeRunFailure): string {
   if (error.kind !== "exception" || !/cannot read propert/i.test(error.message)) return "";
   return "\n\nHint: a value the program read a property from was undefined or null. Use the field names the declarations (or a searchTools result) give, rather than guessing them; console.log the value first if its shape is unclear.";
+}
+
+const NOTHING_RAN = "Nothing ran: the program only defines a function and never calls it, so no tool was called and nothing was checked or changed. `code` is already the body of an async function. Send the statements themselves, without the surrounding `async () => { … }`, and `return` the result.";
+
+/** Whether the whole program is one function that nothing calls: `async () => { … }`. */
+function isOnlyFunction(code: string): boolean {
+  const program = code.replace(/^(?:\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)+/, "");
+  return /^(?:return\s+)?\(?\s*(?:async\b\s*)?(?:function\b|\([^()]*\)[^=]*=>|[\w$]+\s*=>)/.test(program) && /\}\s*\)?\s*;?\s*$/.test(program);
 }
 
 function renderValue(value: unknown): string {

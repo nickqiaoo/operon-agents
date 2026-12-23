@@ -1,18 +1,7 @@
-import { errorMessage, isAbortError } from "../../loop/errors.ts";
+import { errorMessage, isAbortError } from "../../conversation/errors.ts";
 import type { ToolResult } from "../../tool/types.ts";
-import type { BackgroundTask, BackgroundTaskInfoBase, BackgroundTaskSink } from "./task.ts";
-
-export interface QuestionBackgroundTaskInfo extends BackgroundTaskInfoBase {
-  readonly kind: "question";
-  readonly questionCount: number;
-  /**
-   * What the user answered, once they have. Held on the task rather than pushed through the
-   * sink because it is not output in the streaming sense — it arrives whole, exactly once, and
-   * its one consumer is the settle notification that carries it into the conversation. (It has
-   * to be carried: an answer is the user speaking, reproducible from nowhere.)
-   */
-  readonly answer?: string;
-}
+import type { BackgroundTask, QuestionBackgroundTaskInfo, BackgroundTaskInfoBase, BackgroundTaskSink } from "../../tool/background-task.ts";
+import type { TextContent } from "../../protocol/index.ts";
 
 export interface QuestionBackgroundTaskOptions {
   readonly questionCount: number;
@@ -72,7 +61,7 @@ export class QuestionBackgroundTask implements BackgroundTask {
 
 function serializeToolResult(result: ToolResult): string {
   return result.content
-    .filter((part): part is import("../../protocol/index.ts").TextContent => part.type === "text")
+    .filter((part): part is TextContent => part.type === "text")
     .map((part) => part.text)
     .join("");
 }

@@ -1,5 +1,5 @@
 import { posix, win32 } from 'node:path';
-import type { FileInfo, DirEntry, RunCommandOptions, RunCommandResult, Environment, EnvironmentFiles, EntryInfo, FileData, WriteInfo, WriteEntry, ByteRange } from './environment.ts';
+import type { FileInfo, DirEntry, Environment, EnvironmentFiles, EntryInfo, FileData, WriteInfo, WriteEntry, ByteRange } from './environment.ts';
 import { codedError } from './environment-commands.ts';
 export async function toBuffer(data: FileData): Promise<Buffer> {
   if (typeof data === 'string') return Buffer.from(data);
@@ -88,7 +88,9 @@ export interface LegacyEnvironmentPrimitives extends Environment {
 }
 export class EnvironmentFilesAdapter extends BaseFiles {
   protected declare environment: LegacyEnvironmentPrimitives;
-  constructor(environment: LegacyEnvironmentPrimitives) { super(environment); }
+  constructor(environment: LegacyEnvironmentPrimitives) {
+    super(environment);
+  }
   override async realpath(path: string): Promise<string> { return this.environment.realpath(path); }
   async read(path: string, options?: { range?: ByteRange }): Promise<Buffer> { return this.environment.readBytes(path, options?.range); }
   async write(path: string, data: FileData): Promise<WriteInfo> {

@@ -1,5 +1,5 @@
-import type { EntryInfo, EnvironmentPty, PtyHandle, EnvironmentFiles, FileData, WriteEntry, FilesystemEvent, WatchOptions, WatchHandle } from 'operon-agents-core';
-import { commandLine, runViaHandle, EnvironmentFilesAdapter, toBuffer, wrapForTaskLog, shellQuote as quoteArgument } from 'operon-agents-core';
+import type { EntryInfo, EnvironmentPty, PtyHandle, EnvironmentFiles, FileData, WriteEntry } from 'operon-agents-core';
+import { commandLine, runViaHandle, EnvironmentFilesAdapter, toBuffer, attachFileOutput, prepareFileCommand } from 'operon-agents-core';
 import type { Command, CommandStartOptions, CommandHandle, EnvironmentCommands, EnvironmentSandbox } from 'operon-agents-core';
 import { posix } from "node:path";
 import type {
@@ -8,8 +8,6 @@ import type {
   FileInfo,
   Environment,
   ByteRange,
-  RunCommandOptions,
-  RunCommandResult,
 } from "operon-agents-core";
 import type { E2BCommandHandle, E2BCommandResult, E2BEntryInfo, E2BSandbox, SandboxRef } from "./e2b-api.ts";
 import { readWindowViaShell, sliceRange } from "../shared/remote-file-ops.ts";
@@ -44,15 +42,15 @@ export class E2BEnvironment extends SandboxEnvironment {
   readonly name = "e2b";
   readonly osInfo: OsInfo;
 
-  private readonly sdkRef: SandboxRef;
+  private readonly sdkRef: SandboxRef | E2BSandbox;
   private readonly cwd: string;
   private readonly runAs: string | undefined;
   private readonly defaultTimeoutMs: number | undefined;
 
   constructor(sandbox: SandboxRef | E2BSandbox, options: E2BEnvironmentOptions = {}) {
     super();
-    this.files = new E2BFiles(this, () => this.sdk);
-    this.sdkRef = typeof sandbox === "function" ? sandbox : () => sandbox;
+    this.files = new E2BFiles(this, () => this.sdk, options.runAs);
+    this.sdkRef = sandbox;
     this.cwd = normalizeAbs(options.cwd ?? DEFAULT_CWD);
     this.runAs = options.runAs;
     this.defaultTimeoutMs = options.defaultTimeoutMs;
@@ -74,7 +72,7 @@ export class E2BEnvironment extends SandboxEnvironment {
   }
 
   private get sdk(): E2BSandbox {
-    return this.sdkRef();
+    return typeof this.sdkRef === "function" ? this.sdkRef() : this.sdkRef;
   }
 
   override readonly files: EnvironmentFiles;
@@ -111,6 +109,7 @@ export class E2BEnvironment extends SandboxEnvironment {
    * `background: true` is what yields a pid, and a pid is what makes cancellation real.
    */
   override readonly commands: EnvironmentCommands = {
+    durable: true,
     run: (command, options) => runViaHandle((cmd, opts) => this.startCommand(cmd, opts), command, { ...options, timeoutMs: options?.timeoutMs ?? this.defaultTimeoutMs }),
     start: (command, options) => this.startCommand(command, options ?? {}),
     list: async () => { if (!this.sdk.commands.list) throw new Error('E2B commands.list unavailable'); return this.sdk.commands.list(); },
@@ -134,20 +133,28 @@ export class E2BEnvironment extends SandboxEnvironment {
   };
   protected override async startCommand(command: Command, options: CommandStartOptions): Promise<CommandHandle> {
     if (options.outputFile) {
-      await this.files.write(options.outputFile, '');
-      await this.files.remove(`${options.outputFile}.exit`);
-      if (options.stderrFile) await this.files.write(options.stderrFile, '');
-      const durable = wrapForTaskLog(commandLine(command), options.outputFile, options.stderrFile, true);
-      const handle = await this.startCommand(durable, { ...options, outputFile: undefined, stderrFile: undefined, onStderr: undefined });
-      return handle;
+      const pinned = typeof this.sdkRef === "function"
+        ? new E2BEnvironment(this.sdk, { cwd: this.cwd, runAs: this.runAs, shellPath: this.osInfo.shellPath })
+        : this;
+      const path = pinned.resolve(options.outputFile);
+      const durable = await prepareFileCommand(pinned.files, commandLine(command), path,
+        options.stderrFile ? pinned.resolve(options.stderrFile) : undefined);
+      const handle = await pinned.startCommand(durable, {
+        ...options, outputFile: undefined, stderrFile: undefined,
+        retainOutput: false, onStdout: undefined, onStderr: undefined,
+      });
+      return attachFileOutput(handle, pinned.files, path, options.onStdout, options.retainOutput !== false);
     }
-    if (options.stdin && !this.sdk.commands.sendStdin) throw new Error('E2B stdin unavailable');
-    const started = await this.sdk.commands.run(commandLine(command), {
+    // A restored sandbox can reuse a pid. Bind stdin, EOF and kill to the SDK
+    // that started the process, even if the workspace changes during run().
+    const sdk = this.sdk;
+    if (options.stdin && !sdk.commands.sendStdin) throw new Error('E2B stdin unavailable');
+    const started = await sdk.commands.run(commandLine(command), {
       background: true, timeoutMs: 0, cwd: options.cwd === undefined ? this.cwd : this.resolve(options.cwd),
       envs: options.env, user: this.runAs, stdin: options.stdin,
       retainOutput: options.retainOutput, onStdout: options.onStdout, onStderr: options.onStderr,
     });
-    return this.wrapHandle(started as E2BCommandHandle);
+    return this.wrapHandle(started as E2BCommandHandle, sdk);
   }
   private wrapPty(native: E2BCommandHandle): PtyHandle {
     const handle = this.wrapHandle(native);
@@ -156,8 +163,7 @@ export class E2BEnvironment extends SandboxEnvironment {
       resize: size => this.sdk.pty!.resize(handle.pid, size),
       kill: () => this.sdk.pty!.kill(handle.pid), disconnect: () => handle.disconnect() };
   }
-  private wrapHandle(handle: E2BCommandHandle): CommandHandle {
-    const sdk = this.sdk;
+  private wrapHandle(handle: E2BCommandHandle, sdk = this.sdk): CommandHandle {
     let stopping = false;
     return {
       pid: handle.pid,
@@ -209,7 +215,7 @@ export class E2BEnvironment extends SandboxEnvironment {
     const target = this.resolve(path);
     let entry: E2BEntryInfo;
     try {
-      entry = await getInfo.call(this.sdk.files, target);
+      entry = await getInfo.call(this.sdk.files, target, { user: this.runAs });
     } catch (error) {
       throw asErrnoError(error, target);
     }
@@ -231,7 +237,7 @@ export class E2BEnvironment extends SandboxEnvironment {
    * reported as `"other"`.
    */
   async listDir(path: string): Promise<readonly DirEntry[]> {
-    const entries = await this.sdk.files.list(this.resolve(path));
+    const entries = await this.sdk.files.list(this.resolve(path), { user: this.runAs });
     return entries.map((entry) => ({
       name: entry.name,
       kind: entry.symlinkTarget !== undefined ? "symlink" : entry.type === "dir" ? "dir" : entry.type === "file" ? "file" : "other",
@@ -249,13 +255,13 @@ export class E2BEnvironment extends SandboxEnvironment {
       }
       // `makeDir` already creates the parents — one RPC instead of a `mkdir -p` command. When the
       // path existed, it must be a directory: `mkdir -p` over a file fails, and so does this.
-      if (await makeDir.call(this.sdk.files, target)) return;
+      if (await makeDir.call(this.sdk.files, target, { user: this.runAs })) return;
       if ((await this.fileInfo(target).catch(() => undefined))?.kind === "dir") return;
       throw codedError(`EEXIST: path exists and is not a directory: ${target}`, "EEXIST");
     }
     // Plain mkdir must fail on an existing path; `files.makeDir` returns false instead of
     // throwing, so translate that into the EEXIST the contract promises.
-    const created = (await makeDir?.call(this.sdk.files, target)) ?? false;
+    const created = (await makeDir?.call(this.sdk.files, target, { user: this.runAs })) ?? false;
     if (created) return;
     if (options?.existOk === true && (await this.fileInfo(target).catch(() => undefined))?.kind === "dir") return;
     throw codedError(`EEXIST: path already exists: ${target}`, "EEXIST");
@@ -265,15 +271,15 @@ export class E2BEnvironment extends SandboxEnvironment {
     if (range !== undefined) {
       const window = await readWindowViaShell(this, this.resolve(path), range);
       if (window !== undefined) return window;
+      if (range.bounded) throw new Error("Sandbox cannot read a bounded output window");
       // Fall through: no `tail`/`head`/`base64` in this image. Correct, just expensive — and
       // the caller is told nothing, because the contract only promises the bytes.
     }
     let payload: string | Uint8Array | ReadableStream<Uint8Array>;
     try {
-      payload = await this.sdk.files.read(this.resolve(path), { format: "bytes" });
+      payload = await this.sdk.files.read(this.resolve(path), { format: "bytes", user: this.runAs });
     } catch (error) {
-      // Callers branch on ENOENT (an append to a file that does not exist yet); the SDK's
-      // FileNotFoundError carries no code.
+      // Normalize the SDK's untyped FileNotFoundError.
       throw asErrnoError(error, this.resolve(path));
     }
     const bytes = await toBuffer(payload);
@@ -281,7 +287,7 @@ export class E2BEnvironment extends SandboxEnvironment {
   }
 
   async writeBytes(path: string, data: Buffer): Promise<void> {
-    await this.sdk.files.write(this.resolve(path), toArrayBuffer(data));
+    await this.sdk.files.write(this.resolve(path), toArrayBuffer(data), { user: this.runAs });
   }
 
   /** Public URL for a port listening inside the sandbox (dev servers, previews). */
@@ -363,32 +369,38 @@ function codedError(message: string, code: string): NodeJS.ErrnoException {
 
 class E2BFiles extends EnvironmentFilesAdapter {
   private sdk: () => E2BSandbox;
-  constructor(environment: E2BEnvironment, sdk: () => E2BSandbox) { super(environment); this.sdk = sdk; }
+  private readonly user?: string;
+  constructor(environment: E2BEnvironment, sdk: () => E2BSandbox, user?: string) {
+    super(environment);
+    this.sdk = sdk;
+    // SDK writes and command redirections must use the same account.
+    this.user = user;
+  }
   // Initialized lazily: the sandbox reference is assigned after this adapter is constructed.
   get watchDir(): EnvironmentFiles['watchDir'] {
     const api = this.sdk().files;
     if (!api.watchDir) return undefined;
-    return async (path, onEvent, options) => api.watchDir!(this.absolute(path), onEvent, { ...options, timeoutMs: 0 });
+    return async (path, onEvent, options) => api.watchDir!(this.absolute(path), onEvent, { ...options, user: this.user, timeoutMs: 0 });
   }
   override async getInfo(path: string, options?: { followSymlinks?: boolean }): Promise<EntryInfo> {
     const api = this.sdk().files;
     if (!api.getInfo) return super.getInfo(path, options);
     try {
-      const info = await api.getInfo(this.absolute(path));
+      const info = await api.getInfo(this.absolute(path), { user: this.user });
       if (info.symlinkTarget || info.type === 'symlink') return { ...entryInfo(info), ...await this.environment.fileInfo(path, options) };
       return entryInfo(info);
     } catch (error) { throw asErrnoError(error, path); }
   }
   override async write(path: string, data: FileData) {
     const target = this.absolute(path);
-    try { await this.sdk().files.write(target, data); }
+    try { await this.sdk().files.write(target, data, { user: this.user }); }
     catch (error) { throw asErrnoError(error, target); }
     return { path: target, name: posix.basename(target) };
   }
   override async readStream(path: string): Promise<ReadableStream<Uint8Array>> {
     const target = this.absolute(path);
     try {
-      const data = await this.sdk().files.read(target, { format: 'stream' });
+      const data = await this.sdk().files.read(target, { format: 'stream', user: this.user });
       if (typeof data === 'object' && 'getReader' in data) return data;
       const bytes = await toBuffer(data);
       return new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } });
@@ -398,7 +410,7 @@ class E2BFiles extends EnvironmentFilesAdapter {
     const api = this.sdk().files;
     if (!api.makeDir) return super.makeDir(path);
     try {
-      const made = await api.makeDir(this.absolute(path));
+      const made = await api.makeDir(this.absolute(path), { user: this.user });
       if (!made && (await this.getInfo(path)).kind !== 'dir') throw codedError(`Not a directory: ${path}`, 'EEXIST');
       return made;
     } catch (error) { throw asErrnoError(error, path); }
@@ -408,25 +420,25 @@ class E2BFiles extends EnvironmentFilesAdapter {
     if (!api.writeFiles) return super.writeFiles(files);
     const entries = [];
     for (const file of files) entries.push({ path: this.absolute(file.path), data: await toBuffer(file.data) });
-    try { await api.writeFiles(entries); } catch (error) { throw asErrnoError(error, 'writeFiles'); }
+    try { await api.writeFiles(entries, { user: this.user }); } catch (error) { throw asErrnoError(error, 'writeFiles'); }
     return entries.map(entry => ({ path: entry.path, name: posix.basename(entry.path) }));
   }
   override async list(path: string, options?: { depth?: number }): Promise<readonly EntryInfo[]> {
     const depth = options?.depth ?? 1;
     if (!Number.isInteger(depth) || depth < 1) throw new RangeError('depth must be a positive integer');
-    try { return (await this.sdk().files.list(this.absolute(path), { depth })).map(entryInfo); }
+    try { return (await this.sdk().files.list(this.absolute(path), { depth, user: this.user })).map(entryInfo); }
     catch (error) { throw asErrnoError(error, path); }
   }
   override async rename(oldPath: string, newPath: string): Promise<EntryInfo> {
     const api = this.sdk().files;
     if (!api.rename) return super.rename(oldPath, newPath);
-    try { return entryInfo(await api.rename(this.absolute(oldPath), this.absolute(newPath))); }
+    try { return entryInfo(await api.rename(this.absolute(oldPath), this.absolute(newPath), { user: this.user })); }
     catch (error) { throw asErrnoError(error, oldPath); }
   }
   override async remove(path: string): Promise<void> {
     const api = this.sdk().files;
     if (!api.remove) return super.remove(path);
-    try { await api.remove(this.absolute(path)); }
+    try { await api.remove(this.absolute(path), { user: this.user }); }
     catch (error) { const mapped = asErrnoError(error, path); if ((mapped as NodeJS.ErrnoException).code !== 'ENOENT') throw mapped; }
   }
 }

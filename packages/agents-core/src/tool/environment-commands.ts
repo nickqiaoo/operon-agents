@@ -28,7 +28,11 @@ class CappedText {
   }
   get text(): string { return Buffer.concat(this.chunks).toString('utf8'); }
 }
-export async function runViaHandle(start: (command: Command, options: CommandStartOptions) => Promise<CommandHandle>, command: Command, options: RunCommandOptions = {}): Promise<RunCommandResult> {
+export async function runViaHandle(
+  start: (command: Command, options: CommandStartOptions) => Promise<CommandHandle>,
+  command: Command,
+  options: Omit<RunCommandOptions, "stdin"> & { readonly stdin?: string | Uint8Array } = {},
+): Promise<RunCommandResult> {
   const { timeoutMs, maxOutputBytes = Infinity, signal, onOutput } = options;
   if (signal?.aborted) return { stdout: '', stderr: '', exitCode: undefined, timedOut: false, truncated: false, terminated: true };
   const out = new CappedText(maxOutputBytes), err = new CappedText(maxOutputBytes);

@@ -1,3 +1,5 @@
+import type { CommandStarter } from "../tool/background.ts";
+import { ExecutionOutput } from "../tool/execution/tool-output.ts";
 import { commandStarter } from '../tool/builtin/bash.ts';
 import { testRunner, openTestSession } from "./faux.ts";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "./faux.ts";
@@ -27,10 +29,11 @@ import {
   type Message,
   type SteerMessage,
   type ToolResult,
-  type CommandStarter,
 } from "../index.ts";
 import { CommandBackgroundTask } from "../capabilities/background/index.ts";
-import { runCommandInline } from "../tool/background.ts";
+import { testToolCall } from "../testing.ts";
+import type { ToolTaskOptions, ToolTaskResponse } from "../tool/types.ts";
+import type { CommandOutcome } from "../tool/command-task.ts";
 import { prepareBackgroundLog, writeTextFile } from "../tool/index.ts";
 import { looksLikePrompt } from "../capabilities/background/stall-watchdog.ts";
 
@@ -50,10 +53,24 @@ function toolResultTexts(messages: readonly Message[]): string {
     .join("\n");
 }
 
+function notice(message: SteerMessage | undefined): string {
+  const parts = message?.message.content;
+  if (typeof parts === "string") return parts;
+  return (parts ?? []).map(p => p.type === "text" ? p.text : "").join("");
+}
+
+function toolRuntime() {
+  return {
+    output: new ExecutionOutput(() => {}),
+    runTask: (): never => { throw new Error("Unexpected task"); },
+    suspend: (): never => { throw new Error("Unexpected suspension"); },
+  };
+}
+
 async function runTool(tool: ReturnType<typeof backgroundListTool>, args: unknown, signal?: AbortSignal): Promise<ToolResult> {
   const sig = signal ?? new AbortController().signal;
   const plan = await tool.resolve(args, { turnId: "t", toolCallId: "c", signal: sig, environment: ENVIRONMENT });
-  return plan.run({ turnId: "t", toolCallId: "c", signal: sig, environment: ENVIRONMENT });
+  return plan.run({ ...toolRuntime(), turnId: "t", toolCallId: "c", signal: sig, environment: ENVIRONMENT });
 }
 
 let ENVIRONMENT: LocalEnvironment;
@@ -139,7 +156,7 @@ async function testBashBackground(): Promise<void> {
 
   // A command's output is a FILE on the environment. The notice names it and the model `Read`s
   // it — there is no tool serving a second, truncating view of the same bytes.
-  const noticeText = bgDone?.message.content.map((p) => (p.type === "text" ? p.text : "")).join("") ?? "";
+  const noticeText = notice(bgDone);
   const logPath = /output_log: (\S+)/.exec(noticeText)?.[1];
   check("settle notice: names the log file", logPath !== undefined && logPath.endsWith(".log"));
   check("settle notice: points at Read", noticeText.includes("Read the log file above"));
@@ -175,7 +192,7 @@ async function testSettleNotificationAttrs(): Promise<void> {
   await store.appendRecord({
     address: SHARD,
     type: "context.append_message",
-    message: { role: "assistant", content: [{ type: "text", text: "sub answer" }], timestamp: 1 },
+    message: fauxAssistantMessage("sub answer"),
   });
   const mgr = new BackgroundManager();
   mgr.attach({ steer: bus, store });
@@ -201,7 +218,7 @@ async function testSettleNotificationAttrs(): Promise<void> {
   );
   // The sub-agent's answer rides in the notice, as Claude Code's `<result>` does: it lives in
   // the session store, which no model tool reads.
-  const agentText = done?.message.content.map((p) => (p.type === "text" ? p.text : "")).join("") ?? "";
+  const agentText = notice(done);
   check("settle notification: carries the sub-agent's result", agentText.includes("<result>\nsub answer\n</result>"));
   check("settle notification: names no fetch tool", !agentText.includes("BackgroundOutput"));
   // The host read still resolves to the same answer, from the shard.
@@ -217,7 +234,7 @@ async function testSettleNotificationAttrs(): Promise<void> {
   await mgr.wait(wfId, 3000);
   await tick();
   const wfDone = bus.drainSteering().find((d) => d.origin.kind === "background_task" && (d.origin as { taskId: string }).taskId === wfId);
-  const wfText = wfDone?.message.content.map((p) => (p.type === "text" ? p.text : "")).join("") ?? "";
+  const wfText = notice(wfDone);
   check("workflow settle: carries the run's report", wfText.includes('<result>\n{"ok":true'));
   check("workflow settle: the report cannot close the result tag", wfText.includes("&lt;/result> injected") && wfText.split("</result>").length === 2);
 }
@@ -244,7 +261,7 @@ async function testQuestionSettleCarriesTheAnswer(): Promise<void> {
   await tick();
 
   const done = bus.drainSteering().find((d) => d.origin.kind === "background_task");
-  const text = done?.message.content.map((p) => (p.type === "text" ? p.text : "")).join("") ?? "";
+  const text = notice(done);
   check("question settle: the answer rides along in full", text.includes("Postgres"));
   check("question settle: it is labelled as the answer", text.includes("[answer]"));
   check("question settle: names no fetch tool, the notice IS the record", !text.includes("BackgroundOutput"));
@@ -256,7 +273,7 @@ async function testQuestionSettleCarriesTheAnswer(): Promise<void> {
   );
   await mgr.wait(longId, 3000);
   await tick();
-  const longText = bus.drainSteering().find((d) => d.origin.kind === "background_task")?.message.content.map((p) => (p.type === "text" ? p.text : "")).join("") ?? "";
+  const longText = notice(bus.drainSteering().find((d) => d.origin.kind === "background_task"));
   check("question settle: a long answer rides whole", longText.includes(long) && !longText.includes("truncated"));
 
   // A dismissed/aborted question has no answer to carry and falls back to the metadata shape.
@@ -266,7 +283,7 @@ async function testQuestionSettleCarriesTheAnswer(): Promise<void> {
   await mgr.stop(killedId, "user dismissed");
   await tick();
   const killedDone = bus.drainSteering().find((d) => d.origin.kind === "background_task");
-  const killedText = killedDone?.message.content.map((p) => (p.type === "text" ? p.text : "")).join("") ?? "";
+  const killedText = notice(killedDone);
   check("question settle: an unanswered question carries no [answer] block", !killedText.includes("[answer]"));
   check("question settle: and reports why it ended", killedText.includes("user dismissed"));
 }
@@ -304,6 +321,31 @@ async function testForegroundHasOneShape(): Promise<void> {
   check("one foreground shape: and it is the real failure", withCapability.includes("exit code: 7"));
 }
 
+/** Run one command in the foreground the way Bash does. */
+function runForeground(
+  task: CommandBackgroundTask,
+  background: BackgroundManager | undefined,
+  options: Partial<ToolTaskOptions<CommandOutcome>> & { readonly signal?: AbortSignal; readonly onOutput?: (chunk: string) => void } = {},
+) {
+  const { signal, onOutput, ...spec } = options;
+  const call = testToolCall({ environment: ENVIRONMENT, background, signal });
+  const response: Promise<ToolTaskResponse<CommandOutcome>> = call.execution.run("Bash", () => call.ctx.runTask({
+    output: { kind: "existing" }, run: (_attached, stop) => task.run(stop, onOutput), adapter: () => task, ...spec,
+  }));
+  return { ...call, response };
+}
+
+const finished = (exitCode: number | undefined, terminated: boolean) =>
+  ({ stdout: "", stderr: "", exitCode, timedOut: false, truncated: false, terminated });
+
+/** Runs until it is asked to stop, then takes `ms` to go; `terminated` says whether it went. */
+const untilStopped = (terminated: boolean, ms = 0): CommandStarter => ({ signal }) =>
+  new Promise((resolve) => {
+    const settle = (): void => { setTimeout(() => resolve(finished(undefined, terminated)), ms); };
+    if (signal.aborted) settle();
+    else signal.addEventListener("abort", settle, { once: true });
+  });
+
 /**
  * "Move to background" is offered only once a run has lasted long enough for the user to act
  * on it. A command that returns immediately must never flash the affordance.
@@ -311,44 +353,46 @@ async function testForegroundHasOneShape(): Promise<void> {
 async function testDetachableIsOfferedLate(): Promise<void> {
   const mgr = new BackgroundManager();
   mgr.attach({});
-  const offers: string[] = [];
-  const detach = new AbortController();
+  const logged = { logPath: "/tmp/operon-background-test-detachable.log", environment: ENVIRONMENT };
 
-  let invalidStarted = false;
-  let invalidRejected = false;
-  try {
-    await mgr.runCommandAttached(
-      async () => {
-        invalidStarted = true;
-        return { stdout: "", stderr: "", exitCode: 0, timedOut: false, truncated: false, terminated: false };
-      },
-      "echo hi",
-      "bash: echo hi",
-      { foregroundSignal: new AbortController().signal },
-    );
-  } catch (error) {
-    invalidRejected = error instanceof Error && error.message.includes("canonical durable output location");
-  }
-  check("attached driver: no durable output is rejected before the command starts", invalidRejected && !invalidStarted);
-
-  const outcome = await mgr.runCommandAttached(
-    async ({ signal }) => {
-      void signal;
-      return { stdout: "", stderr: "", exitCode: 0, timedOut: false, truncated: false, terminated: false };
-    },
-    "echo hi",
-    "bash: echo hi",
-    {
-      foregroundSignal: new AbortController().signal,
-      detachSignal: detach.signal,
-      logPath: "/tmp/operon-background-test-detachable.log",
-      environment: ENVIRONMENT,
-      onDetachable: () => offers.push("offered"),
-    },
-  );
-  check("detachable: a command that returns at once settles normally", outcome.kind === "settled");
+  const quick = runForeground(new CommandBackgroundTask(async () => finished(0, false), "echo hi", "bash: echo hi", logged), mgr, { offerAfterMs: 40 });
+  check("detachable: a command that returns at once settles normally", (await quick.response).kind === "completed");
   await tick(80);
-  check("detachable: and was never offered as backgroundable", offers.length === 0);
+  check("detachable: and was never offered as backgroundable", quick.offers.length === 0);
+
+  const unlogged = runForeground(new CommandBackgroundTask(untilStopped(true), "job", "job"), mgr);
+  const refused = await unlogged.detach();
+  check("detachable: a command with no durable output cannot become a task", !refused.moved && refused.reason === "failed" && mgr.list(false).length === 0);
+  check("detachable: and keeps running in the foreground", unlogged.execution.attached);
+  void unlogged.response.catch(() => {});
+}
+
+/** The process may still be starting — a slow sandbox — when its call is moved. Its identity must
+ *  reach the task record all the same, or a restart could not find it again. */
+async function testDetachBeforeTheProcessStarted(): Promise<void> {
+  const records: PersistedTask[] = [];
+  const mgr = new BackgroundManager();
+  mgr.attach({ persistence: { writeTask: async (task: PersistedTask) => { records.push(task); } } as never });
+  const launched = Promise.withResolvers<void>();
+  let live = "";
+  const starter: CommandStarter = async ({ onStart, onOutput }) => {
+    await launched.promise;
+    await onStart?.({ pid: 4242 } as never);
+    onOutput?.("after the move");
+    return finished(0, false);
+  };
+  const task = new CommandBackgroundTask(starter, "slow start", "slow start", { logPath: "/tmp/operon-background-test-start.log", environment: ENVIRONMENT });
+  const call = runForeground(task, mgr, { deadline: { ms: 10, then: "detach-or-stop" }, onOutput: (chunk) => { live += chunk; } });
+  const response = await call.response;
+  check("early detach: the deadline moved it", response.kind === "detached" && response.reason === "timeout");
+  await tick(10);
+  launched.resolve();
+  const info = response.kind === "detached" ? await mgr.wait(response.taskId, 1_000) : undefined;
+  await mgr.flush();
+  check("early detach: it still completes as the same command", info?.status === "completed" && info.kind === "process" && info.exitCode === 0);
+  check("early detach: the pid is persisted while it runs",
+    records.some((record) => record.status === "running" && record.kind === "process" && record.process?.pid === 4242));
+  check("early detach: its former observer hears nothing", live === "");
 }
 
 /** A manager-backed Bash is file-backed before it starts, so detach changes ownership only:
@@ -356,25 +400,14 @@ async function testDetachableIsOfferedLate(): Promise<void> {
 async function testForegroundBashDetachesToSameFile(): Promise<void> {
   const mgr = new BackgroundManager();
   mgr.attach({});
-  const foreground = new AbortController();
-  const detach = new AbortController();
-  const base = {
-    turnId: "t",
-    toolCallId: "bash-detach-file",
-    signal: foreground.signal,
-    environment: ENVIRONMENT,
-  };
+  const call = testToolCall({ environment: ENVIRONMENT, background: mgr, id: "bash-detach-file" });
   const plan = await bashTool.resolve(
-    { command: "printf 'before\\n'; sleep 0.2; printf 'after\\n'" },
-    base,
+    { command: "printf 'before\\n'; sleep 2.4; printf 'after\\n'" },
+    call.ctx,
   );
-  const running = plan.run({
-    ...base,
-    background: mgr,
-    detachSignal: detach.signal,
-  } as Parameters<typeof plan.run>[0]);
+  const running = call.execution.run("Bash", () => plan.run(call.ctx));
+  check("foreground detach: the user's request is accepted", (await call.detach()).moved);
 
-  setTimeout(() => detach.abort(), 30);
   const result = await running;
   const details = result.details as { backgroundTaskId?: string; movedToBackground?: boolean } | undefined;
   const taskId = details?.backgroundTaskId;
@@ -401,10 +434,10 @@ async function testForegroundBashDetachesToSameFile(): Promise<void> {
 async function testForegroundTimeoutMovesToBackground(): Promise<void> {
   const mgr = new BackgroundManager();
   mgr.attach({});
-  const run = async (command: string, extra: Record<string, unknown> = {}) => {
-    const base = { turnId: "t", toolCallId: "bash-timeout", signal: new AbortController().signal, environment: ENVIRONMENT };
-    const plan = await bashTool.resolve({ command, timeout: 1 }, base);
-    const result = await plan.run({ ...base, background: mgr, ...extra } as Parameters<typeof plan.run>[0]);
+  const run = async (command: string, options: { background?: BackgroundManager; nested?: boolean } = { background: mgr }) => {
+    const call = testToolCall({ environment: ENVIRONMENT, id: "bash-timeout", ...options });
+    const plan = await bashTool.resolve({ command, timeout: 1 }, call.ctx);
+    const result = await call.execution.run("Bash", () => plan.run(call.ctx));
     return { result, text: result.content.map((part) => (part.type === "text" ? part.text : "")).join("") };
   };
 
@@ -417,27 +450,30 @@ async function testForegroundTimeoutMovesToBackground(): Promise<void> {
   const logged = logPath === undefined ? "" : (await ENVIRONMENT.files.read(logPath)).toString("utf-8");
   check("timeout: the command finishes there, output intact", settled?.status === "completed" && logged.includes("before\n") && logged.includes("after\n"));
 
-  const nested = await run("perl -e 'select undef,undef,undef,30'", { nested: true });
+  const nested = await run("perl -e 'select undef,undef,undef,30'", { background: mgr, nested: true });
   check("timeout: a call a program awaits is still killed", nested.result.isError === true && nested.text.includes("killed by timeout"));
-  const inline = await run("perl -e 'select undef,undef,undef,30'", { background: undefined });
+  const inline = await run("perl -e 'select undef,undef,undef,30'", {});
   check("timeout: without a task system it is still killed", inline.result.isError === true && inline.text.includes("killed by timeout"));
 
   // Interrupted before the timeout, and slow to die: the timeout must not adopt a dying command.
   const before = mgr.list(false).length;
   const foreground = new AbortController();
-  const slowToDie: CommandStarter = ({ signal }) =>
-    new Promise((resolve) => {
-      signal.addEventListener("abort", () => setTimeout(() => resolve({ stdout: "", stderr: "", exitCode: undefined, timedOut: false, truncated: false, terminated: true }), 120), { once: true });
-    });
+  const job = () => new CommandBackgroundTask(untilStopped(true, 120), "job", "job", { logPath: "/tmp/operon-background-test-stopping.log", environment: ENVIRONMENT });
+  const deadline = { ms: 50, then: "detach-or-stop" } as const;
   setTimeout(() => foreground.abort(), 10);
-  const stopping = await mgr.runCommandAttached(slowToDie, "npm test", "bash: npm test", {
-    foregroundSignal: foreground.signal,
-    foregroundTimeoutMs: 50,
-    onForegroundTimeout: "detach",
-    logPath: "/tmp/operon-background-test-stopping.log",
-    environment: ENVIRONMENT,
-  });
-  check("timeout: a command already being stopped is not moved", stopping.kind === "settled" && stopping.status === "killed" && mgr.list(false).length === before);
+  const stopping = await runForeground(job(), mgr, { deadline, signal: foreground.signal }).response;
+  check("timeout: a command already being stopped is not moved",
+    stopping.kind === "completed" && stopping.value.status === "killed" && !stopping.timedOut && mgr.list(false).length === before);
+  const full = new BackgroundManager({ maxRunningTasks: 0 });
+  const refused = await runForeground(job(), full, { deadline }).response;
+  check("timeout: a full manager stops the foreground process without oversubscribing",
+    refused.kind === "completed" && refused.timedOut === true && refused.value.status === "killed" && full.list(false).length === 0);
+
+  // SIGTERM can take longer than the grace an aborted call gets. A deadline is not an abort: the
+  // command's own result, partial output included, is still what the model must see.
+  const patient = await runForeground(
+    new CommandBackgroundTask(untilStopped(true, 2_300), "slow exit", "slow exit"), undefined, { deadline: { ms: 10, then: "stop" } }).response;
+  check("timeout: a command slow to exit is waited for", patient.kind === "completed" && patient.timedOut === true && patient.value.stillRunning === undefined);
 }
 
 async function testCapAndKinds(): Promise<void> {
@@ -460,7 +496,7 @@ async function testCapAndKinds(): Promise<void> {
     await store.appendRecord({
       address: SHARD,
       type: "context.append_message",
-      message: { role: "assistant", content: [{ type: "text", text }], timestamp: 1 },
+      message: fauxAssistantMessage(text),
     });
   };
   const mgr2 = new BackgroundManager();
@@ -524,7 +560,7 @@ async function testDurableOutputRefsAndOrderedPersistence(): Promise<void> {
   await store.appendRecord({
     address: nestedAddress,
     type: "context.append_message",
-    message: { role: "assistant", content: [{ type: "text", text: "nested cold result" }], timestamp: 1 },
+    message: fauxAssistantMessage("nested cold result"),
   });
   const agentId = mgr.registerTask(
     new AgentBackgroundTask(Promise.resolve({ agentStatus: "completed" }), "nested", {
@@ -661,7 +697,7 @@ async function testBackgroundBashWithoutDurableLogIsRejected(): Promise<void> {
     environment,
   };
   const plan = await bashTool.resolve({ command: "printf x", run_in_background: true }, base);
-  const result = await plan.run({ ...base, background: mgr } as Parameters<typeof plan.run>[0]);
+  const result = await plan.run({ ...toolRuntime(), ...base, background: mgr });
   check(
     "Bash background: rejects execution when no durable log can be allocated",
     result.isError === true &&
@@ -718,8 +754,8 @@ async function testFileBackedOutputIsReadOnDemand(): Promise<void> {
   check("file-backed task: the tail read was a window, not a whole-file read", reads.at(-1)?.offset === 11 && reads.at(-1)?.length === 5);
 
   // A follower asks for what is new since its cursor.
-  const delta = await mgr.readOutputDelta(taskId, 11);
-  check("file-backed task: delta returns only what follows the cursor", delta.content === "gamma" && delta.nextCursor === 16);
+  const delta = await mgr.readOutputDelta(taskId, "f:11");
+  check("file-backed task: delta returns only what follows the cursor", delta.content === "gamma" && delta.nextCursor === "f:16");
   check("file-backed task: delta is followable on a file-backed task", delta.followable);
 
   finish();
@@ -795,10 +831,10 @@ async function testUtf8WindowsAlign(): Promise<void> {
   check("utf8: contentBytes reports what was actually kept", tail.contentBytes === 9);
 
   // Delta: cut at the BACK. 8 bytes ends mid-character; the cursor must not skip past it.
-  const first = await mgr.readOutputDelta(id, 0, 8);
+  const first = await mgr.readOutputDelta(id, undefined, 8);
   check("utf8: a delta ends on a character boundary", !first.content.includes("\uFFFD"));
   check("utf8: and yields only whole characters", first.content === "你好");
-  check("utf8: the cursor stops at what was decodable", first.nextCursor === 6);
+  check("utf8: the cursor stops at what was decodable", first.nextCursor === "f:6");
   // The next tick completes the character the previous one left behind — nothing is lost.
   const second = await mgr.readOutputDelta(id, first.nextCursor, 8);
   check("utf8: the next delta resumes cleanly", second.content === "世界");
@@ -882,7 +918,7 @@ async function testSettleCannotImpersonateTheUser(): Promise<void> {
   await tick();
 
   const done = bus.drainSteering().find((d) => d.origin.kind === "background_task");
-  const text = done?.message.content.map((p) => (p.type === "text" ? p.text : "")).join("") ?? "";
+  const text = notice(done);
   check("settle notice: the role is user (the only one a turn runs from)", done?.message.role === "user");
   check("settle notice: it still reaches the model", text.includes("force-push"));
   check("settle notice: stamped as not being the user", text.includes("NOT a message from the user"));
@@ -914,18 +950,8 @@ async function testBlockingWaitIsInterruptible(): Promise<void> {
  * while it kept running.
  */
 async function testUnconfirmedStopIsNotAKill(): Promise<void> {
-  const walksAway: CommandStarter = ({ signal }) =>
-    new Promise((resolve) => {
-      const settle = (): void => resolve({ stdout: "", stderr: "", exitCode: undefined, timedOut: false, truncated: false, terminated: false });
-      if (signal.aborted) settle();
-      else signal.addEventListener("abort", settle, { once: true });
-    });
-  const stops: CommandStarter = ({ signal }) =>
-    new Promise((resolve) => {
-      const settle = (): void => resolve({ stdout: "", stderr: "", exitCode: undefined, timedOut: false, truncated: false, terminated: true });
-      if (signal.aborted) settle();
-      else signal.addEventListener("abort", settle, { once: true });
-    });
+  const walksAway = untilStopped(false);
+  const stops = untilStopped(true);
   const logPath = "/tmp/operon-background-test-unconfirmed.log";
 
   // BackgroundStop on a detached command.
@@ -938,28 +964,15 @@ async function testUnconfirmedStopIsNotAKill(): Promise<void> {
   const confirmed = mgr.registerTask(new CommandBackgroundTask(stops, "npm test", "bash: npm test", { logPath, environment: ENVIRONMENT }));
   check("unconfirmed stop: a confirmed stop is still a kill", (await mgr.stop(confirmed, undefined))?.status === "killed");
 
-  // Foreground, through the manager's attached driver.
-  const attached = await mgr.runCommandAttached(walksAway, "npm run dev", "bash: npm run dev", {
-    foregroundSignal: new AbortController().signal,
-    foregroundTimeoutMs: 20,
-    logPath,
-    environment: ENVIRONMENT,
-  });
-  check(
-    "unconfirmed stop: attached timeout stays a timeout, flagged as possibly running",
-    attached.kind === "settled" && attached.status === "timed_out" && attached.stillRunning === true,
-  );
-  const attachedOk = await mgr.runCommandAttached(stops, "npm test", "bash: npm test", {
-    foregroundSignal: new AbortController().signal,
-    foregroundTimeoutMs: 20,
-    logPath,
-    environment: ENVIRONMENT,
-  });
-  check("unconfirmed stop: a confirmed attached stop carries no flag", attachedOk.kind === "settled" && attachedOk.stillRunning === undefined);
-
-  // Foreground with no task system.
-  const inline = await runCommandInline(walksAway, { foregroundSignal: new AbortController().signal, foregroundTimeoutMs: 20 });
-  check("unconfirmed stop: inline timeout is flagged as possibly running", inline.kind === "settled" && inline.status === "timed_out" && inline.stillRunning === true);
+  // In the foreground, with and without a task system.
+  const deadline = { ms: 20, then: "stop" } as const;
+  for (const [name, background] of [["attached", mgr], ["inline", undefined]] as const) {
+    const lost = await runForeground(new CommandBackgroundTask(walksAway, "npm run dev", "dev"), background, { deadline }).response;
+    check(`unconfirmed stop: ${name} timeout stays a timeout, flagged as possibly running`,
+      lost.kind === "completed" && lost.timedOut === true && lost.value.stillRunning === true);
+  }
+  const gone = await runForeground(new CommandBackgroundTask(stops, "npm test", "test"), mgr, { deadline }).response;
+  check("unconfirmed stop: a confirmed stop carries no flag", gone.kind === "completed" && gone.value.stillRunning === undefined);
 }
 
 /**
@@ -1000,7 +1013,7 @@ async function testStuckOnAPromptIsReported(): Promise<void> {
   );
   await tick(600);
   const seen = notices();
-  const text = (m: SteerMessage | undefined): string => (m?.message.content ?? []).map((p) => (p.type === "text" ? p.text : "")).join("");
+  const text = notice;
   const stuckNotice = seen.find((m) => text(m).includes(stuck));
   check("stall: a command stuck on a prompt is reported once", seen.filter((m) => text(m).includes(stuck)).length === 1);
   check("stall: the notice carries the prompt the command printed", text(stuckNotice).includes("Ok to proceed? (y)"));
@@ -1024,14 +1037,13 @@ async function testQuietOutputIsProbedNotRead(): Promise<void> {
   const manager = new BackgroundManager();
   const logPath = await prepareBackgroundLog(ENVIRONMENT);
   let live = '';
-  const outcome = await manager.runCommandAttached(
+  const task = new CommandBackgroundTask(
     commandStarter(ENVIRONMENT, ENVIRONMENT.getcwd(), "printf 'one\\n'; sleep 0.05; printf 'two\\n'", logPath),
-    'streaming command', 'streaming command',
-    { environment: ENVIRONMENT, logPath, foregroundSignal: new AbortController().signal, onLive: chunk => { live += chunk; } },
-  );
+    'streaming command', 'streaming command', { environment: ENVIRONMENT, logPath });
+  const outcome = await runForeground(task, manager, { onOutput: chunk => { live += chunk; } }).response;
   check('push: attached command receives every byte including final output', live === 'one\ntwo\n');
   check('push: stream remains durable', (await ENVIRONMENT.files.read(logPath)).toString() === live);
-  check('push: command settles', outcome.kind === 'settled' && outcome.exitCode === 0);
+  check('push: command settles', outcome.kind === 'completed' && outcome.value.exitCode === 0);
 }
 
 /**
@@ -1047,7 +1059,7 @@ async function testLogDirIsPreparedOnce(): Promise<void> {
       if (prop === "mkdir") {
         return (...args: Parameters<LocalEnvironment["mkdir"]>) => {
           mkdirs += 1;
-          return target.files.makeDir(...args);
+          return target.mkdir(...args);
         };
       }
       const value = Reflect.get(target, prop, receiver) as unknown;
@@ -1101,6 +1113,7 @@ async function main(): Promise<void> {
   await testSettleCannotImpersonateTheUser();
   await testForegroundHasOneShape();
   await testDetachableIsOfferedLate();
+  await testDetachBeforeTheProcessStarted();
   await testForegroundBashDetachesToSameFile();
   await testForegroundTimeoutMovesToBackground();
   await testCapAndKinds();

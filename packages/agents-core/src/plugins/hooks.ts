@@ -12,9 +12,12 @@
  * When the manifest omits `hooks`, the default file `hooks/hooks.json` is loaded if present.
  */
 import path from "node:path";
+import { HookDefConfigSchema } from "../capabilities/user-hooks/schema.ts";
+import type { HookDefConfig } from "../config/schema.ts";
 import { HOOK_EVENT_TYPES, type HookDef, type HookEventType } from "../capabilities/user-hooks/types.ts";
 import type { Environment } from "../tool/environment.ts";
 import { readTextFile } from "../tool/support/environment-ops.ts";
+import { isKind, isObject, isWithin } from "./paths.ts";
 import type { PluginDiagnostic } from "./types.ts";
 
 const DEFAULT_HOOKS_FILE = "hooks/hooks.json";
@@ -49,6 +52,7 @@ export async function loadPluginHooks(
 
 /** Substitute plugin-root placeholders so commands can address files inside the package. */
 export function expandPluginRootInHook(hook: HookDef, pluginRoot: string): HookDef {
+  if (!("command" in hook)) return hook;
   return {
     ...hook,
     command: expandPluginRoot(hook.command, pluginRoot),
@@ -93,21 +97,13 @@ export function parseHooksDocument(raw: unknown): ParsedPluginHooks {
 
 /** Project config.hooks entries into HookDefs, dropping unknown events. */
 export function hookDefsFromConfig(
-  entries: ReadonlyArray<{ event: string; matcher?: string; command: string; timeout?: number; environments?: readonly string[] }>,
+  entries: readonly HookDefConfig[],
 ): HookDef[] {
-  const out: HookDef[] = [];
-  for (const entry of entries) {
-    if (!KNOWN_EVENTS.has(entry.event)) continue;
-    if (typeof entry.command !== "string" || entry.command.trim().length === 0) continue;
-    out.push({
-      event: entry.event as HookEventType,
-      ...(entry.matcher !== undefined ? { matcher: entry.matcher } : {}),
-      command: entry.command,
-      ...(entry.timeout !== undefined ? { timeout: entry.timeout } : {}),
-      ...(entry.environments !== undefined ? { environments: [...entry.environments] } : {}),
-    });
-  }
-  return out;
+  return entries.flatMap((entry) => {
+    if (!KNOWN_EVENTS.has(entry.event)) return [];
+    if ("command" in entry && !entry.command.trim()) return [];
+    return [{ ...entry, event: entry.event as HookEventType }];
+  });
 }
 
 // ── internal ─────────────────────────────────────────────────────────────────
@@ -121,7 +117,7 @@ async function collectHookDocuments(
   // No field → try default path; absence is silent.
   if (rawHooksField === undefined) {
     const defaultPath = path.join(pluginRoot, DEFAULT_HOOKS_FILE);
-    if (!(await isFile(environment, defaultPath))) return [];
+    if (!(await isKind(environment, defaultPath, "file"))) return [];
     return [await readJson(environment, defaultPath, diagnostics)];
   }
 
@@ -148,7 +144,7 @@ async function collectHookDocuments(
   for (const entry of paths) {
     const absolute = resolvePluginPath(pluginRoot, entry, "hooks", diagnostics);
     if (absolute === undefined) continue;
-    if (!(await isFile(environment, absolute))) {
+    if (!(await isKind(environment, absolute, "file"))) {
       diagnostics.push({ severity: "warn", message: `"hooks" path not found (${entry})` });
       continue;
     }
@@ -195,6 +191,10 @@ function parseEventMap(raw: Record<string, unknown>, diagnostics: PluginDiagnost
         });
         continue;
       }
+      if (group["matcher"] !== undefined && typeof group["matcher"] !== "string") {
+        diagnostics.push({ severity: "warn", message: "Invalid matcher, hook group skipped" });
+        continue;
+      }
       const matcher = typeof group["matcher"] === "string" ? group["matcher"] : undefined;
       const inner = group["hooks"];
       // Allow a single command object without nested hooks array
@@ -211,14 +211,8 @@ function parseEventMap(raw: Record<string, unknown>, diagnostics: PluginDiagnost
         continue;
       }
       for (const hook of inner) {
-        if (!isObject(hook)) continue;
-        // Codex may use type: "command" | "prompt" — only command is executable here.
-        const type = typeof hook["type"] === "string" ? hook["type"] : "command";
-        if (type !== "command") {
-          diagnostics.push({
-            severity: "info",
-            message: `hooks["${eventName}"] entry type "${type}" is not supported (only "command")`,
-          });
+        if (!isObject(hook)) {
+          diagnostics.push({ severity: "warn", message: `Invalid ${eventName} hook` });
           continue;
         }
         const def = coerceHookDef(hook, eventName as HookEventType, diagnostics, matcher);
@@ -247,33 +241,26 @@ function coerceHookDef(
     }
     return undefined;
   }
-  const command = typeof raw["command"] === "string" ? raw["command"].trim() : "";
-  if (command.length === 0) {
-    diagnostics.push({ severity: "warn", message: 'hook entry requires non-empty "command"' });
+  const parsed = HookDefConfigSchema.safeParse({
+    ...raw,
+    event: eventRaw,
+    matcher: raw["matcher"] ?? matcherFromGroup,
+    timeout: readTimeout(raw, eventFromMap !== undefined),
+    ...(eventFromMap !== undefined ? { protocol: "claude" } : {}),
+  });
+  if (!parsed.success) {
+    diagnostics.push({ severity: "warn", message: `Invalid ${eventRaw} hook: ${parsed.error.message}` });
     return undefined;
   }
-  const matcher =
-    typeof raw["matcher"] === "string"
-      ? raw["matcher"]
-      : matcherFromGroup !== undefined
-        ? matcherFromGroup
-        : undefined;
-  // Codex uses seconds or ms in different places; accept timeout / timeoutMs / timeout_ms.
-  const timeout = readTimeout(raw);
-  return {
-    event: eventRaw as HookEventType,
-    ...(matcher !== undefined && matcher.length > 0 ? { matcher } : {}),
-    command,
-    ...(timeout !== undefined ? { timeout } : {}),
-  };
+  return { ...parsed.data, event: eventRaw as HookEventType };
 }
 
-function readTimeout(raw: Record<string, unknown>): number | undefined {
+function readTimeout(raw: Record<string, unknown>, nested: boolean): number | undefined {
   for (const key of ["timeout", "timeoutMs", "timeout_ms"] as const) {
     const v = raw[key];
     if (typeof v === "number" && Number.isFinite(v) && v > 0) {
-      // Heuristic: values > 1000 are ms; smaller are seconds (Codex often uses seconds).
-      if (key === "timeout" && v < 1000) return Math.round(v * 1000);
+      // Nested settings use seconds. Keep the historical heuristic for flat plugin lists.
+      if (key === "timeout" && (nested || v < 1000)) return Math.round(v * 1000);
       return Math.round(v);
     }
   }
@@ -314,21 +301,4 @@ async function readJson(environment: Environment, absolute: string, diagnostics:
     });
     return undefined;
   }
-}
-
-function isWithin(child: string, parent: string): boolean {
-  const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-async function isFile(environment: Environment, p: string): Promise<boolean> {
-  try {
-    return (await environment.files.getInfo(p)).kind === "file";
-  } catch {
-    return false;
-  }
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

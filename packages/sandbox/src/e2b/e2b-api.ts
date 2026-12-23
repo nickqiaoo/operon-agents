@@ -1,4 +1,4 @@
-import type { FileData, FilesystemEvent, WatchHandle, WatchOptions, ProcessInfo, CommandConnectOptions, PtySize, PtyCreateOptions, SandboxInfo, SandboxMetrics } from 'operon-agents-core';
+import type { FileData, FilesystemEvent, WatchHandle, WatchOptions, ProcessInfo, CommandConnectOptions, PtySize, SandboxInfo, SandboxMetrics } from 'operon-agents-core';
 /**
  * The slice of the E2B SDK this adapter uses, described structurally rather than imported.
  *
@@ -74,12 +74,14 @@ export interface E2BEntryInfo {
   readonly metadata?: Record<string, string>;
 }
 
+interface FileUserOptions { user?: string }
+
 export interface E2BFilesystemApi {
-  writeFiles?(files: { path: string; data: FileData }[]): Promise<unknown>;
-  rename?(oldPath: string, newPath: string): Promise<E2BEntryInfo>;
-  watchDir?(path: string, onEvent: (event: FilesystemEvent) => void, options?: WatchOptions & { timeoutMs?: number }): Promise<WatchHandle>;
+  writeFiles?(files: { path: string; data: FileData }[], opts?: FileUserOptions): Promise<unknown>;
+  rename?(oldPath: string, newPath: string, opts?: FileUserOptions): Promise<E2BEntryInfo>;
+  watchDir?(path: string, onEvent: (event: FilesystemEvent) => void, options?: WatchOptions & FileUserOptions & { timeoutMs?: number }): Promise<WatchHandle>;
   list(path: string, opts?: Record<string, unknown>): Promise<readonly E2BEntryInfo[]>;
-  read(path: string, opts?: { format?: "text" | "bytes" | "stream" }): Promise<string | Uint8Array | ReadableStream<Uint8Array>>;
+  read(path: string, opts?: FileUserOptions & { format?: "text" | "bytes" | "stream" }): Promise<string | Uint8Array | ReadableStream<Uint8Array>>;
   /**
    * `data` is deliberately NOT `Uint8Array`: the SDK takes `string | ArrayBuffer | Blob |
    * ReadableStream`, so declaring the wider type here would let a `Buffer` typecheck against
@@ -87,10 +89,10 @@ export interface E2BFilesystemApi {
    */
   write(path: string, data: FileData, opts?: Record<string, unknown>): Promise<unknown>;
   /** Creates missing parents too. `false` = the path already existed (the SDK maps AlreadyExists). */
-  makeDir?(path: string): Promise<boolean>;
+  makeDir?(path: string, opts?: FileUserOptions): Promise<boolean>;
   /** One envd stat RPC. Rejects with `FileNotFoundError` for a missing path. */
-  getInfo?(path: string): Promise<E2BEntryInfo>;
-  remove?(path: string): Promise<void>;
+  getInfo?(path: string, opts?: FileUserOptions): Promise<E2BEntryInfo>;
+  remove?(path: string, opts?: FileUserOptions): Promise<void>;
   exists?(path: string): Promise<boolean>;
 }
 

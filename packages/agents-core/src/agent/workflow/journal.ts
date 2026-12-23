@@ -1,11 +1,9 @@
 /**
  * Workflow journal — enables `resumeFromRunId`. Each agent() call is
- * keyed by a SHA-256 CHAIN over (previous key + prompt + stable-stringified opts),
- * rolled in execution order. Because the key is chained, changing or inserting any
- * call shifts every key after it, which (together with the runtime's `diverged`
- * latch) gives "longest-unchanged-prefix" resume: the leading run of unchanged
- * calls returns cached instantly, and everything from the first change onward
- * re-runs.
+ * keyed by its prompt, its options and what precedes it in the script (see
+ * `replay-scope.ts`). Unchanged calls return their recorded result at once. A changed,
+ * new or interrupted call runs, and so does everything after it on the same line, but
+ * not the other items of a parallel() or pipeline().
  *
  * Two entry kinds are journaled per call:
  *   - `started` is appended BEFORE the agent runs (with its agentId), so an
@@ -23,8 +21,8 @@
  * are never folded into a conversation.
  */
 
-import { createHash } from "node:crypto";
 import type { AgentRecord, SessionStore } from "../../store/index.ts";
+import type { ReplayScopes } from "./replay-scope.ts";
 import type { AgentHookOptions } from "./types.ts";
 
 /**
@@ -80,7 +78,7 @@ export interface JournalAgentLabel {
   readonly address?: string;
 }
 
-export const JOURNAL_KEY_VERSION = "v2";
+export const JOURNAL_KEY_VERSION = "v3";
 
 const JOURNAL_ENTRY_NAME = "wf_journal";
 
@@ -149,6 +147,10 @@ export class WorkflowJournal {
   private readonly started = new Set<string>();
   /** Every entry in append order — the run's story, for readers that want it whole. */
   private readonly events: JournalEvent[] = [];
+  private writeFailed = false;
+
+  /** Best-effort progress and outcome writes can fail independently of the run. */
+  get outputIncomplete(): boolean { return this.writeFailed; }
 
   constructor(runId: string, store: SessionStore, parentToolCallId?: string) {
     this.store = store;
@@ -157,16 +159,9 @@ export class WorkflowJournal {
     this.address = journalAddress(runId);
   }
 
-  /** Chained key for an agent() call: hash(prevKey + prompt + opts). */
-  keyFor(prevKey: string, prompt: string, opts: AgentHookOptions | undefined): string {
-    const hash = createHash("sha256")
-      .update(prevKey)
-      .update("\0")
-      .update(prompt)
-      .update("\0")
-      .update(stableOpts(opts))
-      .digest("hex");
-    return `${JOURNAL_KEY_VERSION}:${hash}`;
+  /** Place an agent() call in the script and name its result. Once per call: placing it moves on. */
+  keyFor(scopes: ReplayScopes, prompt: string, opts: AgentHookOptions | undefined): string {
+    return `${JOURNAL_KEY_VERSION}:${scopes.place(JSON.stringify([prompt, stableOpts(opts)]))}`;
   }
 
   /** Load prior records (no-op for a fresh run). */
@@ -290,6 +285,11 @@ export class WorkflowJournal {
       name: JOURNAL_ENTRY_NAME,
       data: identified,
     };
-    await this.store.appendRecord(record);
+    try {
+      await this.store.appendRecord(record);
+    } catch (error) {
+      this.writeFailed = true;
+      throw error;
+    }
   }
 }

@@ -66,7 +66,7 @@ function testMicroPreservesDeferredMetadata(): void {
 /** Many medium lines, not one huge one: the tool result builder truncates any single line past
  *  2000 chars, so a one-line file would never add up to a realistic number of tokens. */
 function bulkText(ch: string): string {
-  return `${ch.repeat(80)}\n`.repeat(500);
+  return `${ch.repeat(80)}\n`.repeat(380);
 }
 
 async function testFullCompaction(dir: string, environment: LocalEnvironment): Promise<void> {
@@ -77,7 +77,7 @@ async function testFullCompaction(dir: string, environment: LocalEnvironment): P
   faux.setResponses([
     fauxAssistantMessage(fauxToolCall("Read", { path: join(dir, "big1.txt") }), { stopReason: "toolUse" }),
     fauxAssistantMessage(fauxToolCall("Read", { path: join(dir, "big2.txt") }), { stopReason: "toolUse" }),
-    // This response is consumed by the compaction summary call (tools disabled).
+    // This response is consumed by the compaction summary call.
     fauxAssistantMessage("## Current Focus\nRead two large files; continue the task.", { stopReason: "stop" }),
     fauxAssistantMessage("all done", { stopReason: "stop" }),
   ]);

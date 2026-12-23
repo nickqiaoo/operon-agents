@@ -3,6 +3,7 @@ import { ToolAccesses } from "../access.ts";
 import { defineTool } from "../define.ts";
 import { detectFileType, MEDIA_SNIFF_BYTES } from "../support/file-type.ts";
 import { compressImageForModel } from "../support/image-compress.ts";
+import { sniffImageDimensions } from "../support/image-dimensions.ts";
 import { decodeText, readTextFile } from "../support/environment-ops.ts";
 import { pathApproval, resolveToolPath } from "../support/tool-path.ts";
 import type { FileInfo, Environment } from "../environment.ts";
@@ -38,13 +39,6 @@ export const MAX_UNPAGED_FILE_BYTES = 256 * 1024;
 const MAX_IMAGE_MEGABYTES = 100;
 const MAX_IMAGE_BYTES = MAX_IMAGE_MEGABYTES * 1024 * 1024;
 
-/** Some models stringify integer arguments (`"line_offset": "80"`); the intent is unambiguous, so honor it. */
-function numberFromIntegerString(value: unknown): unknown {
-  if (typeof value !== "string") return value;
-  const trimmed = value.trim();
-  return /^[+-]?\d+$/.test(trimmed) ? Number(trimmed) : value;
-}
-
 /**
  * One `integer` rather than a union of the positive and tail ranges: the union renders as `anyOf`,
  * and weaker models answered that shape with a string while filling the plain integer beside it correctly.
@@ -61,14 +55,16 @@ const ReadInput = z.object({
     .describe(
       "Path to a text or image file. Relative paths resolve against the working directory; a path outside the working directory must be absolute. Directories are not supported; use `ls` via Bash for a known directory, or Glob for pattern search.",
     ),
-  line_offset: z
-    .preprocess(numberFromIntegerString, LineOffset)
+  line_offset: LineOffset
     .optional()
     .describe(
       `The line number to start reading from. Omit to start at line 1. Negative values read from the end of the file; the absolute value cannot exceed ${String(MAX_LINES)}.`,
     ),
   n_lines: z
-    .preprocess(numberFromIntegerString, z.number().int().positive().max(MAX_LINES))
+    .number()
+    .int()
+    .positive()
+    .max(MAX_LINES)
     .optional()
     .describe(
       `The number of lines to read, at most ${String(MAX_LINES)}. Omit to read to the end of the file.`,
@@ -375,47 +371,6 @@ function buildImageSystemSummary(input: {
   }
   parts.push("If you generate or edit images via commands or scripts, read the result back immediately before continuing.");
   return `<system>${parts.join(" ")}</system>`;
-}
-
-function sniffImageDimensions(data: Buffer): { readonly width: number; readonly height: number } | null {
-  if (data.length >= 24 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
-    return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) };
-  }
-  if (data.length >= 10 && (data.subarray(0, 6).toString("latin1") === "GIF87a" || data.subarray(0, 6).toString("latin1") === "GIF89a")) {
-    return { width: data.readUInt16LE(6), height: data.readUInt16LE(8) };
-  }
-  if (data.length >= 26 && data.subarray(0, 2).toString("latin1") === "BM") {
-    return { width: Math.abs(data.readInt32LE(18)), height: Math.abs(data.readInt32LE(22)) };
-  }
-  return sniffJpegDimensions(data);
-}
-
-function sniffJpegDimensions(data: Buffer): { readonly width: number; readonly height: number } | null {
-  if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return null;
-  let offset = 2;
-  while (offset + 9 < data.length) {
-    if (data[offset] !== 0xff) return null;
-    const marker = data[offset + 1]!;
-    offset += 2;
-    if (marker === 0xd8 || marker === 0xd9) continue;
-    if (offset + 2 > data.length) return null;
-    const length = data.readUInt16BE(offset);
-    if (length < 2 || offset + length > data.length) return null;
-    if (isJpegStartOfFrame(marker) && length >= 7) {
-      return { width: data.readUInt16BE(offset + 5), height: data.readUInt16BE(offset + 3) };
-    }
-    offset += length;
-  }
-  return null;
-}
-
-function isJpegStartOfFrame(marker: number): boolean {
-  return (
-    (marker >= 0xc0 && marker <= 0xc3) ||
-    (marker >= 0xc5 && marker <= 0xc7) ||
-    (marker >= 0xc9 && marker <= 0xcb) ||
-    (marker >= 0xcd && marker <= 0xcf)
-  );
 }
 
 /**

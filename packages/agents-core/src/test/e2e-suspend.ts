@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { testRunner, openTestSession } from "./faux.ts";
 // Tool-initiated durable suspension (ctx.suspend / ctx.resumed):
 //  - a tool suspends mid-execution with a request + continuation state → run interrupts durably
@@ -24,7 +25,7 @@ import {
   askUser,
   type AgentEvent,
 } from "../index.ts";
-import { ToolSuspendSignal } from "../loop/interruption.ts";
+import { ToolSuspendSignal } from "../conversation/interruption.ts";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -278,13 +279,22 @@ async function testMultiRoundSuspend(environment: LocalEnvironment): Promise<voi
 
   const state2 = parseInterruptionState(await store.getState(INTERRUPTION_STATE_KEY));
   const toolCallId = second.interruptions![0]!.toolCallId;
+  const oldId = first.interruptions![0]!.approvalId;
+  assert.notEqual(second.interruptions![0]!.approvalId, oldId);
+  for (const key of [oldId, toolCallId]) {
+    await assert.rejects(runner.resume(agent, {
+      interruption: state2, answers: { [key]: { kind: "input", data: "stale" } },
+    }), /not pending|current approvalId/);
+  }
   check(
     "rounds: consumed round-1 answer dropped from the new frame",
     !(toolCallId in (state2.frames[state2.rootFrameId]!.inputAnswers ?? {})),
   );
 
+  const reparked = await runner.resume(agent, { interruption: state2, answers: {} });
+  assert.equal(reparked.interruptions![0]!.approvalId, second.interruptions![0]!.approvalId);
   const third = await runner.resume(agent, {
-    interruption: state2,
+    interruption: getInterruptionState(reparked)!,
     answers: { [second.interruptions![0]!.approvalId]: { kind: "input", data: "A2" } },
   });
   faux.unregister();

@@ -14,13 +14,10 @@ import { createHarness, defineAgent, LocalEnvironment, type Tool } from "operon-
 import { DirectFetchProvider, webFetchTool, FirecrawlProvider, TavilyProvider, webSearchTool } from "operon-agents/tools";
 import {
   allowAllRequests,
-  createManagedHttpServer,
-  DiskManagedSessionMetadataStore,
+  createManagedServer,
+  DiskManagedSessionStore,
   ManagedUnauthorizedError,
-  MemoryEventBroadcaster,
   MemorySessionWork,
-  SessionService,
-  SessionWorker,
   StaticEnvironmentRegistry,
 } from "operon-managed-agents/server";
 import { AGENT_ID, ENVIRONMENT_ID, MODEL, SYSTEM_PROMPT } from "./agent-config.ts";
@@ -53,10 +50,10 @@ const harness = createHarness({
     sessionRepository: repository,
     logger: sinkLogger(new ConsoleSink({ write: (line) => process.stdout.write(`${line}\n`) })),
   }),
-  sessionCapabilities: () => [compactionCapability({ maxContextTokens: 200_000 })],
+  sessionCapabilities: () => [compactionCapability()],
 });
 
-const metadataStore = new DiskManagedSessionMetadataStore(new URL("../.agent-home/managed/", import.meta.url).pathname);
+const metadataStore = new DiskManagedSessionStore(new URL("../.agent-home/managed/", import.meta.url).pathname);
 const environments = new StaticEnvironmentRegistry({
   [ENVIRONMENT_ID]: {
     workDir: WORK,
@@ -67,23 +64,15 @@ const environments = new StaticEnvironmentRegistry({
     },
   },
 });
-// One process runs both the API and the worker, so in-memory fan-out and work table are right;
-// see ../../managed-agents/server.ts for what changes across nodes (Redis broadcaster, Pg work).
-const broadcaster = new MemoryEventBroadcaster();
-const work = new MemorySessionWork();
-const worker = new SessionWorker({
+// One process runs both the API and the worker, so an in-memory work table is right;
+// see ../../managed-agents/server.ts for what changes across nodes.
+const managed = createManagedServer({
   harness,
-  repository,
   metadataStore,
   environments,
-  broadcaster,
-  work,
+  work: new MemorySessionWork(),
   defaultAgentId: AGENT_ID,
-});
-worker.start();
-const service = new SessionService({ work, metadataStore, broadcaster });
-const managed = createManagedHttpServer({
-  service,
+  ownerKey: "chat-sdk",
   authorize:
     API_KEY === undefined
       ? allowAllRequests

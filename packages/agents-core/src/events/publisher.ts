@@ -8,6 +8,7 @@ import type {
   EventSink,
   WorkflowAgentRecord,
   WorkflowProgressEvent,
+  PersistedLifecycleEvent,
 } from "./events.ts";
 import { newAgentEventId, normalizeAgentEvent } from "./events.ts";
 
@@ -27,6 +28,12 @@ export class SessionEventPublisher implements EventSink {
   readonly store?: SessionStore;
   private readonly sink: EventSink;
   private tail: Promise<void> = Promise.resolve();
+  private publishing?: { id: string; sequence: string };
+
+  /** Private to committed delivery. Transport cursors never become public event fields. */
+  committedSequence(id: string): string | undefined {
+    return this.publishing?.id === id ? this.publishing.sequence : undefined;
+  }
 
   constructor(
     sessionId: string,
@@ -89,7 +96,11 @@ export class SessionEventPublisher implements EventSink {
 
     return this.enqueue(async () => {
       const sequence = await inner.appendRecord(record);
-      if (event !== undefined) await this.emitSafely(event);
+      if (event !== undefined) {
+        this.publishing = { id: event.eventId, sequence };
+        try { await this.emitSafely(event); }
+        finally { this.publishing = undefined; }
+      }
       return sequence;
     });
   }
@@ -138,8 +149,11 @@ class PublishingSessionStore implements SessionStore {
   readonly rewrite?: (address?: string) => Promise<void>;
   readonly storageDir?: () => string | undefined;
 
+  readonly putSessionSettings?: SessionStore["putSessionSettings"];
+
   constructor(inner: SessionStore, publisher: SessionEventPublisher) {
     this.inner = inner;
+    if (inner.putSessionSettings) this.putSessionSettings = inner.putSessionSettings.bind(inner);
     this.publisher = publisher;
     if (inner.listStateKeys !== undefined) this.listStateKeys = () => inner.listStateKeys!();
     if (inner.rewrite !== undefined) this.rewrite = (address) => inner.rewrite!(address);
@@ -209,6 +223,7 @@ function projectableEventBody(record: AgentRecord): AgentEventBody | undefined {
         cutoff: record.compactedCount,
         summary: record.summary,
         summaryTimestamp: record.summaryTimestamp,
+        ...(record.retained !== undefined ? { retained: record.retained } : {}),
         ...(record.loadedTools !== undefined ? { loadedTools: record.loadedTools } : {}),
       };
     case "usage.record":
@@ -284,7 +299,7 @@ export function isDurableAgentEvent(event: AgentEvent): boolean {
   }
 }
 
-function isPersistedLifecycleEvent(event: AgentEvent): event is AgentEvent & import("./events.ts").PersistedLifecycleEvent {
+function isPersistedLifecycleEvent(event: AgentEvent): event is AgentEvent & PersistedLifecycleEvent {
   switch (event.type) {
     case "agent.started":
     case "agent.ended":
@@ -301,12 +316,12 @@ function isPersistedLifecycleEvent(event: AgentEvent): event is AgentEvent & imp
   }
 }
 
-function lifecycleBody(event: AgentEvent & import("./events.ts").PersistedLifecycleEvent): import("./events.ts").PersistedLifecycleEvent {
+function lifecycleBody(event: AgentEvent & PersistedLifecycleEvent): PersistedLifecycleEvent {
   switch (event.type) {
     case "agent.started":
       return { type: event.type, agent: event.agent, ...(event.parentToolCallId !== undefined ? { parentToolCallId: event.parentToolCallId } : {}) };
     case "agent.ended":
-      return { type: event.type, agent: event.agent };
+      return { type: event.type, agent: event.agent, ...(event.executionUsage ? { executionUsage: event.executionUsage } : {}) };
     case "turn.started":
       return { type: event.type, turnId: event.turnId, ...(event.origin !== undefined ? { origin: event.origin } : {}) };
     case "turn.ended":
@@ -318,7 +333,8 @@ function lifecycleBody(event: AgentEvent & import("./events.ts").PersistedLifecy
     case "steer.discarded":
       return { type: event.type, steerId: event.steerId, reason: event.reason };
     case "tool.detachable":
-      return { type: event.type, toolCallId: event.toolCallId, toolName: event.toolName };
+      return { type: event.type, toolCallId: event.toolCallId, toolName: event.toolName,
+        executionId: event.executionId };
     case "tool.suspended":
       return { type: event.type, toolCallId: event.toolCallId, toolName: event.toolName, ...(event.request !== undefined ? { request: event.request } : {}) };
   }

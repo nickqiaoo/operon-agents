@@ -24,6 +24,7 @@ export {
   parseSessionConfig,
   resolveSessionConfig,
   overlaySessionConfig,
+  allowedMcpTransports,
   inlineMcpSecretPaths,
   sessionPolicyViolation,
   normalizeHarnessConfig,

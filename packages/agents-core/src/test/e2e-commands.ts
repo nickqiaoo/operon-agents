@@ -99,7 +99,6 @@ async function main(): Promise<void> {
         backgroundCapability(),
         {
           name: "dyn-commands",
-          contract: "detachable",
           service: {
             sessionCommands: () => [
               { name: "dyncmd", description: "dynamic test command", run: async (_ctx: unknown, args: string) => ({ ok: true, message: `dyn:${args}` }) },

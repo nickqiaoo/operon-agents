@@ -6,6 +6,7 @@ import type {
   OpenSessionOptions,
   DeleteSessionOptions,
   SessionHandle,
+  SessionOwnerFilter,
   SessionRepository,
   SessionSummary,
 } from "./repository.ts";
@@ -38,14 +39,16 @@ class RepositoryStorage implements SessionStorage {
     this.repo = repo;
   }
 
+  get distributed(): boolean { return this.repo.distributed === true; }
+
   create(input: CreateSessionInput): Promise<SessionHandle> {
     return this.repo.create(input);
   }
   open(id: string, options?: OpenSessionOptions): Promise<SessionHandle | undefined> {
     return this.repo.open(id, options);
   }
-  get(id: string): Promise<SessionSummary | undefined> {
-    return this.repo.get(id);
+  get(id: string, options?: SessionOwnerFilter): Promise<SessionSummary | undefined> {
+    return this.repo.get(id, options);
   }
   list(filter?: ListSessionsFilter): Promise<readonly SessionSummary[]> {
     return this.repo.list(filter);
@@ -56,11 +59,11 @@ class RepositoryStorage implements SessionStorage {
   delete(id: string, options?: DeleteSessionOptions): Promise<void> {
     return this.repo.delete(id, options);
   }
-  restore(id: string): Promise<void> {
-    return this.repo.restore(id);
+  restore(id: string, options?: SessionOwnerFilter): Promise<void> {
+    return this.repo.restore(id, options);
   }
-  rename(id: string, title: string): Promise<void> {
-    return this.repo.rename(id, title);
+  rename(id: string, title: string, options?: SessionOwnerFilter): Promise<void> {
+    return this.repo.rename(id, title, options);
   }
   async scratch(workDir: string = SCRATCH_WORKDIR): Promise<SessionStore> {
     return (await this.repo.create({ workDir })).store;

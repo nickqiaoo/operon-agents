@@ -1,4 +1,4 @@
-import type { ShouldContinueAfterStopHook } from "../../loop/types.ts";
+import type { ShouldContinueAfterStopHook } from "../../conversation/types.ts";
 import { DEFAULT_ADDRESS } from "../../store/index.ts";
 import type { Capability } from "../capability.ts";
 import { GoalStore } from "./goal-store.ts";
@@ -15,9 +15,6 @@ function goalDriver(store: GoalStore): ShouldContinueAfterStopHook {
     // even mark the goal complete (its goal tools are read-only), so driving it would only spin
     // it to its turn limit.
     if (ctx.isRootAgent === false) return undefined;
-    if (!store.isActive()) return { continue: false };
-    // Account for the turn that just finished, then auto-block if a hard budget hit.
-    if (store.accountTurn(ctx.usage)) return { continue: false };
     return { continue: store.isActive() };
   };
 }
@@ -28,14 +25,24 @@ const GOAL_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set(["UpdateGoal", "SetGo
 export function goalCapability(store: GoalStore = new GoalStore()): Capability {
   return {
     name: "goal",
-    contract: "invariant",
     tools: [updateGoalTool(store), getGoalTool(store), setGoalBudgetTool(store)],
     // The goal is the CONVERSATION's, so a subagent may read it — knowing what the session is
     // for helps it do its part — but not rewrite it or change its budget. Those are the root
     // agent's, the one accountable to the human who set the goal.
     toolFilters: [(tools, ctx) => (ctx.isRootAgent ? tools : tools.filter((tool) => !GOAL_WRITE_TOOL_NAMES.has(tool.schema.name)))],
     injectors: [new GoalInjector(store)],
-    hooks: { shouldContinueAfterStop: goalDriver(store) },
+    accountUsage: (usage) => store.accountUsage(usage),
+    accountTurn: (_usage, completed) => {
+      if (store.isActive()) store.accountTurn(completed);
+    },
+    hooks: {
+      shouldContinueAfterStop: goalDriver(store),
+      // One turn can take hundreds of steps. Checked only between turns, a budget would bound nothing.
+      afterStep: async ({ isRootAgent }) =>
+        isRootAgent !== false && store.mustStopTurn() ? { stopTurn: true } : undefined,
+    },
+    start: () => store.runStarted(),
+    stop: () => store.runEnded(),
     service: store,
     // The goal is SESSION state: it lives in `main`, whichever frame is running. A lost write
     // costs at most one turn of drift (a counter, or one extra driven turn after the model

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { ConversationContext, computeContextBreakdown, defineAgent, LocalEnvironment, compactionCapability, type ChatModel, type Usage, type Message } from "../index.ts";
-import { estimateTokensForMessages } from "../capabilities/compaction/tokens.ts";
+import { estimateTokensForMessages } from "../llm/tokens.ts";
 import { registerFauxProvider, fauxAssistantMessage, fauxThinking, createAssistantMessageEventStream, openTestSession, testRunner } from "./faux.ts";
 
 const faux = registerFauxProvider();

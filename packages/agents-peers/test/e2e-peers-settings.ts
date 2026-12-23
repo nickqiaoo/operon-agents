@@ -66,7 +66,7 @@ export default peers((host) => ({
 `;
 
 async function spawn(harness: Harness, faux: Faux, type: string, name: string): Promise<{ lead: { id: string }; said: string }> {
-  const lead = await harness.createSession();
+  const lead = await harness.sessions.create();
   faux.setResponses([
     fauxAssistantMessage(fauxToolCall("Team", { op: "create", name: `t-${name}` }), { stopReason: "toolUse" }),
     fauxAssistantMessage(fauxToolCall("Team", { op: "spawn", type, name, prompt: "work" }), { stopReason: "toolUse" }),
@@ -103,12 +103,12 @@ async function bundle(faux: Faux): Promise<void> {
 
     const first = await spawn(harness, faux, "coder", "c1");
     const c1 = (await net.list()).find((ref) => ref.name === "c1");
-    const c1Session = c1 === undefined ? undefined : harness.getSession(c1.sessionId);
+    const c1Session = c1 === undefined ? undefined : harness.sessions.get(c1.sessionId);
     check("bundle: a default type spawns with no host service registered", c1 !== undefined && first.said.includes("working on it"));
     check("bundle: the teammate's prompt is the protocol, then the type's instructions", c1Session?.config.appendSystemPrompt === `${DEFAULT_MEMBER_INSTRUCTIONS}\n\nCODER_ORDERS`);
     check("bundle: its permission mode is the schema default", c1Session?.permissionMode === "workspace");
-    check("bundle: its title uses the type's title", (await harness.listSessions()).find((summary) => summary.id === c1?.sessionId)?.title === "c1 · Coder");
-    check("bundle: the teammates talk over Hub", (await harness.readSessionMessages(c1!.sessionId)).items.some((item) => item.kind === "message" && JSON.stringify(item.message).includes("work")));
+    check("bundle: its title uses the type's title", (await harness.sessions.list()).find((summary) => summary.id === c1?.sessionId)?.title === "c1 · Coder");
+    check("bundle: the teammates talk over Hub", (await harness.sessions.messages(c1!.sessionId)).items.some((item) => item.kind === "message" && JSON.stringify(item.message).includes("work")));
 
     await harness.extensions!.setSettings("peers", {
       budget: { maxWakes: 3 },
@@ -119,7 +119,7 @@ async function bundle(faux: Faux): Promise<void> {
     check("settings change: a type no longer configured is refused", dropped.said.includes("Unknown teammate type"));
     await spawn(harness, faux, "reviewer", "r1");
     const r1 = (await net2.list()).find((ref) => ref.name === "r1");
-    const r1Session = r1 === undefined ? undefined : harness.getSession(r1.sessionId);
+    const r1Session = r1 === undefined ? undefined : harness.sessions.get(r1.sessionId);
     check("settings change: a new type spawns, on its own model and mode", r1Session?.modelSetting === "faux/other" && r1Session.permissionMode === "manual");
     check("settings change: the roster survived the reload (file repo in dataDir)", (await net2.list()).some((ref) => ref.name === "c1"));
     await harness.close();

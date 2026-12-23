@@ -1,32 +1,21 @@
-import { errorMessage, isAbortError } from "../../loop/errors.ts";
+import { CODE_ADDRESS } from "../../tool/execution/code-output.ts";
+import { settleRun } from "./settle-run.ts";
 import type { Environment } from "../../tool/environment.ts";
-import type { BackgroundTask, BackgroundTaskInfoBase, BackgroundTaskSink, TaskOutputLocation } from "./task.ts";
-
-export interface CodeBackgroundTaskInfo extends BackgroundTaskInfoBase {
-  readonly kind: "code";
-  /** The model's one-line description of the program. */
-  readonly program: string;
-}
+import type { BackgroundTask, CodeBackgroundTaskInfo, BackgroundTaskInfoBase, BackgroundTaskSink, TaskOutputLocation } from "../../tool/background-task.ts";
 
 export interface CodeBackgroundTaskOptions {
   readonly timeoutMs?: number;
   readonly abort?: () => void;
   readonly parentAddress?: string;
   readonly toolCallId?: string;
-  /** The log file on the environment the program writes its output to. Every background program must have one. */
-  readonly logPath: string;
+  readonly outputAddress: string;
   readonly environment: Environment;
 }
 
-/**
- * A background task that runs a Code Mode program (`RunCode`) to completion.
- *
- * Holds no output of its own: the program's owner writes its console lines, each nested tool
- * call's outcome and the final result to a log file on the environment as they happen, the same
- * place a background command's bytes go, and this task names that file. The model `Read`s it
- * like any other task log; a detached program's progress is the same thing an attached one's
- * was, in the same place.
- */
+interface CodeOutcome { ok: boolean; stopReason?: string; result?: string }
+
+/** The running program can still dispatch tools on its environment. Its record shard
+ * remains readable through SessionStore even after that environment has disappeared. */
 export class CodeBackgroundTask implements BackgroundTask {
   readonly kind = "code" as const;
   readonly idPrefix: string = "code";
@@ -35,62 +24,48 @@ export class CodeBackgroundTask implements BackgroundTask {
   readonly parentAddress?: string;
   readonly toolCallId?: string;
   readonly outputLocation: TaskOutputLocation;
-  private readonly run: (sink: BackgroundTaskSink) => Promise<{ ok: boolean; stopReason?: string }>;
-  private readonly abort?: () => void;
+  readonly executionEnvironment: Environment;
+  private result?: string;
+  private run?: (sink: BackgroundTaskSink) => Promise<CodeOutcome>;
+  private abort?: () => void;
 
   constructor(
-    run: (sink: BackgroundTaskSink) => Promise<{ ok: boolean; stopReason?: string }>,
+    run: (sink: BackgroundTaskSink) => Promise<CodeOutcome>,
     description: string,
     options: CodeBackgroundTaskOptions,
   ) {
-    if (typeof options.logPath !== "string" || options.logPath.length === 0) {
-      throw new Error("A background program requires its durable output log.");
-    }
+    if (!CODE_ADDRESS.test(options.outputAddress)) throw new Error("Invalid program output address");
     this.run = run;
     this.description = description;
     this.timeoutMs = options.timeoutMs;
     this.abort = options.abort;
     this.parentAddress = options.parentAddress;
     this.toolCallId = options.toolCallId;
-    this.outputLocation = { kind: "file", environment: options.environment, path: options.logPath };
+    this.executionEnvironment = options.environment;
+    this.outputLocation = { kind: "code-run", address: options.outputAddress };
   }
 
   async start(sink: BackgroundTaskSink): Promise<void> {
-    const requestAbort = (): void => {
-      this.abort?.();
-    };
-    if (sink.signal.aborted) requestAbort();
-    else sink.signal.addEventListener("abort", requestAbort, { once: true });
-
-    const deadline: unique symbol = Symbol("background-code-deadline");
-    const races: Array<Promise<{ ok: boolean; stopReason?: string } | typeof deadline>> = [this.run(sink)];
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (this.timeoutMs !== undefined && this.timeoutMs > 0) {
-      races.push(new Promise<typeof deadline>((resolve) => {
-        timer = setTimeout(() => resolve(deadline), this.timeoutMs);
-      }));
-    }
-    try {
-      const outcome = await Promise.race(races);
-      if (outcome === deadline) {
-        this.abort?.();
-        await sink.settle({ status: "timed_out" });
-        return;
-      }
-      await sink.settle(outcome.ok ? { status: "completed" } : { status: "failed", ...(outcome.stopReason !== undefined ? { stopReason: outcome.stopReason } : {}) });
-    } catch (error: unknown) {
-      if (sink.signal.aborted && isAbortError(error)) {
-        await sink.settle({ status: "killed" });
-        return;
-      }
-      await sink.settle({ status: "failed", stopReason: errorMessage(error) });
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      sink.signal.removeEventListener("abort", requestAbort);
-    }
+    // Terminal task records must not retain a finished tool's execution context.
+    const { run, abort } = this;
+    if (!run) throw new Error("Task already started");
+    this.run = undefined;
+    this.abort = undefined;
+    await settleRun(sink, {
+      run,
+      abort,
+      timeoutMs: this.timeoutMs,
+      settled: (outcome) => {
+        if (outcome.result) {
+          const chars = Array.from(outcome.result);
+          this.result = chars.length > 1000 ? chars.slice(0, 1000).join("") + "…" : outcome.result;
+        }
+        return outcome.ok ? { status: "completed" } : { status: "failed", stopReason: outcome.stopReason };
+      },
+    });
   }
 
   toInfo(base: BackgroundTaskInfoBase): CodeBackgroundTaskInfo {
-    return { ...base, kind: "code", program: this.description };
+    return { ...base, kind: "code", program: this.description, ...(this.result ? { result: this.result } : {}) };
   }
 }

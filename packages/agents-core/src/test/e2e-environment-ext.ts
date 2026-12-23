@@ -56,8 +56,8 @@ function statObj(type: "dir" | "file", size: number, mtime = 222, mode?: number)
   };
 }
 
-function notFound(): NodeJS.ErrnoException {
-  return Object.assign(new Error("No such file"), { code: 2 }) as NodeJS.ErrnoException;
+function notFound() {
+  return Object.assign(new Error("No such file"), { code: 2 });
 }
 
 function makeFakeSftp(seedFiles: Record<string, string>, seedDirs: string[]) {
@@ -91,6 +91,8 @@ function makeFakeSftp(seedFiles: Record<string, string>, seedDirs: string[]) {
     // Test toggles/hooks: simulate a server without posix-rename, and an external
     // writer landing at a chosen point in a write sequence.
     posixRenameSupported: true,
+    maxRead: Infinity,
+    failRead: false,
     afterWriteFile: undefined as ((p: string) => void) | undefined,
 
     stat(p: string, cb: (err: unknown, stats?: unknown) => void) {
@@ -130,12 +132,6 @@ function makeFakeSftp(seedFiles: Record<string, string>, seedDirs: string[]) {
       cb(null);
       fake.afterWriteFile?.(p);
     },
-    appendFile(p: string, data: string | Buffer, cb: (err?: unknown) => void) {
-      const prev = files.get(p) ?? Buffer.alloc(0);
-      files.set(p, Buffer.concat([prev, Buffer.isBuffer(data) ? data : Buffer.from(data)]));
-      touch(p);
-      cb(null);
-    },
     // Only the "wx" shape our EXCL-create path uses; real servers report a generic
     // FAILURE (SFTP v3 has no EEXIST status code).
     open(p: string, flags: string, cb: (err: unknown, handle?: unknown) => void) {
@@ -157,8 +153,9 @@ function makeFakeSftp(seedFiles: Record<string, string>, seedDirs: string[]) {
     read(handle: { path: string }, buf: Buffer, off: number, len: number, pos: number, cb: (err: unknown, bytesRead?: number) => void) {
       const data = files.get(handle.path);
       if (data === undefined) return cb(notFound());
-      if (pos >= data.byteLength) return cb(new Error("EOF"), 0);
-      const slice = data.subarray(pos, Math.min(data.byteLength, pos + len));
+      if (fake.failRead) return cb(Object.assign(new Error("Connection lost"), { code: 7 }), 0);
+      if (pos >= data.byteLength) return cb(Object.assign(new Error("EOF"), { code: 1 }), 0);
+      const slice = data.subarray(pos, Math.min(data.byteLength, pos + Math.min(len, fake.maxRead)));
       slice.copy(buf, off);
       cb(null, slice.byteLength);
     },
@@ -398,7 +395,7 @@ async function main(): Promise<void> {
   // ── mkdir contract: existOk tolerates a DIRECTORY occupant only (Environment.mkdir doc) ──
   await environment.mkdir("/work/sub", { existOk: true });
   check("ssh-environment: mkdir existOk passes on a dir occupant", true);
-  const eexistOf = async (fn: () => Promise<void>): Promise<boolean> => {
+  const eexistOf = async (fn: () => Promise<unknown>): Promise<boolean> => {
     try {
       await fn();
       return false;
@@ -417,6 +414,16 @@ async function main(): Promise<void> {
   check("ssh-environment: readBytes({offset,length}) reads a middle window", (await environment.files.read("/work/lines.txt", { range: { offset: 3, length: 2 } })).toString("utf8") === "l2");
   check("ssh-environment: readBytes({offset}) reads to EOF", (await environment.files.read("/work/lines.txt", { range: { offset: 9 } })).toString("utf8") === "l4\nl5\n");
   check("ssh-environment: readBytes() with no range reads the whole file", (await environment.files.read("/work/lines.txt")).byteLength === 15);
+
+  sftp.maxRead = 2;
+  const window = await environment.files.read("/work/lines.txt", { range: { offset: 5, length: 64, bounded: true } });
+  check("ssh-environment: short SFTP packets fill a final window up to EOF", window.toString() === "\nl3\nl4\nl5\n");
+  sftp.failRead = true;
+  const readError = await environment.files.read("/work/lines.txt", { range: { offset: 5, length: 4, bounded: true } })
+    .then(() => undefined, (err: NodeJS.ErrnoException) => err.code);
+  check("ssh-environment: connection loss is not an empty log", readError === "ECONNRESET");
+  sftp.maxRead = Infinity;
+  sftp.failRead = false;
 
   // ── writeBytes: SFTP writes land straight on the target. There is no tmp staging
   //    any more — the CAS that needed it is gone, and a swap costs round trips on

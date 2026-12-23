@@ -2,6 +2,8 @@ import { testRunner, openTestSession } from "./faux.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { cloneAgentWithTool, makeStructuredOutputTool } from "../agent/workflow/structured.ts";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "./faux.ts";
 import {
   DiskSessionStore,
@@ -85,6 +87,12 @@ async function main(): Promise<void> {
     faux.unregister();
 
     check("run completes", r.status === "completed", r.status);
+
+    const configured = defineAgent({ name: "configured", instructions: "x", maxStepsPerTurn: 3, deferTools: false });
+    const extra = makeStructuredOutputTool({ type: "object" }).tool;
+    const { tools, ...kept } = cloneAgentWithTool(configured, extra);
+    const { tools: _before, ...original } = configured;
+    check("a schema step changes only its agent's tools", isDeepStrictEqual(kept, original) && tools.length === 1 && tools[0] === extra);
     const transcript = blob(r.messages);
     check("Workflow tool was invoked", transcript.includes('"Workflow"') || transcript.includes("Workflow"));
 
@@ -139,6 +147,36 @@ async function main(): Promise<void> {
       "workflow recovery origin: run journal names its id + parent tool call",
       typeof runData?.runId === "string" && runData.parentAddress === "main" && typeof runData.parentToolCallId === "string",
     );
+
+    // A step whose agent fails says why, at once: no empty answer, no retry over a dead model.
+    const failing = registerFauxProvider();
+    const failingModel = failing.getChatModel()!;
+    const failingWorker = defineAgent({ name: "worker", model: failingModel, instructions: "x" });
+    const failingMain = defineAgent({ name: "main", model: failingModel, instructions: "x", subagents: [failingWorker] });
+    failing.setResponses([
+      fauxAssistantMessage(fauxToolCall("Workflow", { script: [
+        "export const meta = { name: 'failing', description: 'steps that fail' }",
+        "const errors = []",
+        "for (const opts of [{ label: 'plain' }, { label: 'schema', schema: { type: 'object' } }]) {",
+        "  try { errors.push({ value: await agent('go', opts) }) } catch (e) { errors.push(e.message) }",
+        "}",
+        "return errors",
+      ].join("\n") }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "plain step broke" }),
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "schema step broke" }),
+      fauxAssistantMessage("all done", { stopReason: "stop" }),
+    ]);
+    const failingStore = new DiskSessionStore(join(root, "failing"));
+    const failingRun = await testRunner({ maxRetriesPerStep: 0 }).run(failingMain, "go", { session: await openTestSession({ store: failingStore }) });
+    failing.unregister();
+    const errors = workflowPayload(failingRun.messages)?.result;
+    check("a failed step reports the model's own error", String(errors?.[0]).includes("plain step broke"), JSON.stringify(errors));
+    check("a failed schema step does too, without asking again", String(errors?.[1]).includes("schema step broke") && failingRun.output === "all done", JSON.stringify(errors));
+    const journaled: string[] = [];
+    for await (const record of failingStore.readRecords()) {
+      if (record.type === "custom" && record.name === "wf_journal") journaled.push((record.data as { type: string }).type);
+    }
+    check("a failed step is not journaled as a result to reuse", !journaled.includes("result"), journaled.join());
 
     const failed = checks.filter(([, ok]) => !ok);
     console.log(`\n${failed.length === 0 ? "ALL PASS" : "FAILURES"}: ${checks.length - failed.length}/${checks.length}`);

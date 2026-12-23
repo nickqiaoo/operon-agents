@@ -28,12 +28,12 @@ function fakePool(options: { readonly withConnect: boolean; readonly failOn?: st
   const trace: Trace[] = [];
   let released = 0;
   const run = (on: "pool" | "client", text: string): Promise<Rows> => {
-    const sql = text.trim().replace(/\s+/g, " ").slice(0, 60);
+    const sql = text.trim().replace(/\s+/g, " ");
     trace.push({ on, sql });
     if (options.failOn !== undefined && sql.includes(options.failOn)) return Promise.reject(new Error("boom"));
-    if (/returning id/i.test(text)) return Promise.resolve({ rows: options.conflict === true ? [] : [{ id: "s1" }] });
-    if (/^\s*select m\.work_dir/i.test(text)) {
-      return Promise.resolve({ rows: [{ work_dir: "/w", owner_key: null, title: "t", durable_state: "idle" }] });
+    if (/returning id|^with /i.test(sql)) return Promise.resolve({ rows: options.conflict === true ? [] : [{ id: "s1" }] });
+    if (/^\s*select m\.id/i.test(text)) {
+      return Promise.resolve({ rows: [{ id: "src", work_dir: "/w", owner_key: null, title: "t", durable_state: "idle" }] });
     }
     return Promise.resolve({ rows: [] });
   };
@@ -65,7 +65,7 @@ async function main(): Promise<void> {
     check("create: closes with commit", client.at(-1) === "commit");
     check("create: never rolls back on the happy path", !has(trace, "rollback"));
     check("create: the meta insert is inside the transaction", client.some((s) => s.startsWith("insert into session_meta")));
-    check("create: the meta state write is inside the transaction too", client.some((s) => s.startsWith("insert into session_state")));
+    check("create: the meta state write is inside the transaction too", client.some((s) => s.includes("insert into session_state")));
     check("create: releases the connection", released() === 1);
   }
 
@@ -99,7 +99,7 @@ async function main(): Promise<void> {
     check("fork: opens with begin", client[0] === "begin");
     check("fork: closes with commit", client.at(-1) === "commit");
     check("fork: copies the log inside the transaction", client.some((s) => s.startsWith("insert into session_log")));
-    check("fork: copies state inside the transaction", client.filter((s) => s.startsWith("insert into session_state")).length >= 1);
+    check("fork: copies state inside the transaction", client.filter((s) => s.startsWith("insert into session_state")).length === 1);
   }
 
   // ---- purge: three deletes, one transaction ----

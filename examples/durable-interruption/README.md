@@ -13,7 +13,7 @@ The script performs two process-shaped phases:
 1. Start a session and ask the agent to call `Write`.
 2. Receive `status: "interrupted"`; the file has not been written yet.
 3. Close the session and the entire Harness; only the session id carries over.
-4. Create a fresh Harness over the same `homeDir` and call `resumeSession(sessionId)`.
+4. Create a fresh Harness over the same `homeDir` and call `harness.sessions.resume(sessionId)`.
 5. Read what is awaiting an answer with `session.pendingInterruptions()`, answer each control by
    its globally unique `approvalId`, and call `session.respond(answers)`.
 6. The Runner replays the appropriate log shard, validates its assistant anchor, executes the
@@ -44,7 +44,7 @@ available to typed Agent callbacks but is not serialized. The second process sup
 context object when it creates its Harness; alternatively it could use:
 
 ```ts
-const session = await harness.resumeSession(sessionId, { bindings: { context: freshContext } });
+const session = await harness.sessions.resume(sessionId, { bindings: { context: freshContext } });
 session.setContext(replacementContext); // affects subsequent prompt/resume calls
 ```
 

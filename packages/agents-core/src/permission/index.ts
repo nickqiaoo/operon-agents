@@ -20,6 +20,7 @@ export type {
   Responder,
   AutoApprover,
   AutoApprovalInput,
+  AutoApprovalUsage,
   AutoApprovalEnvironments,
   AutoApprovalVerdict,
 } from "./types.ts";

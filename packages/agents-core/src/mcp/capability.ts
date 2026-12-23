@@ -1,10 +1,14 @@
 import { BoundaryInjector, type Capability, type SessionContext, type InjectionContext, type InjectionResult } from "../index.ts";
+import { McpSessionRuntime, subscriptionTools, type McpRuntimeOptions } from "./session-service.ts";
+import type { McpStatusListener, McpServerView } from "./manager.ts";
 import type { MCPServer } from "./server.ts";
 import { hasResources } from "./server.ts";
 import { mcpToolProvider, type McpToolCallOptions } from "./provider.ts";
 
 export interface MCPCapabilityOptions extends McpToolCallOptions {
   readonly injectResources?: boolean;
+  readonly sessionOptions?: McpRuntimeOptions;
+  readonly ownerKey?: string;
 }
 
 interface CollectedResource {
@@ -41,24 +45,40 @@ class McpResourcesInjector extends BoundaryInjector {
  * yours; connecting them at session open and closing them at session close is this capability's
  * job (see `connectAll` / `closeAll`).
  *
- * The split from {@link mcpServersCapability} is recipe vs finished good, and it decides what is
- * possible, not just what is convenient: a controller reconnects by rebuilding its server from the
- * config it holds, so a configured server gets status, reconnect, keep-alive and OAuth. An
- * instance handed in from outside cannot be rebuilt, so it gets none of that — it publishes
- * the raw server list as its `service`, and `session.mcp?.list() ?? []` / `reconnectMcpServer()`
- * do not cover it. Its tools reach the model exactly the same way.
+ * Unlike a configuration, a custom instance cannot be rebuilt on reconnect. It exposes
+ * the same session view, with duplicate names rejected before any connections open.
  */
 export function mcpCapability(servers: readonly MCPServer[], options: MCPCapabilityOptions = {}): Capability {
   let resources: CollectedResource[] = [];
-
+  const byName = new Map(servers.map(server => [server.name, server]));
+  if (byName.size !== servers.length) throw new Error("Duplicate MCP server name");
+  let runtime: McpSessionRuntime | undefined;
+  const listeners = new Set<McpStatusListener>();
+  const view = (server: MCPServer): McpServerView => ({
+    name: server.name, transport: "custom", status: server.connected ? "connected" : "failed",
+  });
+  const callOptions = { callMeta: options.callMeta, runtime: () => runtime };
   const capability: Capability = {
     name: "mcp",
-    contract: "detachable",
-    toolProviders: servers.map((server) => mcpToolProvider(server, options.callMeta !== undefined ? { callMeta: options.callMeta } : {})),
+    toolProviders: [
+      ...servers.map(server => mcpToolProvider(server, callOptions)),
+      ...(options.sessionOptions?.approveSubscription
+        ? [{ id: "mcp-events", listTools: async () => runtime ? subscriptionTools(runtime) : [] }] : []),
+    ],
     ...(options.injectResources ? { injectors: [new McpResourcesInjector(() => resources)] } : {}),
-    service: servers,
-    openSession: (ctx) => connectAll(ctx),
-    closeSession: closeAll,
+    get service() { return runtime?.service; },
+    openSession: async ctx => {
+      await connectAll(ctx);
+      runtime = new McpSessionRuntime(ctx, {
+        current: name => byName.get(name),
+        list: () => servers.map(view),
+        listTools: async name => byName.get(name)?.listTools() ?? [],
+        reconnect: async () => { throw new Error("Cannot rebuild a custom MCP server"); },
+        onStatusChange: listener => { listeners.add(listener); return () => listeners.delete(listener); },
+      }, options.sessionOptions, options.ownerKey);
+      await runtime.open();
+    },
+    closeSession: async () => { await runtime?.close(); await closeAll(); },
   };
 
   // Connect every server in parallel, fault-isolated — session open would otherwise cost
@@ -84,6 +104,7 @@ export function mcpCapability(servers: readonly MCPServer[], options: MCPCapabil
           // Watch for a self-initiated drop after a clean connect (subprocess crash / HTTP
           // give-up): warn so the user knows the server's tools have gone absent mid-session.
           server.onUnexpectedClose?.((reason) => {
+            for (const listener of listeners) listener(view(server));
             const parts = [`MCP server "${server.name}" closed unexpectedly`];
             if (reason.error !== undefined) parts.push(reason.error.message);
             if (reason.stderr !== undefined && reason.stderr.length > 0) parts.push(`stderr: ${reason.stderr.trimEnd()}`);

@@ -34,9 +34,9 @@ async function main(): Promise<void> {
   // The host reaches the network the same way sessions do: through its handle.
   const net = harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE);
 
-  const alice = await harness.createSession(asMember({ name: "alice", team: "team:host:alpha", type: "lead", description: "Coordinates the work" }));
-  const bob = await harness.createSession(asMember({ name: "bob", team: "team:host:alpha", type: "dba", description: "Postgres schema and query tuning" }));
-  const outsider = await harness.createSession(asMember({ name: "outsider", team: "team:host:beta" }));
+  const alice = await harness.sessions.create(asMember({ name: "alice", team: "team:host:alpha", type: "lead", description: "Coordinates the work" }));
+  const bob = await harness.sessions.create(asMember({ name: "bob", team: "team:host:alpha", type: "dba", description: "Postgres schema and query tuning" }));
+  const outsider = await harness.sessions.create(asMember({ name: "outsider", team: "team:host:beta" }));
 
   const roster = await net.list();
   check("roster: every member registered itself at birth", roster.length === 3);
@@ -102,7 +102,7 @@ async function main(): Promise<void> {
   const sendResult = JSON.stringify(revived.messages.filter((message) => message.role === "toolResult").at(-1));
   check("park: a parked teammate is still addressable", !sendResult.includes("unknown_agent"));
   check("park: the send to it is delivered", sendResult.includes("delivered"), sendResult);
-  const bobAgain = harness.getSession(bob.id);
+  const bobAgain = harness.sessions.get(bob.id);
   check("park: delivery reopened its session", bobAgain !== undefined && bobAgain !== bob);
   const bobTranscript = JSON.stringify(bobAgain?.snapshot());
   check("park: the woken teammate took the message", bobTranscript.includes("WAKE_UP"));

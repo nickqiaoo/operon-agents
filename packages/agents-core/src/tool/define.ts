@@ -1,4 +1,5 @@
 import { z, type ZodType } from "zod";
+import { parseToolArgs } from "./support/repair-args.ts";
 import type {
   Tool,
   ToolAccesses,
@@ -57,7 +58,7 @@ export function defineTool<S extends ZodType, TContext = unknown>(def: FunctionT
 export function defineTool<S extends ZodType, TContext = unknown>(def: ResolveToolDef<S, TContext>): Tool;
 export function defineTool<S extends ZodType, TContext = unknown>(def: FunctionToolDef<S, TContext> | ResolveToolDef<S, TContext>): Tool {
   const parameters = z.toJSONSchema(def.parameters) as Record<string, unknown>;
-  const parse = (rawArgs: unknown): z.infer<S> => def.parameters.parse(rawArgs) as z.infer<S>;
+  const parse = (rawArgs: unknown): z.infer<S> => parseToolArgs(def.parameters, rawArgs);
   return {
     schema: { name: def.name, description: def.description, parameters },
     ...(def.environmentScoped === true ? { environmentScoped: true } : {}),

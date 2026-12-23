@@ -6,7 +6,7 @@ import type { ToolSchema } from "../protocol/tool-schema.ts";
  * text: a settle notification carries `{kind:'background_task', …}` so a reducer reads the entity
  * id/status structurally instead of regexing a `<background-task-done>` tag.
  *
- * Lives at the store layer (below `loop`) so `AgentRecordBody` can carry it without a layer
+ * Lives at the store layer (below `conversation`) so `AgentRecordBody` can carry it without a layer
  * inversion. Fields are primitives only — no import of capabilities/background types — so this
  * stays a leaf module. `status` is a plain string (the domain's own vocabulary).
  *
@@ -134,3 +134,8 @@ export type PromptOrigin =
   | ExternalPromptOrigin;
 
 export const USER_PROMPT_ORIGIN: UserPromptOrigin = { kind: "user" };
+
+/** Only direct prompts and follow-ups can express the user's own intent. */
+export function isHumanOrigin(origin: PromptOrigin | undefined): origin is UserPromptOrigin | UserFollowUpPromptOrigin {
+  return origin?.kind === "user" || origin?.kind === "user_follow_up";
+}

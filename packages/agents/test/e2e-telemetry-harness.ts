@@ -39,7 +39,7 @@ async function main(): Promise<void> {
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
   try {
-    const session = await harness.createSession({ workDir: work });
+    const session = await harness.sessions.create({ workDir: work });
     await session.prompt("run it");
     const names = memory.events.map((e) => e.name);
     const started = memory.events.find((e) => e.name === "session_started");
@@ -55,9 +55,9 @@ async function main(): Promise<void> {
 
     // Resume: same id reopened from the repository → resumed=true.
     const id = session.id;
-    await harness.closeSession(id);
+    await harness.sessions.close(id);
     const before = memory.events.length;
-    const resumed = await harness.resumeSession(id);
+    const resumed = await harness.sessions.resume(id);
     await resumed.prompt("again");
     const startedAgain = memory.events.slice(before).find((e) => e.name === "session_started");
     check("harness: resumeSession reports resumed=true", startedAgain !== undefined && startedAgain.properties.resumed === true && startedAgain.properties.session_id === id);
@@ -72,7 +72,7 @@ async function main(): Promise<void> {
     config: { workDir: work, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
   try {
-    const s = await silent.createSession({ workDir: work });
+    const s = await silent.sessions.create({ workDir: work });
     await s.prompt("hi");
     check("harness: without the option the service sees nothing new", memory.events.filter((e) => e.name === "session_started").length === 2);
   } finally {

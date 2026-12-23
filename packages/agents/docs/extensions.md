@@ -105,6 +105,14 @@ agent, so rewrites do not accumulate.
 typed. `model.response` runs before the message enters history, so a rewrite here is what gets
 journaled.
 
+`request.params.providerOptions` carries typed generation settings keyed by the model's pi API.
+Only the entry matching `model.api` applies. For example, set
+`request.params.providerOptions["openai-responses"].reasoningSummary` to `"detailed"`.
+The separate `request.providerOptions` is a flat, trusted per-request override applied last.
+Spread the existing object when adding a field there so the session cache key and callbacks survive.
+Native fields such as `serviceTier` select pi's full API even when supplied by a request hook.
+Use `provider.payload` for edits to the serialized HTTP body.
+
 ### Tools
 
 | Event | | Payload → Result |
@@ -122,7 +130,7 @@ returning `interrupt` suspends the batch for a human decision instead of decidin
 
 | Event | | Payload → Result |
 |---|---|---|
-| `compaction.before` | D | `{ reason, messages, compactCount }` → `{ cancel?, replacement? }` |
+| `compaction.before` | D | `{ address, reason, messages, compactCount }` → `{ cancel?, replacement? }` |
 
 Unlike everything else, this one is not engine-driven: compaction decides on its own that the
 context is too big, then asks. First `cancel` wins; first `replacement` wins.
@@ -166,7 +174,14 @@ Within one event, handlers run in registration order.
 A handler that throws or times out emits a `warning` event and is skipped. It never takes down
 another extension, and it never takes down the run.
 
-Timeouts: decision points get 30s, observers 1s. Override per extension with `timeoutMs`.
+`tool.call` and `tool.authorize` are the exception: they decide whether a tool may run, and a
+handler that failed has not said yes. The call is blocked, the model is told which extension could
+not check it, and the run goes on. A handler that would rather let the call through must catch its
+own errors.
+
+Timeouts: decision points get 30s, observers 1s. Override per extension with `timeoutMs`. At the
+deadline the `signal` the handler was given is aborted, so pass it on to whatever the handler
+waits for.
 
 ## Actions
 
@@ -208,9 +223,9 @@ already fixed its registry.
 
 | | |
 |---|---|
-| `createSession({ title?, config? })` | open a new session on the same harness. It takes this session's working directory and owner; `config` is its setup as data (`SessionConfig`). An extension has no sandbox or credential to hand over: the host's `resolveSession` supplies live objects, and if this session runs in an environment of its own and none is supplied for the new one, the create is refused |
+| `createSession({ title?, config? })` | open a new session on the same harness. It takes this session's working directory and owner; `config` is its setup as data (`SessionConfig`). An extension has no sandbox or credential to hand over: the host's `resolveBindings` supplies live objects, and if this session runs in an environment of its own and none is supplied for the new one, the create is refused |
 | `forkSession({ title?, config? })` | fork *this* session (history and stored setup copied, live objects provided anew) and open it. `config` adjusts the copied setup field by field. An extension that declares `forkParams: "drop"` does not have its parameters copied |
-| `resumeSession(id)` | `harness.resumeSession(id)`: a loaded session is returned as it is, a load in flight is joined, a closed one is restored from what is stored with it and what the host's `resolveSession` supplies |
+| `resumeSession(id)` | `harness.sessions.resume(id)`: a loaded session is returned as it is, a load in flight is joined, a closed one is restored from what is stored with it and what the host's `resolveBindings` supplies |
 | `listSessions()` | |
 | `registerProvider(p)` / `unregisterProvider(id)` | model provider registry |
 | `isIdle()` / `waitForIdle()` | |
@@ -282,7 +297,7 @@ Extensions are registered once, on the harness; a session varies them with `conf
 
 ```ts
 createHarness({ config: { defaults: { model } }, extensions: [a, b] });        // every session, from now on
-harness.createSession({ config: { extensions: { a: { level: 2 }, b: false } } }); // a configured, b skipped — this session
+harness.sessions.create({ config: { extensions: { a: { level: 2 }, b: false } } }); // a configured, b skipped — this session
 ```
 
 An extension's entry reaches `session` as `ctx.params` (`session(api, ctx)`) and is stored with the
@@ -301,7 +316,7 @@ When a definition has a `harness` half, every `session` under it gets a handle t
 `ctx.shared`, and another extension consumes it by naming it in `uses` and receiving it as
 `ctx.services[name]`. The host reaches the same instance with `harness.services.handle(id)`.
 
-The harness half reaches sessions too, for both by-value and file-loaded extensions: `host.resumeSession(id)` is `harness.resumeSession(id)`, `host.readSessionMessages(id, options?)` is `harness.readSessionMessages(id, options?)` — a page of a session's transcript, read without loading it — and `host.createSession(options)` takes `harness.createSession`'s own options (`title`, `workDir`, `ownerKey`, `config`; an unknown key is an error) plus `from` — the id of the session the new one is created on behalf of, which lends it its directory, owner and execution boundary the way a session-side `createSession` does — and `inherit`, the settings to copy from that session as it is right now, for each one `config` does not set itself. `inherit: ["model"]` gives the new session the model its source currently runs on (a runtime `setModel` included; read from storage when the source is not loaded); a source on the harness default, or on a model given as a live object, has none to copy. `inherit` needs `from`. Every session an extension opens goes through the host's `resolveSession` and `onSessionOpened`, so it is resolved and wired like any other. No named service and no host callback is needed for any of it.
+The harness half reaches sessions too, for both by-value and file-loaded extensions: `host.resumeSession(id)` is `harness.sessions.resume(id)`, `host.readSessionMessages(id, options?)` is `harness.sessions.messages(id, options?)` — a page of a session's transcript, read without loading it — and `host.createSession(options)` takes `harness.sessions.create`'s own options (`title`, `workDir`, `ownerKey`, `config`; an unknown key is an error) plus `from` — the id of the session the new one is created on behalf of, which lends it its directory, owner and execution boundary the way a session-side `createSession` does — and `inherit`, the settings to copy from that session as it is right now, for each one `config` does not set itself. `inherit: ["model"]` gives the new session the model its source currently runs on (a runtime `setModel` included; read from storage when the source is not loaded); a source on the harness default, or on a model given as a live object, has none to copy. `inherit` needs `from`. Every session an extension opens goes through the host's `resolveBindings` and `onSessionOpened`, so it is resolved and wired like any other. No named service and no host callback is needed for any of it.
 
 ## Settings
 

@@ -49,7 +49,6 @@ function probeCapability(opts: { failOpen?: boolean } = {}): { capability: Capab
   const stats: ProbeStats = { openSession: 0, closeSession: 0, start: 0, stop: 0, activeRuns: 0, maxConcurrentRuns: 0 };
   const capability: Capability = {
     name: "probe",
-    contract: "detachable",
     service: {},
     openSession: async () => {
       stats.openSession += 1;
@@ -208,28 +207,12 @@ async function testTracingLifecycle(environment: LocalEnvironment): Promise<void
   }
 }
 
-// 4. Session-tier fault isolation: openSession throws → capability absent + diagnostic.
+// A framework component cannot silently drop out of a session.
 async function testSessionFaultIsolation(environment: LocalEnvironment): Promise<void> {
-  const { faux, model } = fauxModel("survived");
   const { capability, stats } = probeCapability({ failOpen: true });
-  const agent = defineAgent({ name: "a", model, instructions: "x" });
-
-  const events: AgentEvent[] = [];
-  const bus = new ListenerSink();
-  bus.subscribe((e) => void events.push(e));
-
-  const session = await openTestSession({ environment, events: bus, capabilities: [capability] });
-  check("fault: session still opens despite a broken capability", session.capabilities.length === 0);
-
-  const runner = testRunner({ environment });
-  const result = await runner.run(agent, "go", { session });
-  faux.unregister();
-  await session.close();
-
-  const diag = events.find((e) => e.type === "error" && e.message.includes("probe"));
-  check("fault: run completes despite broken capability", result.status === "completed");
-  check("fault: broken capability never assembled per-run (start=0)", stats.start === 0);
-  check("fault: diagnostic surfaced to the bus", diag !== undefined);
+  const error = await openTestSession({ environment, capabilities: [capability] }).catch((error) => error);
+  check("fault: session open fails with the original error", error instanceof Error && error.message === "probe openSession boom");
+  check("fault: no run assembled", stats.start === 0);
 }
 
 async function testSessionHandles(environment: LocalEnvironment): Promise<void> {
@@ -427,7 +410,7 @@ async function testSessionIdConflict(environment: LocalEnvironment): Promise<voi
 }
 
 /** A failing open must not leave half a session behind: the hook's error reaches the caller, and
- *  an `invariant` capability that throws takes the ones already opened down with it. */
+ *  a capability that throws takes the ones already opened down with it. */
 async function testOwnedScopeClosedOnOpenFailure(): Promise<void> {
   const { faux, model } = fauxModel("never");
   const runner = new Runner({
@@ -440,25 +423,23 @@ async function testOwnedScopeClosedOnOpenFailure(): Promise<void> {
   await runner.run(agent, "hi").catch((e) => { error = e; });
   check("owned open failure: the run rejects with the hook's error", error instanceof Error && error.message === "session hook boom");
 
-  // An invariant capability failing mid-open: everything opened before it is closed again.
+  // A capability failing mid-open: everything opened before it is closed again.
   let closed = 0;
   const earlier: Capability = {
     name: "earlier",
-    contract: "detachable",
     service: {},
     closeSession: () => void (closed += 1),
   };
   const breaks: Capability = {
     name: "breaks",
-    contract: "invariant",
     openSession: () => {
-      throw new Error("invariant boom");
+      throw new Error("open boom");
     },
   };
   let openError: unknown;
   await openTestSession({ capabilities: [earlier, breaks] }).catch((e) => { openError = e; });
-  check("invariant failure: the open rejects rather than running without it", openError instanceof Error && openError.message === "invariant boom");
-  check("invariant failure: the capabilities already opened were closed again", closed === 1);
+  check("open failure: the open rejects rather than running without it", openError instanceof Error && openError.message === "open boom");
+  check("open failure: the capabilities already opened were closed again", closed === 1);
   faux.unregister();
 }
 

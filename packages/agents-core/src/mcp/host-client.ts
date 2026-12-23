@@ -1,8 +1,9 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { ClientCapabilities, Implementation } from "@modelcontextprotocol/sdk/types.js";
+import type { Client } from "@modelcontextprotocol/client";
+import { createSdkClient } from "./sdk-client.ts";
+import type { OAuthClientProvider } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import type { ClientCapabilities, Implementation } from "@modelcontextprotocol/client";
 import type { McpServerConfig } from "../config/schema.ts";
 import { buildMcpHttpHeaders, mergeStdioEnv } from "./sdk-transport.ts";
 import { DEFAULT_MCP_STARTUP_TIMEOUT_MS, withTimeout } from "./server.ts";
@@ -35,7 +36,7 @@ const DEFAULT_CLIENT_INFO: Implementation = { name: "operon", version: "0.0.0" }
 
 export async function connectMcpClient(options: ConnectMcpClientOptions): Promise<Client> {
   const { name, config } = options;
-  const client = new Client(options.clientInfo ?? DEFAULT_CLIENT_INFO, { capabilities: options.capabilities ?? {} });
+  const client = createSdkClient(options.clientInfo ?? DEFAULT_CLIENT_INFO, { capabilities: options.capabilities ?? {} }, config.protocol);
   options.setup?.(client);
   const transport = createTransport(options);
   const timeout = config.startupTimeoutMs ?? DEFAULT_MCP_STARTUP_TIMEOUT_MS;
@@ -49,6 +50,7 @@ export async function connectMcpClient(options: ConnectMcpClientOptions): Promis
     await transport.close().catch(() => {});
     throw error;
   }
+  if (client.getProtocolEra() === "legacy") client.acceptResultType("tools/call", "input_required");
   return client;
 }
 

@@ -119,6 +119,18 @@ async function main(): Promise<void> {
   staticProvider.configure({});
   check("provider: configure({}) drops the static client", staticProvider.clientInformation() === undefined);
 
+  const firstIssuer = { issuer: "https://login.example/a" };
+  const secondIssuer = { issuer: "https://login.example/b" };
+  staticProvider.saveTokens({ access_token: "first", token_type: "bearer" }, firstIssuer);
+  staticProvider.saveClientInformation({ client_id: "first" }, firstIssuer);
+  staticProvider.saveAuthorizationServerUrl(secondIssuer.issuer);
+  check("issuer: switching issuers hides the previous tokens and DCR client",
+    staticProvider.tokens() === undefined && staticProvider.clientInformation() === undefined);
+  staticProvider.saveTokens({ access_token: "second", token_type: "bearer" }, secondIssuer);
+  staticProvider.invalidateCredentials("tokens");
+  check("issuer: clearing the active tokens preserves the other partition",
+    staticProvider.tokens() === undefined && staticProvider.tokens(firstIssuer)?.access_token === "first" &&
+    staticProvider.clientInformation(firstIssuer)?.client_id === "first");
   const freePort = await new Promise<number>((resolve) => {
     const probe = createServer();
     probe.listen(0, "127.0.0.1", () => {

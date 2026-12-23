@@ -11,7 +11,7 @@
  * not know or care whether a worker runs in the same process. Work reaches a worker the same
  * way in every deployment: persisted here, pulled there.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   AgentRef,
   CreateManagedSessionRequest,
@@ -21,6 +21,7 @@ import type {
   ListSessionEventsOptions,
   ListSessionEventsResponse,
   ManagedEventResource,
+  ManagedExternalEvent,
   ManagedInputResource,
   ManagedPreviewableEventType,
   ManagedSessionResource,
@@ -33,21 +34,18 @@ import type {
 import type { EventBroadcaster } from "./broadcast.ts";
 import { ManagedConflictError, ManagedInvalidRequestError, ManagedSessionNotFoundError } from "./errors.ts";
 import {
-  MemoryManagedDeliveryIdempotencyStore,
-  type ManagedDeliveryIdempotencyStore,
-} from "./idempotency.ts";
-import {
-  MemoryManagedSessionMetadataStore,
   type ManagedSessionMetadata,
-  type ManagedSessionMetadataStore,
+  type ManagedSessionStore,
+  type SessionCursor,
 } from "./metadata.ts";
 import {
   CreateSessionRequestSchema,
+  ExternalEventSchema,
   SendEventsRequestSchema,
   UpdateSessionRequestSchema,
   parseRequest,
 } from "./request-schemas.ts";
-import type { SessionWork } from "./work.ts";
+import { restoreWake, type SessionWork } from "./work.ts";
 
 export interface SessionServiceOptions {
   /**
@@ -56,17 +54,10 @@ export interface SessionServiceOptions {
    * pull it", not "a worker was told". MUST be the table the workers claim from.
    */
   readonly work: SessionWork;
-  readonly metadataStore?: ManagedSessionMetadataStore;
-  /**
-   * Partition every session this service creates, and every session `list()` returns, under one
-   * owner. A multi-tenant deployment builds one service per tenant so `list()` cannot reach
-   * across tenants. Partition, not permission: addressing a session by id is still the
-   * authorization hook's decision.
-   */
+  /** The session records. MUST be the store the workers read them from. */
+  readonly metadataStore: ManagedSessionStore;
+  /** Pre-bind one owner. A multi-user API binds each authenticated request with `for()`. */
   readonly ownerKey?: string;
-  /** Collapses retried sends carrying the same key. Defaults to an in-process store, which is
-   *  only correct for a single node — a multi-node deployment must supply a shared one. */
-  readonly idempotencyStore?: ManagedDeliveryIdempotencyStore;
   /** Where workers publish live events. Required for `stream`; history works without it. */
   readonly broadcaster?: EventBroadcaster;
   /**
@@ -93,19 +84,32 @@ export interface StreamEventsOptions {
 
 export class SessionService {
   private readonly work: SessionWork;
-  private readonly metadata: ManagedSessionMetadataStore;
+  private readonly metadata: ManagedSessionStore;
   private readonly ownerKey: string | undefined;
-  private readonly idempotency: ManagedDeliveryIdempotencyStore;
   private readonly broadcaster: EventBroadcaster | undefined;
   private readonly validateCreate: SessionServiceOptions["validateCreate"];
 
   constructor(options: SessionServiceOptions) {
     this.work = options.work;
-    this.metadata = options.metadataStore ?? new MemoryManagedSessionMetadataStore();
+    this.metadata = options.metadataStore;
+    if (options.ownerKey !== undefined && (typeof options.ownerKey !== "string" || !options.ownerKey.trim())) {
+      throw new ManagedInvalidRequestError("Missing ownerKey");
+    }
     this.ownerKey = options.ownerKey;
-    this.idempotency = options.idempotencyStore ?? new MemoryManagedDeliveryIdempotencyStore();
     this.broadcaster = options.broadcaster;
     this.validateCreate = options.validateCreate;
+  }
+
+  /** This service as one owner sees it: every read and write is confined to their sessions.
+   *  Stateless, so make one per request; views share the work table and broadcaster. */
+  for(ownerKey: string): SessionService {
+    if (typeof ownerKey !== "string" || !ownerKey.trim() || (this.ownerKey !== undefined && this.ownerKey !== ownerKey)) {
+      throw new ManagedInvalidRequestError("Invalid session owner");
+    }
+    return new SessionService({
+      ownerKey, work: this.work, metadataStore: this.metadata,
+      broadcaster: this.broadcaster, validateCreate: this.validateCreate,
+    });
   }
 
   /**
@@ -117,7 +121,7 @@ export class SessionService {
    */
   async create(request: CreateManagedSessionRequest): Promise<ManagedSessionResource> {
     const input = parseRequest(CreateSessionRequestSchema, request);
-    const sessionId = input.id ?? `sesn_${randomUUID().replaceAll("-", "")}`;
+    const sessionId = `sesn_${randomUUID().replaceAll("-", "")}`;
     await this.validateCreate?.({
       sessionId,
       agent: input.agent,
@@ -125,9 +129,11 @@ export class SessionService {
       ...(this.ownerKey !== undefined ? { ownerKey: this.ownerKey } : {}),
       ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
     });
+    // Registration precedes visibility. Public writes can now update an existing
+    // row atomically, even if deletion finished after their ownership check.
+    await this.work.register?.(sessionId);
     const now = Date.now();
-    const claimed = await this.metadata.create({
-      version: 1,
+    const metadata: ManagedSessionMetadata = {
       sessionId,
       agent: input.agent,
       environment: { id: input.environment_id },
@@ -136,76 +142,98 @@ export class SessionService {
       ...(input.title !== undefined ? { title: input.title } : {}),
       ...(this.ownerKey !== undefined ? { ownerKey: this.ownerKey } : {}),
       ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
-    });
+    };
+    const claimed = await this.metadata.create(metadata);
     if (!claimed) throw new ManagedConflictError(`session "${sessionId}" already exists`);
     if (input.initial_events !== undefined && input.initial_events.length > 0) {
       await this.accept(sessionId, input.initial_events);
     }
-    return this.retrieve(sessionId);
+    return this.toResource(metadata, input.initial_events?.length ? "running" : "idle");
   }
 
   async retrieve(id: string): Promise<ManagedSessionResource> {
-    return this.toResource(await this.requireMetadata(id));
+    const row = await this.requireMetadata(id);
+    return this.toResource(row, row.archivedAt === undefined ? await this.status(id) : "terminated");
   }
 
   async list(options: ListManagedSessionsOptions = {}): Promise<ListManagedSessionsResponse> {
     const limit = options.limit ?? 20;
-    const descending = (options.order ?? "desc") === "desc";
-    const visible = (await this.metadata.list())
-      .filter((m) => m.deletedAt === undefined && (this.ownerKey === undefined || m.ownerKey === this.ownerKey))
-      .sort((a, b) => (a.createdAt - b.createdAt || a.sessionId.localeCompare(b.sessionId)) * (descending ? -1 : 1));
-    const after = options.page === undefined ? -1 : visible.findIndex((m) => m.sessionId === decodePage(options.page!));
-    if (options.page !== undefined && after < 0) throw new ManagedInvalidRequestError("page does not name a session in this listing");
-    const page = visible.slice(after + 1, after + 1 + limit);
-    const hasMore = after + 1 + limit < visible.length;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      throw new ManagedInvalidRequestError("limit must be an integer between 1 and 1000");
+    }
+    const order = options.order ?? "desc";
+    const page = await this.metadata.list({
+      ownerKey: this.ownerKey, limit, order,
+      cursor: options.page === undefined ? undefined : decodePage(options.page, order),
+    });
+    const ids = page.data.filter(m => m.archivedAt === undefined).map(m => m.sessionId);
+    const statuses = await this.work.statuses(ids);
     return {
-      data: await Promise.all(page.map((m) => this.toResource(m))),
-      next_page: hasMore ? encodePage(page.at(-1)!.sessionId) : null,
+      data: page.data.map(m => this.toResource(m, statuses.get(m.sessionId) ?? "idle")),
+      next_page: page.next ? encodePage(page.next, order) : null,
     };
   }
 
   async update(id: string, request: UpdateManagedSessionRequest): Promise<ManagedSessionResource> {
     const input = parseRequest(UpdateSessionRequestSchema, request);
-    const metadata = await this.requireMetadata(id);
-    const next: ManagedSessionMetadata = {
-      ...metadata,
-      ...(input.title !== undefined ? { title: input.title } : {}),
-      ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
-      updatedAt: Date.now(),
-    };
-    await this.metadata.update(next);
-    return this.toResource(next);
+    await this.metadata.update(id, input, { ownerKey: this.ownerKey });
+    return this.retrieve(id);
   }
 
   /** Stop accepting events. A running session must be interrupted and idle first. */
   async archive(id: string): Promise<ManagedSessionResource> {
     const metadata = await this.requireMetadata(id);
-    if (metadata.archivedAt !== undefined) return this.toResource(metadata);
-    if ((await this.status(id)) === "running") {
-      throw new ManagedConflictError(`session "${id}" is running; interrupt it and wait for idle before archiving`);
+    if (metadata.archivedAt !== undefined) return this.toResource(metadata, "terminated");
+    await this.seal(id, "archive");
+    return this.retrieve(id);
+  }
+
+  private async seal(id: string, action: "archive" | "delete"): Promise<void> {
+    const status = await this.status(id);
+    if (status === "running" || status === "rescheduling") {
+      throw new ManagedConflictError(`session "${id}" is ${status} and must be idle before archiving or deleting`);
     }
-    const now = Date.now();
-    const next = { ...metadata, archivedAt: now, updatedAt: now };
-    await this.metadata.update(next);
-    return this.toResource(next);
+    // Serialize against the worker, including the gap between claim and status_running.
+    const lease = await this.work.acquire(id);
+    if (!lease) throw new ManagedConflictError("Session still executing");
+    try {
+      if (lease.retry || lease.abandoned) {
+        throw new ManagedConflictError("Session still executing");
+      }
+      // The work row is also the admission gate. A concurrent append either
+      // wins this row first and blocks termination or sees a terminal session.
+      await lease.terminate();
+      await this.metadata.archive(id, { ownerKey: this.ownerKey });
+      await this.work.refreshes?.schedule(id, null, lease.fence);
+      await this.work.tasks?.cancelRoot(id, lease.fence);
+      if (action === "delete") {
+        // Reserve the wake while the lease still excludes workers. If this fails
+        // the archived row is still visible and the owner can retry the delete.
+        await this.work.wake(id);
+        if (!await this.metadata.markDeleted(id, { ownerKey: this.ownerKey })) throw new ManagedSessionNotFoundError(id);
+        lease.assertCurrent();
+      } else if (lease.state === "terminated") {
+        // A concurrent delete may have sealed the row after archive's initial read.
+        await this.work.wake(id);
+      }
+    } catch (error) {
+      // Acquiring clears a wake. Restore it for a concurrent send or unfinished cleanup.
+      await restoreWake(this.work, lease);
+      throw error;
+    } finally { await lease.release(); }
   }
 
   /**
    * Delete a session: gone from the API at once, history included. A running session must be
    * interrupted and idle first.
    *
-   * The runtime session behind it is the worker's to remove, not this object's — so the record
-   * stays as a tombstone and the session is woken; the worker that claims it deletes the
-   * runtime session and then the tombstone.
+   * Keep the sealed row, its events and its tasks. A worker marks runtime sessions
+   * deleted as well. Only the host decides whether to physically purge stored data.
    */
   async delete(id: string): Promise<void> {
-    const metadata = await this.requireMetadata(id);
-    if ((await this.status(id)) === "running") {
-      throw new ManagedConflictError(`session "${id}" is running; interrupt it and wait for idle before deleting`);
-    }
-    await this.metadata.update({ ...metadata, deletedAt: Date.now() });
-    await this.work.purge(id);
-    await this.work.wake(id);
+    const metadata = await this.metadata.get(id, { ownerKey: this.ownerKey, includeDeleted: true });
+    if (!metadata || (this.ownerKey !== undefined && metadata.ownerKey !== this.ownerKey)) throw new ManagedSessionNotFoundError(id);
+    if (metadata.deletedAt === undefined) await this.seal(id, "delete");
   }
 
   /**
@@ -221,8 +249,36 @@ export class SessionService {
     const input = parseRequest(SendEventsRequestSchema, request);
     const metadata = await this.requireMetadata(id);
     if (metadata.archivedAt !== undefined) throw new ManagedConflictError(`session "${id}" is archived`);
-    const run = (): Promise<SendManagedEventsResponse> => this.accept(id, input.events);
-    return idempotencyKey === undefined ? run() : this.idempotency.run(id, idempotencyKey, run);
+    return this.accept(id, input.events, idempotencyKey);
+  }
+
+  /** Authenticated host integrations only. Scope the service before accepting producer input. */
+  async deliverExternal(id: string, input: ManagedExternalEvent): Promise<string> {
+    if (!this.ownerKey) throw new ManagedInvalidRequestError("External events require owner scope");
+    const metadata = await this.requireMetadata(id);
+    if (metadata.archivedAt !== undefined) throw new ManagedConflictError("Session is archived");
+    const delivery = parseRequest(ExternalEventSchema, input);
+    if (Buffer.byteLength(JSON.stringify(delivery)) > 256 * 1024) {
+      throw new ManagedInvalidRequestError("External event exceeds 256 KiB");
+    }
+    const key = [this.ownerKey, id, delivery.type, delivery.source, delivery.event_id];
+    const eventId = "sevt_ext_" + createHash("sha256").update(JSON.stringify(key)).digest("hex");
+    const event = { ...delivery, id: eventId, processed_at: null };
+    await this.work.append(id, [{ event, acceptedAt: Date.now() }], this.admission(id));
+    return eventId;
+  }
+
+  /** Owner-scoped subagent history. No child session ids, prompts or result bodies. */
+  async listTasks(id: string, options: { limit?: number; page?: string } = {}) {
+    await this.requireMetadata(id);
+    const limit = options.limit ?? 20;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new ManagedInvalidRequestError("Invalid task page size");
+    const cursor = options.page ? decodePage(options.page, "desc") : undefined;
+    const rows = await this.work.tasks?.page(id, limit + 1, cursor && { createdAt: cursor.createdAt, taskId: cursor.sessionId }) ?? [];
+    const data = rows.slice(0, limit);
+    const last = data.at(-1);
+    return { data, next_page: last && rows.length > limit
+      ? encodePage({ createdAt: last.createdAt, sessionId: last.taskId }, "desc") : null };
   }
 
   async listEvents(id: string, options: ListSessionEventsOptions = {}): Promise<ListSessionEventsResponse> {
@@ -233,15 +289,33 @@ export class SessionService {
     }
     const order = options.order ?? "asc";
     let cursor: string | undefined;
+    let input: ManagedEventResource | undefined;
+    let settledOnly = false;
     if (options.page !== undefined) {
       const decoded = decodeEventPage(options.page);
       if (decoded.order !== order) throw new ManagedInvalidRequestError("page was issued for a different order");
-      cursor = decoded.sequence;
+      if ("input" in decoded) {
+        const anchor = await this.work.processedInput(id, decoded.input);
+        if (!anchor) return { data: [], next_page: null };
+        input = anchor.event;
+        if (input.type === "user.message" && (input.disposition === "discarded" || input.disposition === "failed")) {
+          return { data: [input], next_page: null };
+        }
+        cursor = anchor.after;
+        settledOnly = true;
+      } else {
+        cursor = decoded.sequence;
+        settledOnly = decoded.result === true;
+      }
     }
-    const page = await this.work.listEvents(id, { limit, order, ...(cursor !== undefined ? { page: cursor } : {}) });
+    const available = input ? limit - 1 : limit;
+    const page = await this.work.listEvents(id, {
+      limit: Math.max(1, available), order, settledOnly, ...(cursor !== undefined ? { page: cursor } : {}),
+    });
+    const next = available ? page.next : page.data.length ? cursor : undefined;
     return {
-      data: page.data,
-      next_page: page.next === undefined ? null : encodeEventPage({ sequence: page.next, order }),
+      data: input ? [input, ...page.data.slice(0, available)] : page.data,
+      next_page: next === undefined ? null : encodeEventPage({ sequence: next, order, result: settledOnly }),
     };
   }
 
@@ -255,11 +329,15 @@ export class SessionService {
     await this.requireMetadata(id);
     if (this.broadcaster === undefined) throw new Error("event streaming requires an EventBroadcaster");
     const queue = new EventQueue();
+    if (signal.aborted) { queue.close(); return queue; }
     const gate = new PreviewGate(new Set(options.eventDeltas ?? []));
     const unsubscribe = this.broadcaster.subscribe(id, (event) => {
       if (gate.admit(event, queue.backlog)) queue.push(event);
     });
+    let closed = false;
     const close = (): void => {
+      if (closed) return;
+      closed = true;
       unsubscribe();
       queue.close();
     };
@@ -280,48 +358,52 @@ export class SessionService {
     };
   }
 
-  private async accept(id: string, events: readonly SendManagedEventsRequest["events"][number][]): Promise<SendManagedEventsResponse> {
+  private admission(id: string) {
+    if (this.work.register) return "existing" as const;
+    return async () => {
+      const row = await this.metadata.get(id, { ownerKey: this.ownerKey });
+      return !!row && row.archivedAt === undefined;
+    };
+  }
+
+  private async accept(id: string, events: SendManagedEventsRequest["events"], key?: string): Promise<SendManagedEventsResponse> {
     const acceptedAt = Date.now();
-    const data: ManagedInputResource[] = events.map((event) => ({
+    // The validated schemas normalize key order. Keep the identity independent
+    // of the body so even a changed first entry collides with the old batch.
+    const delivery = key === undefined ? undefined : {
+      digest: createHash("sha256").update(JSON.stringify(events)).digest("hex"), count: events.length,
+    };
+    const data: ManagedInputResource[] = events.map((event, index) => ({
       ...event,
-      id: `sevt_${randomUUID().replaceAll("-", "")}`,
+      id: "sevt_" + (key === undefined ? randomUUID().replaceAll("-", "") :
+        createHash("sha256").update(JSON.stringify([id, key, index])).digest("hex").slice(0, 32)),
       processed_at: null,
+      disposition: "pending",
     }));
-    await this.work.append(id, data.map((event) => ({ event, acceptedAt })));
+    await this.work.append(id, data.map((event, index) => ({
+      event, acceptedAt, ...(index === 0 && delivery ? { delivery } : {}),
+    })), this.admission(id));
+    // Resolve this cursor at read time. A queued input may wait through any number
+    // of unrelated outputs before it is actually part of the conversation.
+    if (data.length === 1 && data[0]?.type === "user.message") {
+      return { data, result_page: encodeEventPage({ input: data[0].id, order: "asc" }) };
+    }
     return { data };
   }
 
-  /**
-   * Read from the session's own events, not from who holds it: a worker keeps its lease for a
-   * moment after the turn ends, and that is not work.
-   *
-   *  - `running`: something sent is still unprocessed (unless all of it waits on a confirmation
-   *    nobody gave), or the last status the session reported is running and a worker holds it.
-   *  - `rescheduling`: it reported running, but nobody holds it — its worker died mid-turn, and
-   *    the next claim will close or continue the turn.
-   *  - `idle` otherwise, including paused on `requires_action`.
-   */
+  /** Uses the same indexed execution-state projection as list(). */
   private async status(id: string): Promise<ManagedSessionStatus> {
-    const [pending, latest] = await Promise.all([this.work.pending(id), this.work.latestStatus(id)]);
-    const blocked = latest?.type === "session.status_idle" && latest.stop_reason.type === "requires_action";
-    const actionable = blocked
-      ? pending.some((entry) => entry.event.type !== "user.message")
-      : pending.length > 0;
-    if (actionable) return "running";
-    if (latest?.type === "session.status_running" || latest?.type === "session.status_rescheduled") {
-      return (await this.work.peek(id)) ? "running" : "rescheduling";
-    }
-    return "idle";
+    return (await this.work.statuses([id])).get(id) ?? "idle";
   }
 
-  private async toResource(metadata: ManagedSessionMetadata): Promise<ManagedSessionResource> {
+  private toResource(metadata: ManagedSessionMetadata, status: ManagedSessionStatus): ManagedSessionResource {
     return {
       type: "session",
       id: metadata.sessionId,
       title: metadata.title ?? null,
       agent: { type: "agent", id: metadata.agent.id, ...(metadata.agent.version !== undefined ? { version: metadata.agent.version } : {}) },
       environment_id: metadata.environment.id,
-      status: metadata.archivedAt !== undefined ? "terminated" : await this.status(metadata.sessionId),
+      status: metadata.archivedAt !== undefined ? "terminated" : status,
       metadata: metadata.metadata ?? {},
       created_at: new Date(metadata.createdAt).toISOString(),
       updated_at: new Date(metadata.updatedAt).toISOString(),
@@ -330,30 +412,43 @@ export class SessionService {
   }
 
   private async requireMetadata(id: string): Promise<ManagedSessionMetadata> {
-    const metadata = await this.metadata.get(id);
-    // A tombstone is gone as far as a client can tell; only the cleaning worker still reads it.
-    if (metadata === undefined || metadata.deletedAt !== undefined) throw new ManagedSessionNotFoundError(id);
+    const metadata = await this.metadata.get(id, { ownerKey: this.ownerKey });
+    // Soft-deleted sessions are hidden, including their task and event endpoints.
+    if (metadata === undefined || metadata.deletedAt !== undefined || (this.ownerKey !== undefined && metadata.ownerKey !== this.ownerKey)) throw new ManagedSessionNotFoundError(id);
     return metadata;
   }
 }
 
-function encodePage(sessionId: string): string {
-  return Buffer.from(sessionId, "utf8").toString("base64url");
+function encodePage(cursor: SessionCursor, order: "asc" | "desc"): string {
+  return Buffer.from(JSON.stringify({ v: 1, t: cursor.createdAt, id: cursor.sessionId, order }), "utf8").toString("base64url");
 }
 
-function decodePage(page: string): string {
-  return Buffer.from(page, "base64url").toString("utf8");
+function decodePage(page: string, order: "asc" | "desc"): SessionCursor {
+  try {
+    const cursor = JSON.parse(Buffer.from(page, "base64url").toString("utf8"));
+    if (cursor.v === 1 && cursor.order === order && Number.isSafeInteger(cursor.t)
+      && typeof cursor.id === "string" && /^[A-Za-z0-9_-]+$/.test(cursor.id)) {
+      return { sessionId: cursor.id, createdAt: cursor.t };
+    }
+  } catch { /* invalid cursor */ }
+  throw new ManagedInvalidRequestError("invalid session page or sort order");
 }
 
-function encodeEventPage(cursor: { readonly sequence: string; readonly order: "asc" | "desc" }): string {
-  return Buffer.from(JSON.stringify({ v: 1, s: cursor.sequence, o: cursor.order }), "utf8").toString("base64url");
+type EventCursor = { sequence: string; order: "asc" | "desc"; result?: boolean } | { input: string; order: "asc" };
+
+function encodeEventPage(cursor: EventCursor): string {
+  const position = "input" in cursor ? { input: cursor.input } : { s: cursor.sequence, ...(cursor.result && { result: true }) };
+  return Buffer.from(JSON.stringify({ v: 1, ...position, o: cursor.order }), "utf8").toString("base64url");
 }
 
-function decodeEventPage(page: string): { readonly sequence: string; readonly order: "asc" | "desc" } {
+function decodeEventPage(page: string): EventCursor {
   try {
     const parsed = JSON.parse(Buffer.from(page, "base64url").toString("utf8")) as Record<string, unknown>;
+    if (parsed["v"] === 1 && parsed["o"] === "asc" && typeof parsed["input"] === "string" && /^sevt_[a-f0-9]{32}$/.test(parsed["input"])) {
+      return { input: parsed["input"], order: "asc" };
+    }
     if (parsed["v"] === 1 && typeof parsed["s"] === "string" && /^\d+$/.test(parsed["s"]) && (parsed["o"] === "asc" || parsed["o"] === "desc")) {
-      return { sequence: parsed["s"], order: parsed["o"] };
+      return { sequence: parsed["s"], order: parsed["o"], result: parsed["result"] === true };
     }
   } catch {
     // Reported below.
