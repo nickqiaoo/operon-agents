@@ -39,8 +39,9 @@ class Server {
 
 type Topology = "own" | "shared" | "custom";
 
-async function host(topology: Topology) {
-  const faux = registerFauxProvider();
+/** `defer`: a model that loads MCP tools through SearchTool instead of declaring them up front. */
+async function host(topology: Topology, defer = false) {
+  const faux = registerFauxProvider(defer ? { api: "anthropic-messages", provider: "anthropic", models: [{ id: "claude-opus-5-5" }] } : undefined);
   const repository = new MemorySessionRepository();
   const server = new Server();
   const seen: { tools: readonly ToolSchema[]; system: string | undefined; messages: readonly Message[] }[] = [];
@@ -68,7 +69,7 @@ async function host(topology: Topology) {
           { name: "spy", hooks: { beforeModelRequest: async ({ request }) => { seen.push({ tools: request.tools ?? [], system: request.systemPrompt, messages: [...request.messages] }); return undefined; } } },
         ],
       });
-      const session = id === undefined ? await harness.sessions.create({ config: options.config }) : await harness.sessions.resume(id);
+      const session = id === undefined ? await harness.sessions.create({ config: options.config }) : await harness.sessions.resume(id, options.config && { replaceConfig: options.config });
       const run = async (text: string, ...answers: ReturnType<typeof fauxAssistantMessage>[]) => {
         faux.appendResponses([...answers, fauxAssistantMessage("ok")]);
         const result = await session.prompt(text);
@@ -77,6 +78,7 @@ async function host(topology: Topology) {
       };
       return {
         session, close: () => harness.close(), ask: (text: string) => run(text),
+        load: () => run("load", fauxAssistantMessage(fauxToolCall("SearchTool", { query: `select:${NAME}` }), { stopReason: "toolUse" })),
         reconnect: () => reconnect ? reconnect() : session.mcp!.reconnect("docs"),
         /** Call the MCP tool, and return what the model got. */
         async call(args: Record<string, unknown> = {}) {
@@ -120,6 +122,81 @@ async function serverComesAndGoes(topology: Topology) {
   at = await h.open();
   assert.ok(!names(await at.ask("new")).includes(NAME));
   await at.close();
+}
+
+/** What the conversation said about the MCP tool since `from`. */
+const toldSince = (h: Awaited<ReturnType<typeof host>>, from: number) => h.seen.at(-1)!.messages.slice(from)
+  .filter((message) => message.role === "user").map(textOf).filter((text) => text.includes(NAME));
+
+async function deferredToolsComeAndGo(topology: Topology) {
+  const h = await host(topology, true);
+  let at = await h.open();
+  const { id } = at.session;
+  const first = await at.load();
+  assert.ok(!names(first).includes(NAME));
+  assert.equal(await at.call({ q: "a" }), "found");
+
+  // Away is not removed, and is said once.
+  let from = h.seen.at(-1)!.messages.length;
+  h.server.drop();
+  assert.match(await at.call(), /MCP server "docs" is not connected, so "mcp__docs__find" cannot be called now\./);
+  assert.equal(await at.ask("still away"), first);
+  const [away, ...more] = toldSince(h, from);
+  assert.match(away!, /cannot be called for now[\s\S]*until a later message says they are available again/);
+  assert.doesNotMatch(away!, /removed|no longer available/);
+  assert.deepEqual(more, []);
+  await at.close();
+
+  // Another process cannot connect either: nothing new to say, the same reason for a call.
+  from = h.seen.at(-1)!.messages.length;
+  at = await h.open(id);
+  assert.match(await at.call(), /is not connected.*connection refused/s);
+  assert.deepEqual(toldSince(h, from), []);
+
+  h.server.up = true;
+  await at.reconnect();
+  assert.equal(await at.call({ q: "b" }), "found");
+  assert.match(toldSince(h, from).join(), /are available\..*can be called directly/s);
+  await at.close();
+}
+
+/** Never loaded, so the model only knows the name. */
+async function unloadedToolGoesAway() {
+  const h = await host("own", true);
+  const at = await h.open();
+  await at.ask("hi");
+  const from = h.seen.at(-1)!.messages.length;
+  h.server.drop();
+  assert.match(await at.call(), /is not connected/);
+  assert.match(toldSince(h, from).join(), /cannot be called for now/);
+  h.server.up = true;
+  await at.reconnect();
+  await at.ask("back");
+  assert.match(toldSince(h, from).at(-1)!, /available again.*Load them via SearchTool/s);
+  await at.close();
+}
+
+/** The server is down as well, which must not make a tool the host took out look like one to wait for. */
+async function deferredTakenAwayOnPurpose() {
+  const docs: McpServerConfig = { transport: "stdio", command: "docs" };
+  const cases: Record<string, { servers?: Record<string, McpServerConfig>; config?: SessionConfig }> = {
+    removed: { servers: {} }, disabled: { servers: { docs: { ...docs, enabled: false } } },
+    blocked: { servers: { docs: { ...docs, blockedTools: ["find"] } } },
+    "disabled tool": { config: { disabledTools: [NAME] } },
+  };
+  for (const [name, options] of Object.entries(cases)) {
+    const h = await host("own", true);
+    let at = await h.open();
+    const { id } = at.session;
+    await at.load();
+    await at.close();
+    const from = h.seen.at(-1)!.messages.length;
+    h.server.up = false;
+    at = await h.open(id, options);
+    assert.match(await at.call(), /source was removed from this session/, name);
+    assert.match(toldSince(h, from).join(), /source has since been removed/, name);
+    await at.close();
+  }
 }
 
 async function stillConnecting() {
@@ -227,7 +304,11 @@ try {
     await serverComesAndGoes(topology);
     console.log(`✅ serverComesAndGoes (${topology})`);
   }
-  for (const test of [stillConnecting, takenAwayOnPurpose, definitionsChange, frameworkTemplateChanges]) {
+  for (const topology of ["own", "shared"] as const) {
+    await deferredToolsComeAndGo(topology);
+    console.log(`✅ deferredToolsComeAndGo (${topology})`);
+  }
+  for (const test of [unloadedToolGoesAway, deferredTakenAwayOnPurpose, stillConnecting, takenAwayOnPurpose, definitionsChange, frameworkTemplateChanges]) {
     await test();
     console.log(`✅ ${test.name}`);
   }

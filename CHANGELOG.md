@@ -7,6 +7,35 @@ version and are released together, so this file covers all of them.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.50] — 2026-12-24
+
+### Changed
+
+- An http MCP server that drops after it was connected is retried on its own: 5 times, after 1, 2, 4,
+  8 and 16 seconds. `reconnectPolicy: false` on `createMcpServers` or `mcpServersCapability` turns it
+  off, and a policy given there still applies to stdio servers too. An stdio server is not retried by
+  default, and neither is a first connect that fails.
+- The retry count starts over once a connection has held for the policy's `maxDelayMs`, not as soon as
+  it connects. A server that drops right after every connect used to be retried forever.
+- Retries that fail the same way give one warning instead of one each.
+
+### Fixed
+
+- With a model that defers tools, a dropped MCP server had its tools announced as removed, and a call
+  was told not to try again. The model now hears that they cannot be called for now, and a call gets
+  the reason. Tools that were removed, disabled or filtered out are still announced as removed.
+- A server waiting for authorization is no longer retried, and a manual `reconnect()` that overtakes a
+  scheduled retry no longer leaves a second retry behind.
+- An http MCP server that restarted or expired the session answered every later call with
+  `Session not found` and still counted as connected, unless it offers an event stream. The first such
+  answer now makes it reconnect at once, and the call that got it runs again on the new connection:
+  the server had not run it. This happens once per call, and not when `reconnectPolicy` is `false` or
+  the tool now declares other side effects.
+- A call that was in flight when an MCP connection dropped is not repeated, since it may have run. Its
+  result now says why the connection was lost instead of only `Connection closed`.
+- A call later in the same step uses the new connection when the server is already back.
+- An http MCP connection that dropped is closed instead of left open until the process exits.
+
 ## [0.1.0-alpha.49] — 2026-12-23
 
 ### Added

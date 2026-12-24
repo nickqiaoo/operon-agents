@@ -7,7 +7,7 @@
 import type { Tool } from "../tool/types.ts";
 import type { ChatModel } from "../llm/define-model.ts";
 import type { ToolSchema } from "../protocol/index.ts";
-import { heldTools } from "./pinned-tools.ts";
+import { awayTools, heldTools } from "./pinned-tools.ts";
 import type { Agent } from "../agent/agent.ts";
 import type { SubagentInfo } from "../agent/profiles.ts";
 import { buildWorkflowTool } from "../agent/workflow/tool.ts";
@@ -32,6 +32,8 @@ export interface RunToolset {
   readonly tools: readonly Tool[];
   readonly deferredToolNames: ReadonlySet<string>;
   readonly deferEnabled: boolean;
+  /** Deferred tools that are away for now, with the reason (`ToolCatalogSnapshot.away`). */
+  readonly away?: ReadonlyMap<string, string>;
   /** What `Agent` and `Workflow` can start, when one of them is offered (`announceAgentTypes`). */
   readonly agentTypes?: readonly SubagentInfo[];
 }
@@ -43,6 +45,8 @@ export async function buildRunTools<TContext>(
   model: ChatModel,
   /** The definitions this conversation's requests already carry. */
   sent: readonly ToolSchema[] = [],
+  /** Source names of the deferred tools this conversation was offered. */
+  known: Iterable<string> = [],
 ): Promise<RunToolset> {
   // Capability (MCP) tools are the deferred-loading candidates. When the agent
   // opts in, they stay executable but are omitted from the model-facing schema
@@ -74,17 +78,19 @@ export async function buildRunTools<TContext>(
   const deferEnabled = active.deferTools !== false && model.supportsDeferredTools;
   const deferredToolNames = new Set(deferEnabled ? capTools.map((tool) => tool.schema.name) : []);
   const tools: Tool[] = [...active.tools, ...capTools];
-  // A model that defers these tools never had them in its tool list.
-  if (!deferEnabled) tools.push(...await heldTools(sent, tools, (name) => state.run.capabilities.whyMissing(name)));
+  const whyMissing = (name: string) => state.run.capabilities.whyMissing(name);
+  // A model that defers these tools never had them in its tool list: it is told instead.
+  const away = deferEnabled ? await awayTools(known, tools, whyMissing) : undefined;
+  if (!deferEnabled) tools.push(...await heldTools(sent, tools, whyMissing));
   // Expose SearchTool to filters. Its final catalog is built after filtering and compaction.
   if (deferEnabled) tools.push(buildSearchTool([]));
   for (const h of active.handoffs) tools.push(h.asTool());
   // Subagent types come from the agent's static `subagents` plus any runtime provider
   // (e.g. profile-loaded agents). The unified "Agent" tool spawns/resumes by type.
-  if (state.run.execution.subagents === "disabled") return finish(state, tools, deferredToolNames, deferEnabled);
+  if (state.run.execution.subagents === "disabled") return finish(state, tools, deferredToolNames, deferEnabled, away);
   const providerAgents = state.run.subagentProvider !== undefined ? [...(await state.run.subagentProvider.list())] : [];
   if (active.subagents.length === 0 && providerAgents.length === 0) {
-    return finish(state, tools, deferredToolNames, deferEnabled);
+    return finish(state, tools, deferredToolNames, deferEnabled, away);
   }
   // One spawner (the engine seam) shared by every subagent-spawning tool: the static
   // `agent_<name>` tools, the unified `Agent` tool, and `Workflow`.
@@ -101,7 +107,7 @@ export async function buildRunTools<TContext>(
     spawnTools.add("Workflow");
     tools.push(buildWorkflowTool(spawner, state));
   }
-  const toolset = finish(state, tools, deferredToolNames, deferEnabled);
+  const toolset = finish(state, tools, deferredToolNames, deferEnabled, away);
   const offered = toolset.tools.some((tool) => spawnTools.has(tool.schema.name));
   return offered ? { ...toolset, agentTypes: spawner.available } : toolset;
 }
@@ -111,14 +117,19 @@ export async function buildRunTools<TContext>(
  * complete registry (the extension runtime's `setActiveTools` rides this). Filtering happens AFTER
  * assembly so it sees handoff and subagent tools too, and the deferred-name set is pruned to
  * whatever survived. What is dropped here is gone for the turn: not in the request, not in what a
- * program can call, not executable.
+ * program can call, not executable. An away tool is put to the same test, so that one the host
+ * took out is not reported as away.
  */
 function finish<TContext>(
   state: RunState<TContext>,
-  assembled: readonly Tool[],
+  present: readonly Tool[],
   deferredToolNames: ReadonlySet<string>,
   deferEnabled: boolean,
+  away: ReadonlyMap<string, string> = new Map(),
 ): RunToolset {
+  const taken = new Set(present.map((tool) => tool.schema.name));
+  const absent = new Map([...away].filter(([name]) => !taken.has(name)));
+  const assembled = absent.size > 0 ? [...present, ...[...absent].map(([name, reason]) => standIn(name, reason))] : present;
   const disabled = state.run.disabledTools?.length ? new Set(state.run.disabledTools) : undefined;
   const tools = disabled ? assembled.filter((tool) => !disabled.has(tool.schema.name)) : assembled;
   const narrowed = state.run.capabilities.applyToolFilters(tools, {
@@ -130,12 +141,21 @@ function finish<TContext>(
     : narrowed;
   const filtered = withEnvironmentTargets(state, allowed);
   const enabled = deferEnabled && filtered.some((tool) => tool.schema.name === "SearchTool");
-  if (filtered === assembled) return { tools, deferredToolNames, deferEnabled: enabled };
+  if (filtered === present) return { tools, deferredToolNames, deferEnabled: enabled };
   const surviving = new Set(filtered.map((tool) => tool.schema.name));
   return {
-    tools: filtered,
+    tools: absent.size > 0 ? filtered.filter((tool) => !absent.has(tool.schema.name)) : filtered,
+    away: new Map([...absent].filter(([name]) => surviving.has(name))),
     deferredToolNames: new Set(enabled ? [...deferredToolNames].filter((name) => surviving.has(name)) : []),
     deferEnabled: enabled,
+  };
+}
+
+/** Goes through the filters in place of a tool that is away, and no further. */
+function standIn(name: string, reason: string): Tool {
+  return {
+    schema: { name, description: "", parameters: { type: "object", properties: {} } },
+    resolve: async () => { throw new Error(reason); },
   };
 }
 

@@ -1,7 +1,7 @@
 import { followTask } from "./follow-task.ts";
 import type { Client, Transport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { OAuthClientProvider } from "@modelcontextprotocol/client";
 import { createAgentClient } from "./sdk-client.ts";
 import type { McpClient, McpToolPage } from "./client.ts";
@@ -48,6 +48,14 @@ interface SdkTransportConfig {
   readonly roots?: readonly string[];
 }
 
+/** The server refused a call because it no longer knows the session. The call did not run. */
+export class McpSessionLostError extends Error {
+  constructor(cause: Error) {
+    super(`the connection was lost: ${cause.message}`, { cause });
+    this.name = "McpSessionLostError";
+  }
+}
+
 class SdkMcpTransport implements MCPTransport {
   readonly name: string;
   private readonly cfg: SdkTransportConfig;
@@ -73,6 +81,8 @@ class SdkMcpTransport implements MCPTransport {
   private pending: UnexpectedCloseReason | undefined;
   // Latch so `onerror` + `onclose` for the same failure don't double-fire the listener.
   private fired = false;
+  private dropError: Error | undefined;
+  private readonly sessionLosses = new WeakSet<Error>();
 
   constructor(cfg: SdkTransportConfig) {
     this.name = cfg.name;
@@ -104,8 +114,26 @@ class SdkMcpTransport implements MCPTransport {
       await this.closeStarted();
       throw new Error(`MCP transport "${this.name}" was closed during startup.`);
     }
-    this.clientView = connected();
+    this.clientView = this.explainDrops(connected());
     this.ready = true;
+  }
+
+  /** A drop closes the client, which fails every call in flight with no more than "Connection closed". */
+  private explainDrops(view: McpClient): McpClient {
+    return { ...view, tools: { ...view.tools, call: async (name, args, options) => {
+      try {
+        return await view.tools.call(name, args, options);
+      } catch (error) {
+        if (options?.signal?.aborted) throw error;
+        if (error instanceof Error && this.sessionLosses.has(error)) {
+          // Before the caller hears of it, so that it finds the reconnect under way.
+          this.fireUnexpectedClose({ error });
+          throw new McpSessionLostError(error);
+        }
+        if (this.dropError !== undefined) throw new Error(`the connection was lost: ${this.dropError.message}`, { cause: error });
+        throw error;
+      }
+    } } };
   }
 
   async close(): Promise<void> {
@@ -201,13 +229,19 @@ class SdkMcpTransport implements MCPTransport {
       this.lastError = error;
       if (this.closed) return;
       if (!this.ready) return;
-      if (this.cfg.isTerminalError?.(error)) this.fireUnexpectedClose({ error });
+      if (isLostHttpSession(client, error)) {
+        // Not at once: closing the client would hide from the request that got this answer that it
+        // did, and with that, that it never ran.
+        this.sessionLosses.add(error);
+        setTimeout(() => { if (!this.closed) this.fireUnexpectedClose({ error }); }, 0);
+      } else if (this.cfg.isTerminalError?.(error)) this.fireUnexpectedClose({ error });
     };
   }
 
   private fireUnexpectedClose(reason: UnexpectedCloseReason): void {
     if (this.fired) return;
     this.fired = true;
+    this.dropError = reason.error;
     if (this.listener !== undefined) this.listener(reason);
     else this.pending = reason;
   }
@@ -315,6 +349,16 @@ export function isTerminalTransportError(error: Error): boolean {
   if (error.name === "UnauthorizedError") return true;
   if (/Maximum reconnection attempts/i.test(error.message)) return true;
   return false;
+}
+
+/**
+ * The server no longer knows this session, because it restarted or expired it: by the MCP spec, a 404
+ * to a request that carries a session id. Only a new connection helps. A 404 to the GET that opens the
+ * event stream does not count, since a server without that stream may answer it so.
+ */
+export function isLostHttpSession(client: Client, error: unknown): boolean {
+  return client.transport instanceof StreamableHTTPClientTransport && client.transport.sessionId !== undefined
+    && error instanceof SdkHttpError && error.status === 404 && error.code !== SdkErrorCode.ClientHttpFailedToOpenStream;
 }
 
 export function buildMcpHttpHeaders(

@@ -1,3 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
   LocalEnvironment,
   ListenerSink,
@@ -5,7 +11,10 @@ import {
 } from "../index.ts";
 import { provisionCapability, type TestSessionWiring } from "./faux.ts";
 import {
+  DEFAULT_RECONNECT_POLICY,
   mcpServersCapability,
+  type McpOAuthService,
+  type McpServersCapabilityOptions,
   type McpServersHandle,
   type McpServerView,
   type McpTimer,
@@ -27,17 +36,21 @@ const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 class ControlledTransport implements MCPTransport {
   readonly name: string;
   connectShouldFail = false;
+  failure: string | undefined;
+  closed = false;
   private open = false;
   private closeListener: UnexpectedCloseListener | undefined;
   constructor(name: string) {
     this.name = name;
   }
   async connect(): Promise<void> {
+    if (this.failure !== undefined) throw new Error(this.failure);
     if (this.connectShouldFail) throw new Error(`connect refused for ${this.name}`);
     this.open = true;
   }
   async close(): Promise<void> {
     this.open = false;
+    this.closed = true;
   }
   async listTools(): Promise<readonly MCPTool[]> {
     if (!this.open) throw new Error("not open");
@@ -118,7 +131,7 @@ async function testSupersededAttempt(wiring: TestSessionWiring): Promise<void> {
     built.push(t);
     return t;
   };
-  const { timer, fire } = makeTimer();
+  const { timer, fire, pending } = makeTimer();
   const configs: Record<string, McpServerConfig> = { srv: { transport: "http", url: "http://srv.example" } };
   const cap = mcpServersCapability(configs, {
     transportFactory: factory,
@@ -149,6 +162,7 @@ async function testSupersededAttempt(wiring: TestSessionWiring): Promise<void> {
     handle.list()[0]?.status === "connected" && t2.open === true,
   );
   check("superseded: the superseded attempt's transport is closed, not leaked", t1.open === false);
+  check("superseded: the superseded attempt schedules no retry", pending.length === 0);
   await handle.shutdown();
 }
 
@@ -175,6 +189,168 @@ function makeTimer(): { timer: McpTimer; pending: Array<{ fn: () => void; ms: nu
       return next.ms;
     },
   };
+}
+
+/** Moves the clock, for how long a connection has held. */
+const realNow = Date.now;
+let skew = 0;
+Date.now = () => realNow() + skew;
+const later = (ms: number): void => { skew += ms; };
+
+/** One server on a controlled transport and a fake timer, already connected. */
+async function connected(wiring: TestSessionWiring, config: McpServerConfig, options: McpServersCapabilityOptions = {}) {
+  const built: ControlledTransport[] = [];
+  const state = { failure: undefined as string | undefined };
+  const { timer, pending, fire } = makeTimer();
+  const cap = mcpServersCapability({ srv: config }, {
+    ...options,
+    timer,
+    transportFactory: (name) => {
+      const transport = new ControlledTransport(name);
+      if (state.failure !== undefined) transport.failure = state.failure;
+      built.push(transport);
+      return transport;
+    },
+  });
+  const handle = (await provisionCapability(cap, wiring)).service as McpServersHandle;
+  return { handle, built, state, pending, fire, drop: () => built.at(-1)!.drop(), status: () => handle.list()[0]?.status };
+}
+
+const HTTP: McpServerConfig = { transport: "http", url: "http://srv.example" };
+const STDIO: McpServerConfig = { transport: "stdio", command: "srv" };
+
+async function testDefaults(wiring: TestSessionWiring, warnings: string[]): Promise<void> {
+  {
+    const srv = await connected(wiring, HTTP);
+    warnings.length = 0;
+    srv.state.failure = "connection refused";
+    srv.drop();
+    const delays: number[] = [];
+    while (srv.pending.length > 0) { delays.push(srv.fire()); await flush(); }
+    check("default: an http server is retried 5 times, from 1s", delays.join(",") === "1000,2000,4000,8000,16000");
+    check("default: retries that fail the same way warn once", warnings.filter((m) => m.includes("connection refused")).length === 1);
+    check("default: the drop and giving up are each reported", warnings.length === 3 && warnings.at(-1)!.includes("gave up reconnecting"));
+    check("default: a transport that dropped is closed", srv.built[0]!.closed);
+    await srv.handle.shutdown();
+  }
+  for (const [label, config, options] of [
+    ["an stdio server stays down", STDIO, {}],
+    ["`false` turns it off", HTTP, { reconnectPolicy: false }],
+  ] as const) {
+    const srv = await connected(wiring, config, options);
+    srv.drop();
+    check(`default: ${label}`, srv.pending.length === 0 && srv.status() === "failed");
+    await srv.handle.shutdown();
+  }
+  {
+    const srv = await connected(wiring, STDIO, { reconnectPolicy: DEFAULT_RECONNECT_POLICY });
+    srv.drop();
+    check("default: a policy given explicitly covers stdio", srv.pending.length === 1);
+    await srv.handle.shutdown();
+  }
+}
+
+// A server that accepts every connection and drops it at once must not be retried forever.
+async function testFlapping(wiring: TestSessionWiring): Promise<void> {
+  const srv = await connected(wiring, HTTP);
+  const delays: number[] = [];
+  srv.drop();
+  while (srv.pending.length > 0 && delays.length < 20) {
+    delays.push(srv.fire());
+    await flush();
+    srv.drop();
+  }
+  check("flapping: gives up when no connection holds", delays.length === 5 && srv.status() === "failed");
+  await srv.handle.reconnect("srv");
+  later(DEFAULT_RECONNECT_POLICY.maxDelayMs);
+  srv.drop();
+  check("flapping: a connection that held starts over", srv.pending[0]?.ms === 1000);
+  await srv.handle.shutdown();
+}
+
+async function testNeedsAuth(wiring: TestSessionWiring): Promise<void> {
+  const oauthService = { hasTokens: () => false } as unknown as McpOAuthService;
+  const srv = await connected(wiring, HTTP, { oauthService });
+  srv.state.failure = "401 Unauthorized";
+  srv.drop();
+  srv.fire();
+  await flush();
+  check("needs-auth: waits for the user instead of retrying", srv.status() === "needs-auth" && srv.pending.length === 0);
+  await srv.handle.shutdown();
+}
+
+/** A real http server with sessions and no event stream, so nothing but a request can tell that it restarted. */
+async function httpServer(options: { sessions: boolean; getStatus: number }) {
+  const known = new Map<string, StreamableHTTPServerTransport>();
+  const state = { missing: false, connects: 0 };
+  const http = createServer((req, res) => {
+    void (async () => {
+      if (req.method === "GET") return void res.writeHead(options.getStatus).end();
+      const id = req.headers["mcp-session-id"];
+      let transport = typeof id === "string" ? known.get(id) : undefined;
+      if (state.missing || (id !== undefined && transport === undefined)) {
+        return void res.writeHead(404, { "content-type": "application/json" })
+          .end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: null }));
+      }
+      if (transport === undefined) {
+        state.connects += 1;
+        const server = new Server({ name: "srv", version: "0.0.0" }, { capabilities: { tools: {} } });
+        server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: "tool", inputSchema: { type: "object", properties: {} } }] }));
+        server.setRequestHandler(CallToolRequestSchema, async () => ({ content: [{ type: "text", text: "ran" }] }));
+        const created = new StreamableHTTPServerTransport(options.sessions
+          ? { sessionIdGenerator: () => randomUUID(), onsessioninitialized: (session) => { known.set(session, created); } }
+          : { sessionIdGenerator: undefined });
+        await server.connect(created);
+        transport = created;
+      }
+      await transport.handleRequest(req, res);
+    })().catch(() => { if (!res.headersSent) res.writeHead(500).end(); });
+  });
+  await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+  return {
+    state,
+    url: `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`,
+    forgetSessions: () => known.clear(),
+    close: async () => { http.closeAllConnections(); await new Promise<void>((resolve) => http.close(() => resolve())); },
+  };
+}
+
+async function testLostSession(wiring: TestSessionWiring): Promise<void> {
+  const open = async (server: Awaited<ReturnType<typeof httpServer>>) => {
+    const { timer, pending, fire } = makeTimer();
+    const cap = mcpServersCapability({ srv: { transport: "http", url: server.url } }, { timer });
+    const handle = (await provisionCapability(cap, wiring)).service as McpServersHandle;
+    const call = () => handle.current!("srv")!.callTool("tool", {}).then((result) => JSON.stringify(result.content), (error: Error) => error.message);
+    return { handle, pending, fire, call, status: () => handle.list()[0]?.status };
+  };
+  {
+    // 404 to the GET as well: that alone says nothing about the session.
+    const server = await httpServer({ sessions: true, getStatus: 404 });
+    const srv = await open(server);
+    check("lost session: a server without an event stream stays connected",
+      (await srv.call()).includes("ran") && srv.status() === "connected" && srv.pending.length === 0);
+    server.forgetSessions();
+    const failure = await srv.call();
+    check("lost session: the call says why it failed", failure.includes("connection was lost") && failure.includes("Session not found"));
+    check("lost session: a reconnect is scheduled", srv.status() === "failed" && srv.pending.length === 1 && srv.pending[0]!.ms === 1000);
+    const back = new Promise<void>((resolve) => { srv.handle.onStatusChange((view) => { if (view.status === "connected") resolve(); }); });
+    srv.fire();
+    await back;
+    check("lost session: calls work on the new one", (await srv.call()).includes("ran") && server.state.connects >= 2);
+    await srv.handle.shutdown();
+    await server.close();
+  }
+  {
+    const server = await httpServer({ sessions: false, getStatus: 405 });
+    const srv = await open(server);
+    server.state.missing = true;
+    await srv.call();
+    server.state.missing = false;
+    check("lost session: a 404 without a session is only a failed call",
+      srv.status() === "connected" && srv.pending.length === 0 && (await srv.call()).includes("ran"));
+    await srv.handle.shutdown();
+    await server.close();
+  }
 }
 
 async function main(): Promise<void> {
@@ -225,6 +401,7 @@ async function main(): Promise<void> {
 
   // 2. Backoff growth: next two reconnect attempts fail, the third succeeds → delays 100,200,400.
   const delays: number[] = [];
+  later(1000); // the connection held, so the count starts over
   failNextConnects = 2;
   current().drop();
   delays.push(fire()); // 100 → attempt fails → reschedule
@@ -238,6 +415,7 @@ async function main(): Promise<void> {
 
   // 3. Give up after maxRetries (3) consecutive failures.
   warnings.length = 0;
+  later(1000);
   failNextConnects = 99; // every reconnect fails
   current().drop();
   fire(); await flush(); // attempt 1 fail
@@ -265,6 +443,10 @@ async function main(): Promise<void> {
   check("shutdown: server stays down", handle.list()[0]?.status === "failed");
 
   await testSupersededAttempt(wiring);
+  await testDefaults(wiring, warnings);
+  await testFlapping(wiring);
+  await testNeedsAuth(wiring);
+  await testLostSession(wiring);
 
   const passed = checks.filter(([, ok]) => ok).length;
   const total = checks.length;

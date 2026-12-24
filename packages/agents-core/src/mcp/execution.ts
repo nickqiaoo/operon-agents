@@ -2,6 +2,7 @@ import type { ToolRunContext } from "../tool/types.ts";
 import type { McpAnswers, McpCallResult, McpInputs, McpTaskHandle } from "./client.ts";
 import { followTask } from "./follow-task.ts";
 import { inputAnswers, requestInput } from "./input.ts";
+import { McpSessionLostError } from "./sdk-transport.ts";
 import type { MCPServer } from "./server.ts";
 import type { MCPCallToolOptions, MCPToolResult } from "./types.ts";
 import type { McpSessionRuntime } from "./session-service.ts";
@@ -30,13 +31,16 @@ const receipt = (taskId: string): MCPToolResult => ({
 export async function executeMcpTool(
   server: MCPServer, name: string, args: Record<string, unknown> | null, options: MCPCallToolOptions,
   ctx: ToolRunContext, runtime?: McpSessionRuntime,
+  /** The same server on a new connection, for a call that found its session gone. */
+  renew?: (signal: AbortSignal) => Promise<MCPServer | undefined>,
 ): Promise<MCPToolResult> {
   const resumed = ctx.resumed?.state as Continuation | undefined;
   if (ctx.resumed && (!resumed || resumed.server !== server.name || resumed.tool !== name || resumed.fingerprint !== server.fingerprint)) {
     throw new Error("MCP server or tool changed since the input request");
   }
   ctx.signal.throwIfAborted();
-  const client = server.clientView;
+  let live = server;
+  let client = live.clientView;
   let round = resumed?.round ?? 0;
   let interacting = false;
   let attached = () => true;
@@ -52,6 +56,8 @@ export async function executeMcpTool(
     return ctx.suspend({ kind: "mcp", display: { server: server.name, tool: name, pending } },
       { server: server.name, fingerprint: server.fingerprint, tool: name, pending, state, remote, round } satisfies Continuation);
   };
+  const callOnce = async (call: MCPCallToolOptions): Promise<McpCallResult> => client ? await client.tools.call(name, args, call)
+    : { type: "complete", result: await live.callTool(name, args, call) };
   const request = async (signal: AbortSignal): Promise<McpCallResult> => {
     let next = resumed ? inputAnswers(resumed.pending, ctx.resumed?.answer) : undefined;
     if (remote && next) {
@@ -62,8 +68,16 @@ export async function executeMcpTool(
     let requestState = resumed?.state;
     while (++round <= 8) {
       const call = { ...options, signal, inputResponses: next, requestState };
-      const outcome = client ? await client.tools.call(name, args, call)
-        : { type: "complete" as const, result: await server.callTool(name, args, call) };
+      const outcome = await callOnce(call).catch(async (error: unknown) => {
+        // The server did not run it, so it is safe to send again. Once.
+        if (!(error instanceof McpSessionLostError) || renew === undefined) throw error;
+        const renewed = await renew(signal).catch(() => undefined);
+        signal.throwIfAborted();
+        if (renewed === undefined) throw error;
+        live = renewed;
+        client = live.clientView;
+        return callOnce(call);
+      });
       if (outcome.type !== "input_required") return outcome;
       requestState = outcome.requestState;
       next = Object.keys(outcome.inputRequests).length ? await answer(outcome.inputRequests, signal, requestState) : {};

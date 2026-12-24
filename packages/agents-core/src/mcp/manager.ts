@@ -91,6 +91,7 @@ export interface ReconnectPolicy {
   readonly factor: number;
 }
 
+/** What an http server gets unless the host says otherwise ({@link McpServersCapabilityOptions.reconnectPolicy}). */
 export const DEFAULT_RECONNECT_POLICY: ReconnectPolicy = {
   maxRetries: 5,
   initialDelayMs: 1000,
@@ -108,8 +109,9 @@ export interface McpTimer {
   clearTimeout(handle: unknown): void;
 }
 
+// Neither a retry nor a ping is a reason to keep the process alive.
 const REAL_TIMER: McpTimer = {
-  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
@@ -244,6 +246,20 @@ function isUnauthorizedLikeError(error: unknown): boolean {
   return /\b401\b/.test(error.message) || /unauthorized/i.test(error.message);
 }
 
+/** Waits for `work`, or rejects as soon as `signal` aborts. */
+async function untilAborted(work: Promise<void> | undefined, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  let stop = (): void => {};
+  try {
+    await Promise.race([work, new Promise<never>((_, reject) => {
+      stop = () => reject(signal.reason);
+      signal.addEventListener("abort", stop, { once: true });
+    })]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
 interface ControllerOptions {
   readonly name: string;
   readonly config: McpServerConfig;
@@ -279,7 +295,13 @@ class McpServerController {
   private _status: McpServerStatus = "pending";
   private _error: string | undefined;
   private reconnectAttempts = 0;
+  private connectedAt = 0;
   private reconnectHandle: unknown;
+  private reconnecting: Promise<void> | undefined;
+  /** Counts manual reconnects. A scheduled attempt that one overtook must not schedule another. */
+  private manualReconnects = 0;
+  /** The last warning since the server was up. Retries that fail the same way do not repeat it. */
+  private lastWarning: string | undefined;
   private keepAliveHandle: unknown;
   private disposed = false;
 
@@ -351,6 +373,7 @@ class McpServerController {
     let credential: McpCredential | undefined;
     try {
       if (request !== undefined) credential = await this.credentials!.credentialsFor(request);
+      if (this.disposed) return this._status;
       server = serverFromConfig(this.name, this.config, {
         ...(this.oauthService !== undefined ? { oauthService: this.oauthService } : {}),
         cacheToolsList: this.cacheToolsList,
@@ -371,12 +394,13 @@ class McpServerController {
         await mine.close().catch(() => undefined);
         return this._status;
       }
-      this.reconnectAttempts = 0;
+      this.connectedAt = Date.now();
+      this.lastWarning = undefined;
       this.setStatus("connected");
       if (mine.clientView?.protocolVersion !== "2026-07-28") this.scheduleKeepAlive();
     } catch (error) {
       // React only if we're still the current attempt; a superseding attempt owns the state.
-      const current = this.server === server || this.server === undefined;
+      const current = !this.disposed && (this.server === server || this.server === undefined);
       // The provider's credential was refused: let it refresh, then try once more with whatever
       // it hands out next. Once only — a credential that is still refused is a failure.
       if (current && !retriedAuth && credential !== undefined && this.credentials?.invalidate !== undefined && isUnauthorizedLikeError(error)) {
@@ -409,6 +433,8 @@ class McpServerController {
     this.cancelScheduledReconnect();
     this.cancelKeepAlive();
     this.reconnectAttempts = 0;
+    this.manualReconnects += 1;
+    this.lastWarning = undefined;
     await this.server?.close().catch(() => undefined);
     this.server = undefined;
     this.setStatus("pending");
@@ -456,7 +482,8 @@ class McpServerController {
         if (this._status !== "connected" || this.server === undefined) return [];
         if (bound !== this.server || !provider) {
           bound = this.server;
-          provider = mcpToolProvider(bound, options);
+          const lost = this.server;
+          provider = mcpToolProvider(lost, { ...options, renew: (signal, now) => this.renew(lost, signal, now) });
         }
         return provider.listTools(ctx);
       },
@@ -512,8 +539,9 @@ class McpServerController {
     if (reason.stderr !== undefined && reason.stderr.length > 0) parts.push(`stderr: ${reason.stderr.trimEnd()}`);
     this.setStatus("failed", parts.join("\n"));
     this.emitWarning(this._error);
+    void this.server?.close().catch(() => undefined);
     this.server = undefined;
-    this.scheduleReconnect();
+    this.retryDropped();
   }
 
   private scheduleKeepAlive(): void {
@@ -542,7 +570,7 @@ class McpServerController {
       this.emitWarning(message);
       await server.close().catch(() => undefined);
       if (this.server === server) this.server = undefined;
-      this.scheduleReconnect();
+      this.retryDropped();
       return;
     }
 
@@ -554,6 +582,13 @@ class McpServerController {
       this.timer.clearTimeout(this.keepAliveHandle);
       this.keepAliveHandle = undefined;
     }
+  }
+
+  /** A connection that held starts the count over. One that drops right after each connect uses it
+   *  up, or it would be retried forever. */
+  private retryDropped(): void {
+    if (this.reconnectPolicy !== undefined && Date.now() - this.connectedAt >= this.reconnectPolicy.maxDelayMs) this.reconnectAttempts = 0;
+    this.scheduleReconnect();
   }
 
   private scheduleReconnect(): void {
@@ -568,16 +603,31 @@ class McpServerController {
     this.cancelScheduledReconnect();
     this.reconnectHandle = this.timer.setTimeout(() => {
       this.reconnectHandle = undefined;
-      void this.runScheduledReconnect();
+      this.reconnecting = this.runScheduledReconnect();
     }, delay);
+  }
+
+  /** The connection after `lost`, once a reconnect under way is done. A call that found its session gone
+   *  knows the server is there, and passes `now` to not wait for a scheduled one. Undefined when the
+   *  server is not back, or no reconnect was scheduled because the policy is off or used up. */
+  private async renew(lost: MCPServer, signal: AbortSignal, now: boolean): Promise<MCPServer | undefined> {
+    if (now && this.reconnectHandle !== undefined) {
+      this.cancelScheduledReconnect();
+      this.reconnecting = this.runScheduledReconnect();
+    }
+    await untilAborted(this.reconnecting, signal);
+    const server = this.current();
+    return server === lost ? undefined : server;
   }
 
   private async runScheduledReconnect(): Promise<void> {
     if (this.disposed) return;
+    const { manualReconnects } = this;
     this.setStatus("pending");
     const status = await this.attempt();
-    // attempt() resets the counter + clears reconnect on success; on failure, back off again.
-    if (status !== "connected" && !this.disposed) this.scheduleReconnect();
+    // On failure, back off again. Retrying does not help a server that waits for the user to
+    // authorize it.
+    if (status === "failed" && manualReconnects === this.manualReconnects) this.scheduleReconnect();
   }
 
   private cancelScheduledReconnect(): void {
@@ -588,7 +638,8 @@ class McpServerController {
   }
 
   private emitWarning(message: string | undefined): void {
-    if (message === undefined) return;
+    if (message === undefined || message === this.lastWarning) return;
+    this.lastWarning = message;
     this.session?.events?.emit({ type: "warning", address: "main", sessionId: this.session.sessionId, message });
   }
 }
@@ -615,7 +666,13 @@ export interface McpServersCapabilityOptions extends McpToolCallOptions {
    * serves every directory, wrong for one bound to a workspace.
    */
   readonly roots?: readonly string[];
-  readonly reconnectPolicy?: ReconnectPolicy;
+  /**
+   * How to bring back a server that drops after it was connected. Omitted: an http server is
+   * retried by {@link DEFAULT_RECONNECT_POLICY}, and an stdio server, whose process died, stays down
+   * until `reconnect()`. A policy applies to both, `false` turns retrying off. A first connect that
+   * fails is not retried.
+   */
+  readonly reconnectPolicy?: ReconnectPolicy | false;
   readonly keepAlive?: KeepAlivePolicy;
   readonly timer?: McpTimer;
   /**
@@ -653,6 +710,14 @@ export interface McpServersHandle {
   /** Connect every server in parallel, fault-isolated (a failure is a status, never a throw). */
   connect(ctx: McpConnectContext): Promise<void>;
   shutdown(): Promise<void>;
+}
+
+function reconnectOptions(
+  config: McpServerConfig,
+  policy: ReconnectPolicy | false | undefined,
+): { reconnectPolicy?: ReconnectPolicy } {
+  const applied = policy ?? (config.transport === "http" ? DEFAULT_RECONNECT_POLICY : false);
+  return applied === false ? {} : { reconnectPolicy: applied };
 }
 
 function keepAliveOptions(
@@ -720,7 +785,7 @@ export function createMcpServers(
       cacheToolsList: options.cacheToolsList ?? DEFAULT_CACHE_TOOLS,
       ...(options.transportFactory !== undefined ? { transportFactory: options.transportFactory } : {}),
       ...(options.roots !== undefined ? { roots: options.roots } : {}),
-      ...(options.reconnectPolicy !== undefined ? { reconnectPolicy: options.reconnectPolicy } : {}),
+      ...reconnectOptions(config, options.reconnectPolicy),
       ...keepAliveOptions(config, options.keepAlive),
       onStatusChange: notify,
       timer: options.timer ?? REAL_TIMER,
@@ -883,9 +948,13 @@ export function mcpServersCapability(
     // session); the shared ones have no session, so this session subscribes for them.
     if (own !== undefined) await own.connect({ sessionId: ctx.sessionId, events });
     if (shared !== undefined) {
+      const warned = new Map<string, string>();
       const warn = (view: McpServerView): void => {
         if (ownNames.has(view.name)) return;
-        if (view.status !== "failed" || view.error === undefined) return;
+        if (view.status === "connected") warned.delete(view.name);
+        // Retries that fail the same way are one warning.
+        if (view.status !== "failed" || view.error === undefined || warned.get(view.name) === view.error) return;
+        warned.set(view.name, view.error);
         events?.emit({ type: "warning", address: "main", sessionId: ctx.sessionId, message: `MCP server "${view.name}" failed: ${view.error}` });
       };
       // Servers that failed before this session existed: tell it once at open.
