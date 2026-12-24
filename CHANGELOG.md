@@ -9,73 +9,59 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.51] — 2026-12-24
+
 ### Added
 
-- Managed user and external messages accept `mode: "steer" | "follow_up"`. A busy worker reads
-  steer messages between steps and leaves follow-ups in the inbox for the next turn. An idle
-  worker queues one page of up to 64 messages together.
-- The user-scoped host can `create(request, { reportTo, operationId })`, `delegate`,
-  read `latestReport` and drain a session with
-  `archive(id, { discardPending: true })`. Thread reports use the same durable inbox as other
-  messages. These operations and the delegation origin are reserved for trusted host code.
-- `AgentSend` adds instructions to a running child. `BackgroundList` lists active and recent work
+- Managed `user.message` and `external.message` accept `mode`. The default `steer` reaches
+  a busy agent between steps. `follow_up` waits in the inbox for the next turn. An idle
+  worker takes up to 64 messages together. Omitting `mode` preserves the idempotency digest.
+- A trusted host can create a thread with `create(request, { reportTo, operationId })`,
+  send work with `delegate`, read `latestReport` and archive with `discardPending: true`.
+  Reports return through the Managed inbox. The HTTP API cannot set the report target
+  or the delegation origin.
+- `AgentSend` forwards instructions to a running child. `BackgroundList` shows recent work
   even after compaction. Managed task summaries include titles, results and `waiting_user`.
-  Human waits pause the active timeout. A host can call `stopTask` on one background child.
-- Peers supports local files and `operon-agents-peers/managed` with PostgreSQL teams and direct
-  Managed delivery. Hosts can attach existing sessions to a team without a leader. Actors, message
-  IDs and reply targets are visible to the agent.
-- The web demo in `examples/assistant` delegates to background agents, forwards mid-task
-  instructions and lets users approve requests or stop individual tasks while chatting.
-  In `examples/project`, a coordinator opens independent threads and summarizes their automatic
-  reports. Users can chat with a thread directly and approve simulated publishing. Both demos
-  use a local scripted model and support PostgreSQL or embedded PGlite.
-- `examples/mcp-gateway` connects a Managed chat to two simulated mailboxes through
-  per-session MCP credentials. A server-side vault encrypts and refreshes OAuth
-  tokens. Sending mail requires approval.
-
-- `ToolContextBase.invocationId` names one tool call within a conversation. It stays the same when the
-  call continues after a wait. Use it, not the provider's call id, as the key for work a call starts:
-  some providers use the same call id again in a later step.
-- A message can have the origin `delegation`: a task the parent agent gave this one. The agent carries
-  it out and input guardrails check it, but it does not count as the user's consent.
-- `HarnessSession.cancel({ discard })` also drops queued messages the user did not write, named by
-  the `steerId` of their receipts. Without it they stay queued, as before.
+  Time spent waiting for people no longer counts toward a child's timeout. Hosts can
+  call `stopTask` to stop one background child.
+- Peers supports local files and a Managed runtime with PostgreSQL teams and direct
+  inbox delivery through `operon-agents-peers/managed`. Hosts can form teams of existing
+  sessions without a leader. Agents see the sender, message ID and reply label.
+- Three web examples use scripted models and PostgreSQL or embedded PGlite.
+  [Assistant](examples/assistant) shows background agents and approvals during a chat.
+  [Project](examples/project) coordinates independent threads and summarizes their reports.
+  [MCP Gateway](examples/mcp-gateway) connects two simulated mailboxes with per-session
+  credentials, a server-side OAuth vault and approval before sending mail.
 
 ### Changed
 
-- The built-in MCP HTTP transport refreshes provider credentials on HTTP 401, including
-  during a tool call or task poll. It calls `invalidate` if available and retries the request
-  once in the same MCP session. Concurrent requests share one refresh. A replacement must
-  keep the same `principal`. Custom transports handle their own authorization retries.
-- **Breaking** Upgrade Managed tables using the SQL in the [Managed README](packages/managed-agents/README.md)
-  and roll out workers before enabling API clients that send `mode`. Custom work stores must
-  implement filtered reads, stop state, processed-input lookup, archival and report delivery. Custom task
-  stores need clock updates, task summaries and pending-result checks.
-- **Breaking** Replace the Peers `repo` option with `runtime: localRuntime()` and
-  `store: fileStore(existingDirectory)`. Keep the directory for existing team rosters.
-  Drain pending mail before upgrading. Startup discards legacy mailbox entries.
-  Replace session `member` settings with host `createTeam` and `addMember` calls.
-  Add only idle sessions. Change tool arguments from `interrupt` to `mode`.
-  The recipient sees `replyTo` as a label. Read `stats(teamId)` per team, including
-  model usage from each member's subagents. Failed deliveries count toward send limits.
-  Locally, queued messages can start another turn after cancellation. Restarting after
-  a crash can deliver a local message twice.
-- **Breaking** A Managed interrupt leaves the session stopped across worker changes. Unread
-  delegations, peer messages, thread reports and background results wait for new input.
-  Child questions and answers still pass through immediately.
+- On HTTP 401 the built-in MCP HTTP transport calls the credential provider's optional
+  `invalidate`, requests fresh credentials and retries the request once in the same MCP
+  session. Concurrent requests share a refresh, including during tool calls and task polls.
+  The replacement must keep the same `principal`. Custom transports handle their own retries.
 
-- **Breaking** `ToolContextBase` and `SubagentRequest` have a required `invocationId`. Only code that
-  builds a tool context or a request by hand has to add it, usually a test.
-- **Breaking** `SteerBus.discardUserMessages` is renamed `discardInstructions` and drops queued
-  delegated tasks as well.
+### Breaking changes and upgrade steps
 
-### Breaking changes to user identity and method names
+Upgrade the seven packages together. There are no compatibility aliases or automatic
+data migrations.
 
-Update clients, extensions, workers and stores together. There are no aliases or automatic
-data migrations. The host supplies a stable, opaque `userId`. The framework only compares
-IDs for equality. Use a team ID to isolate by team. Bind each authenticated request with
-`service.asUser(userId)`. A scoped caller cannot access a record with a missing user ID.
-Unscoped repository access remains a trusted host operation.
+1. Pause new sends, resolve outstanding retries and drain workers and local peer mail.
+   Stop workers and back up the stores.
+2. Apply the identity changes below for each store you use. Keep ID values unchanged.
+   For Managed SQL stores, also follow [Storage](packages/managed-agents/README.md#storage)
+   to add missing columns and indexes, update the pending delivery index and initialize
+   the published position for drained sessions.
+3. Update hosts, extensions, custom stores and clients as described below. Deploy the
+   upgraded workers before enabling clients that send `mode`. Older workers would
+   deliver follow-ups as steer messages.
+
+#### User identity and API names
+
+Bind authenticated requests with `service.asUser(userId)`. The host supplies a stable,
+opaque ID. The framework only compares IDs for equality. Use a team ID for team isolation.
+A scoped caller cannot access records with a missing user ID. Unscoped repository access
+remains a trusted host operation. Lease fields such as `ownerId` and `lease_owner` keep
+their names.
 
 | Previous | Replacement |
 | --- | --- |
@@ -84,12 +70,39 @@ Unscoped repository access remains a trusted host operation.
 | `sourceOwnerKey`, `requireOwnerKey`, `SessionOwnerFilter`, `perOwner` | `sourceUserId`, `requireUserId`, `SessionUserFilter`, `perUser` |
 | `McpCredentialProvider.credentialsFor` | `getCredentials` |
 | `SessionContext.inboxFor`, `Session.inboxFor`, `SessionContext.dataFor` | `getInbox`, `getInbox`, `getCapabilityData` |
-| `PermissionManager.authorizerFor`, `subagentAccessFor`, `ConfigStore.pathFor` | `createAuthorizer`, `getSubagentAccess`, `getPath` |
+| `PermissionManager.authorizerFor`, `EnvironmentTable.subagentAccessFor`, `ConfigStore.pathFor` | `createAuthorizer`, `getSubagentAccess`, `getPath` |
+| `SteerBus.discardUserMessages` | `discardInstructions` |
 
-Stop workers and back up the data first. Run only the statements for tables present in
-each store, using its actual table, constraint and index names. The examples below use
-the previous default schema. Keep ID values unchanged.
-Lease fields such as `ownerId` and `lease_owner` keep their names.
+#### Hosts and extensions
+
+- When constructing `ToolContextBase` or `SubagentRequest` by hand, supply the required
+  `invocationId`. Use this ID to key work started by a tool call. It survives waits and
+  distinguishes calls even when a provider reuses a call ID.
+- A parent's instructions to a child now have origin `delegation`. Input guardrails
+  still check them. They do not grant user consent. Local `HarnessSession.cancel()`
+  drops queued user and delegated instructions. Pass `cancel({ discard })` with receipt
+  `steerId` values to drop other queued messages too.
+- Managed `user.interrupt` persists across worker changes. It discards unread user
+  messages and ordinary external events. Pending delegations, peer messages, thread
+  reports and background results wait for new input. Child questions, approvals and
+  replies still pass through without waking the main agent.
+- Custom Managed work stores must implement filtered reads, persistent stops, processed
+  input lookup, archival and report delivery. Task stores need clock updates, task
+  summaries and pending-result checks. Custom subagent executors can implement `send`
+  to support `AgentSend`.
+- In [Peers](packages/agents-peers/README.md), replace `repo` and visibility policies with
+  `runtime: localRuntime()` and `store: fileStore(existingDirectory)`. Reuse the directory
+  to keep rosters. Run `reconcile()` at startup. It discards legacy mailbox entries.
+  Replace `params.peers.member` with host calls to `createTeam` and `addMember`. Add only
+  idle sessions. Replace tool argument `interrupt` with `mode` (default `follow_up`).
+  Read `stats(teamId)` per team. Usage includes members' subagents and failed sends
+  count toward the limit. Locally, queued mail can start a turn after cancellation
+  and a crash can cause duplicate delivery.
+
+#### Identity changes in SQL stores
+
+Apply only the statements for tables you use. Substitute your configured table,
+constraint and index names if they differ from the previous defaults.
 
 #### PostgreSQL and PGlite
 
@@ -143,26 +156,16 @@ ALTER TABLE managed_tasks
 
 ### Fixed
 
-- In managed sessions, a message that arrived just before the session paused for a foreground
-  subagent left it stuck until someone pressed stop: the worker kept the session because of the queued
-  message, and the subagent was only started once the session was let go. A session that paused for an
-  answer from the user kept its worker slot in the same way. The message now stays in the inbox and is
-  read when the turn continues.
-- On a single-tenant worker, a foreground subagent did not start while a local background command,
-  such as a dev server, was still running.
-- When the provider used a tool call id twice in one run, the second managed subagent never ran. Its
-  call got the first one's task, and a foreground call waited forever.
-- The task a managed agent gave its subagent was recorded as the user's own message, so automatic
-  approval could take the parent's words for the user's consent. It is now recorded as `delegation`.
-  Compaction still keeps its full text.
-- `user.interrupt` threw away the result of a background subagent that the main agent had not read
-  yet, and nothing sent it again. A background subagent's question, and the user's answer to one, were
-  lost in the same way. A stop now drops only messages from the user and from outside. What background
-  work sent is kept for the next conversation.
-- A message from outside that `user.interrupt` had marked as `discarded` could still start a turn and
-  enter the conversation. The stop then failed with `SessionBusyError` and was tried again.
-- A background result was lost when a run was cancelled while an input guardrail was checking another
-  message that had arrived with it.
+- Managed sessions release their worker slot while waiting for a foreground child or
+  user answer, even with queued messages. On single-tenant workers a running local
+  background command no longer prevents a foreground child from starting.
+- Reused provider tool call IDs no longer cause distinct subagent calls to share a task
+  or leave a foreground call waiting indefinitely.
+- Compaction retains the full delegated request. A parent's instructions can no
+  longer be mistaken for user approval.
+- Interrupting a turn preserves unread background results and child questions and
+  replies, including when input guardrails are running. A discarded external message
+  can no longer start a turn and cause the stop to fail with `SessionBusyError`.
 
 ## [0.1.0-alpha.50] — 2026-12-24
 

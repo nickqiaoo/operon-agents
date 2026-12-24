@@ -1,6 +1,6 @@
 {
   "name": "operon-agents-peers",
-  "version": "0.1.0-alpha.50",
+  "version": "0.1.0-alpha.51",
   "description": "Teams and peer messaging for local and Managed Operon sessions.",
   "type": "module",
   "engines": {
