@@ -18,8 +18,8 @@ import { encodeWorkdirKey, normalizeWorkDir } from "./workdir-key.ts";
 export interface SessionMeta {
   readonly id: string;
   readonly workDir: string;
-  /** {@link CreateSessionInput.ownerKey} as stamped at create/fork time. */
-  readonly ownerKey?: string;
+  /** {@link CreateSessionInput.userId} as stamped at create/fork time. */
+  readonly userId?: string;
   /** Set when the session was soft-deleted; the durable record is retained. */
   readonly deletedAt?: number;
   readonly title?: string;
@@ -31,8 +31,8 @@ export interface SessionMeta {
 export interface SessionSummary {
   readonly id: string;
   readonly workDir: string;
-  /** {@link CreateSessionInput.ownerKey}; absent for sessions created without one. */
-  readonly ownerKey?: string;
+  /** {@link CreateSessionInput.userId}; absent for sessions created without one. */
+  readonly userId?: string;
   /** When this session was soft-deleted, if it was. See {@link SessionRepository.delete}. */
   readonly deletedAt?: number;
   readonly title?: string;
@@ -51,7 +51,7 @@ export interface SessionSummary {
 
 export interface SessionHandle {
   /** Identity read by open(). Missing on older adapters, where the host falls back to get(). */
-  readonly metadata?: Pick<SessionMeta, "ownerKey" | "title">;
+  readonly metadata?: Pick<SessionMeta, "userId" | "title">;
   readonly id: string;
   readonly workDir: string;
   readonly createdAt: number;
@@ -63,39 +63,36 @@ export interface CreateSessionInput {
   readonly id?: string;
   readonly workDir: string;
   /**
-   * Opaque partition key: which owner (tenant / account / workspace) a session belongs to.
-   * The framework never interprets it — it stores it and filters `list()` by it, exactly as
-   * `workDir` partitions a local deployment by project directory. A server serving many users
-   * passes one key per user, so `list()` structurally cannot return another user's sessions.
-   *
-   * Pass the authenticated key to point operations too. Omitting it grants host-level access.
+   * Stable, opaque ID supplied by the host. The framework only compares IDs for equality.
+   * Pass a team ID to isolate sessions by team. Pass the authenticated ID to point operations
+   * too. Omitting it grants host-level access.
    */
-  readonly ownerKey?: string;
+  readonly userId?: string;
   readonly title?: string;
 }
 
 export interface ForkSessionInput {
   /** Restrict the source independently of the destination. */
-  readonly sourceOwnerKey?: string;
+  readonly sourceUserId?: string;
   readonly id?: string;
-  /** Defaults to the source session's key, so a fork stays in its owner's partition. */
-  readonly ownerKey?: string;
+  /** Defaults to the source session's user ID. */
+  readonly userId?: string;
   readonly title?: string;
 }
 
 export interface ListSessionsFilter {
   readonly workDir?: string;
-  /** Return only sessions stamped with this {@link CreateSessionInput.ownerKey}. */
-  readonly ownerKey?: string;
+  /** Return only sessions stamped with this {@link CreateSessionInput.userId}. */
+  readonly userId?: string;
   /** Include soft-deleted sessions. Default false — enumeration hides them. */
   readonly includeDeleted?: boolean;
 }
 
-export interface SessionOwnerFilter {
-  readonly ownerKey?: string;
+export interface SessionUserFilter {
+  readonly userId?: string;
 }
 
-export interface OpenSessionOptions extends SessionOwnerFilter {
+export interface OpenSessionOptions extends SessionUserFilter {
   readonly lease?: SessionLease;
   /**
    * Open a soft-deleted session anyway. Default false: opening is what makes a session
@@ -105,7 +102,7 @@ export interface OpenSessionOptions extends SessionOwnerFilter {
   readonly includeDeleted?: boolean;
 }
 
-export interface DeleteSessionOptions extends SessionOwnerFilter {
+export interface DeleteSessionOptions extends SessionUserFilter {
   readonly lease?: SessionLease;
   /**
    * Destroy the durable record instead of marking it deleted. Irreversible, and the only
@@ -132,14 +129,14 @@ export interface SessionRepository {
   create(input: CreateSessionInput): Promise<SessionHandle>;
   open(id: string, options?: OpenSessionOptions): Promise<SessionHandle | undefined>;
   /** Read one catalog row without scanning the full session list or opening a runtime. */
-  get(id: string, options?: SessionOwnerFilter): Promise<SessionSummary | undefined>;
+  get(id: string, options?: SessionUserFilter): Promise<SessionSummary | undefined>;
   list(filter?: ListSessionsFilter): Promise<readonly SessionSummary[]>;
   fork(sourceId: string, input?: ForkSessionInput): Promise<SessionHandle>;
   delete(id: string, options?: DeleteSessionOptions): Promise<void>;
   /** Clear a soft delete. No-op when the session is absent or was never deleted. */
-  restore(id: string, options?: SessionOwnerFilter): Promise<void>;
+  restore(id: string, options?: SessionUserFilter): Promise<void>;
   /** Set (or clear, with an empty string) the session's title. No-op when the session is absent. */
-  rename(id: string, title: string, options?: SessionOwnerFilter): Promise<void>;
+  rename(id: string, title: string, options?: SessionUserFilter): Promise<void>;
 }
 
 export class SessionRepositoryNotFoundError extends Error {
@@ -181,7 +178,7 @@ function summaryFromMeta(meta: SessionMeta): SessionSummary {
   return {
     id: meta.id,
     workDir: meta.workDir,
-    ownerKey: meta.ownerKey,
+    userId: meta.userId,
     deletedAt: meta.deletedAt,
     title: meta.title,
     createdAt: meta.createdAt,
@@ -199,7 +196,7 @@ export class MemorySessionRepository implements SessionRepository {
     assertSafeSessionId(id);
     const now = Date.now();
     const workDir = normalizeWorkDir(input.workDir);
-    const meta: SessionMeta = { id, workDir, ownerKey: input.ownerKey, title: input.title, createdAt: now, updatedAt: now, durableState: "idle" };
+    const meta: SessionMeta = { id, workDir, userId: input.userId, title: input.title, createdAt: now, updatedAt: now, durableState: "idle" };
     const raw = new MemoryStore();
     await raw.putState("meta", meta);
     const store = new CatalogSessionStore(raw, this.memoryObserver(id));
@@ -213,24 +210,24 @@ export class MemorySessionRepository implements SessionRepository {
   async open(id: string, options?: OpenSessionOptions): Promise<SessionHandle | undefined> {
     if (options?.lease) assertSessionLease(options.lease, id);
     const entry = this.sessions.get(id);
-    if (entry === undefined || (options?.ownerKey !== undefined && entry.meta.ownerKey !== options.ownerKey)) return undefined;
+    if (entry === undefined || (options?.userId !== undefined && entry.meta.userId !== options.userId)) return undefined;
     if (entry.meta.deletedAt !== undefined && options?.includeDeleted !== true) return undefined;
-    return { ...entry.handle, metadata: { ownerKey: entry.meta.ownerKey, title: entry.meta.title } };
+    return { ...entry.handle, metadata: { userId: entry.meta.userId, title: entry.meta.title } };
   }
 
-  async get(id: string, options?: SessionOwnerFilter): Promise<SessionSummary | undefined> {
+  async get(id: string, options?: SessionUserFilter): Promise<SessionSummary | undefined> {
     const entry = this.sessions.get(id);
-    return entry === undefined || (options?.ownerKey !== undefined && entry.meta.ownerKey !== options.ownerKey) ? undefined : withUsage(summaryFromMeta(entry.meta), entry.usage);
+    return entry === undefined || (options?.userId !== undefined && entry.meta.userId !== options.userId) ? undefined : withUsage(summaryFromMeta(entry.meta), entry.usage);
   }
 
   async list(filter?: ListSessionsFilter): Promise<readonly SessionSummary[]> {
     const wanted = filter?.workDir !== undefined ? normalizeWorkDir(filter.workDir) : undefined;
-    const owner = filter?.ownerKey;
+    const userId = filter?.userId;
     const deleted = filter?.includeDeleted === true;
     return [...this.sessions.values()]
       .filter(({ meta }) =>
         (wanted === undefined || meta.workDir === wanted)
-        && (owner === undefined || meta.ownerKey === owner)
+        && (userId === undefined || meta.userId === userId)
         && (deleted || meta.deletedAt === undefined))
       .map(({ meta, usage }) => withUsage(summaryFromMeta(meta), usage))
       .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -239,11 +236,11 @@ export class MemorySessionRepository implements SessionRepository {
   async fork(sourceId: string, input?: ForkSessionInput): Promise<SessionHandle> {
     const source = this.sessions.get(sourceId);
     // A deleted session is not a valid fork source — the copy would outlive the delete.
-    if (source === undefined || source.meta.deletedAt !== undefined || (input?.sourceOwnerKey !== undefined && source.meta.ownerKey !== input.sourceOwnerKey)) throw new SessionRepositoryNotFoundError(sourceId);
+    if (source === undefined || source.meta.deletedAt !== undefined || (input?.sourceUserId !== undefined && source.meta.userId !== input.sourceUserId)) throw new SessionRepositoryNotFoundError(sourceId);
     const forked = await this.create({
       id: input?.id,
       workDir: source.meta.workDir,
-      ownerKey: input?.ownerKey ?? source.meta.ownerKey,
+      userId: input?.userId ?? source.meta.userId,
       title: input?.title ?? source.meta.title,
     });
     const target = forked.store;
@@ -275,7 +272,7 @@ export class MemorySessionRepository implements SessionRepository {
 
   async delete(id: string, options?: DeleteSessionOptions): Promise<void> {
     if (options?.lease) assertSessionLease(options.lease, id);
-    if (options?.ownerKey !== undefined && this.sessions.get(id)?.meta.ownerKey !== options.ownerKey) return;
+    if (options?.userId !== undefined && this.sessions.get(id)?.meta.userId !== options.userId) return;
     if (options?.purge === true) {
       this.sessions.delete(id);
       return;
@@ -287,17 +284,17 @@ export class MemorySessionRepository implements SessionRepository {
     await entry.handle.store.putState("meta", entry.meta);
   }
 
-  async restore(id: string, options?: SessionOwnerFilter): Promise<void> {
+  async restore(id: string, options?: SessionUserFilter): Promise<void> {
     const entry = this.sessions.get(id);
-    if (entry === undefined || entry.meta.deletedAt === undefined || (options?.ownerKey !== undefined && entry.meta.ownerKey !== options.ownerKey)) return;
+    if (entry === undefined || entry.meta.deletedAt === undefined || (options?.userId !== undefined && entry.meta.userId !== options.userId)) return;
     const { deletedAt: _dropped, ...rest } = entry.meta;
     entry.meta = { ...rest, updatedAt: Date.now() };
     await entry.handle.store.putState("meta", entry.meta);
   }
 
-  async rename(id: string, title: string, options?: SessionOwnerFilter): Promise<void> {
+  async rename(id: string, title: string, options?: SessionUserFilter): Promise<void> {
     const entry = this.sessions.get(id);
-    if (entry === undefined || (options?.ownerKey !== undefined && entry.meta.ownerKey !== options.ownerKey)) return;
+    if (entry === undefined || (options?.userId !== undefined && entry.meta.userId !== options.userId)) return;
     const { title: _dropped, ...rest } = entry.meta;
     entry.meta = { ...rest, ...(title.length > 0 ? { title } : {}), updatedAt: Date.now() };
     await entry.handle.store.putState("meta", entry.meta);
@@ -356,7 +353,7 @@ export class DiskSessionRepository implements SessionRepository {
     const dir = join(group, id);
     const now = Date.now();
     const raw = this.indexedStore(dir);
-    const meta: SessionMeta = { id, workDir, ownerKey: input.ownerKey, title: input.title,
+    const meta: SessionMeta = { id, workDir, userId: input.userId, title: input.title,
       createdAt: now, updatedAt: now, durableState: source?.durableState ?? "idle" };
     await raw.initialize(meta, async () => {
       // Always refresh inside the id lock. An exclusive mkdir alone only protects one project.
@@ -374,26 +371,26 @@ export class DiskSessionRepository implements SessionRepository {
   async open(id: string, options?: OpenSessionOptions): Promise<SessionHandle | undefined> {
     if (options?.lease) assertSessionLease(options.lease, id);
     const entry = (await this.ensureCatalog()).get(id);
-    if (entry === undefined || (options?.ownerKey !== undefined && entry.ownerKey !== options.ownerKey)) return undefined;
+    if (entry === undefined || (options?.userId !== undefined && entry.userId !== options.userId)) return undefined;
     if (entry.deletedAt !== undefined && options?.includeDeleted !== true) return undefined;
-    return { id, metadata: { ownerKey: entry.ownerKey, title: entry.title }, workDir: entry.workDir, createdAt: entry.createdAt, store: this.diskStore(id, this.indexedStore(entry.sessionDir)) };
+    return { id, metadata: { userId: entry.userId, title: entry.title }, workDir: entry.workDir, createdAt: entry.createdAt, store: this.diskStore(id, this.indexedStore(entry.sessionDir)) };
   }
 
-  async get(id: string, options?: SessionOwnerFilter): Promise<SessionSummary | undefined> {
+  async get(id: string, options?: SessionUserFilter): Promise<SessionSummary | undefined> {
     await this.flushActivity();
     const entry = (await this.ensureCatalog()).get(id);
-    return entry === undefined || (options?.ownerKey !== undefined && entry.ownerKey !== options.ownerKey) ? undefined : summaryFromCatalog(entry);
+    return entry === undefined || (options?.userId !== undefined && entry.userId !== options.userId) ? undefined : summaryFromCatalog(entry);
   }
 
   async list(filter?: ListSessionsFilter): Promise<readonly SessionSummary[]> {
     await this.flushActivity();
     const wanted = filter?.workDir !== undefined ? normalizeWorkDir(filter.workDir) : undefined;
-    const owner = filter?.ownerKey;
+    const userId = filter?.userId;
     const deleted = filter?.includeDeleted === true;
     return [...(await this.ensureCatalog()).values()]
       .filter((entry) =>
         (wanted === undefined || entry.workDir === wanted)
-        && (owner === undefined || entry.ownerKey === owner)
+        && (userId === undefined || entry.userId === userId)
         && (deleted || entry.deletedAt === undefined))
       .map(summaryFromCatalog)
       .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id));
@@ -401,12 +398,12 @@ export class DiskSessionRepository implements SessionRepository {
 
   async fork(sourceId: string, input?: ForkSessionInput): Promise<SessionHandle> {
     const source = (await this.ensureCatalog()).get(sourceId);
-    if (source === undefined || source.deletedAt !== undefined || (input?.sourceOwnerKey !== undefined && source.ownerKey !== input.sourceOwnerKey)) throw new SessionRepositoryNotFoundError(sourceId);
+    if (source === undefined || source.deletedAt !== undefined || (input?.sourceUserId !== undefined && source.userId !== input.sourceUserId)) throw new SessionRepositoryNotFoundError(sourceId);
 
     return this.createDisk({
       id: input?.id,
       workDir: source.workDir,
-      ownerKey: input?.ownerKey ?? source.ownerKey,
+      userId: input?.userId ?? source.userId,
       title: input?.title ?? source.title,
     }, source);
   }
@@ -414,11 +411,11 @@ export class DiskSessionRepository implements SessionRepository {
   async delete(id: string, options?: DeleteSessionOptions): Promise<void> {
     if (options?.lease) assertSessionLease(options.lease, id);
     const entry = (await this.ensureCatalog()).get(id);
-    if (entry === undefined || (options?.ownerKey !== undefined && entry.ownerKey !== options.ownerKey)) return;
+    if (entry === undefined || (options?.userId !== undefined && entry.userId !== options.userId)) return;
     if (options?.purge === true) {
       return withSessionWrite(entry.sessionDir, async marker => {
         const current = (await this.ensureCatalog()).get(id);
-        if (current?.sessionDir !== entry.sessionDir || current.createdAt !== entry.createdAt || current.ownerKey !== entry.ownerKey) return;
+        if (current?.sessionDir !== entry.sessionDir || current.createdAt !== entry.createdAt || current.userId !== entry.userId) return;
         const complete = await beginCatalogUpdate(entry.sessionDir, marker);
         await rm(entry.sessionDir, { recursive: true, force: true });
         await this.writeCatalog({ op: "delete", sessionId: id });
@@ -432,15 +429,15 @@ export class DiskSessionRepository implements SessionRepository {
     await this.markDiskMeta(entry, { deletedAt });
   }
 
-  async restore(id: string, options?: SessionOwnerFilter): Promise<void> {
+  async restore(id: string, options?: SessionUserFilter): Promise<void> {
     const entry = (await this.ensureCatalog()).get(id);
-    if (entry === undefined || (options?.ownerKey !== undefined && entry.ownerKey !== options.ownerKey) || entry.deletedAt === undefined) return;
+    if (entry === undefined || (options?.userId !== undefined && entry.userId !== options.userId) || entry.deletedAt === undefined) return;
     await this.markDiskMeta(entry, { deletedAt: undefined });
   }
 
-  async rename(id: string, title: string, options?: SessionOwnerFilter): Promise<void> {
+  async rename(id: string, title: string, options?: SessionUserFilter): Promise<void> {
     const entry = (await this.ensureCatalog()).get(id);
-    if (entry === undefined || (options?.ownerKey !== undefined && entry.ownerKey !== options.ownerKey)) return;
+    if (entry === undefined || (options?.userId !== undefined && entry.userId !== options.userId)) return;
     await this.markDiskMeta(entry, { title: title || undefined });
   }
 
@@ -584,7 +581,7 @@ function diskEntry(dir: string, raw: unknown, interrupt: unknown, usage: unknown
   if (!meta || meta.id !== basename(dir)) throw new Error("Missing or invalid metadata in " + join(dir, "state.json"));
   return {
     sessionId: meta.id, sessionDir: dir, workDir: normalizeWorkDir(meta.workDir),
-    ...(meta.ownerKey !== undefined && { ownerKey: meta.ownerKey }),
+    ...(meta.userId !== undefined && { userId: meta.userId }),
     ...(meta.title !== undefined && { title: meta.title }),
     ...(meta.deletedAt !== undefined && { deletedAt: meta.deletedAt }),
     createdAt: meta.createdAt, updatedAt: Math.max(at, meta.updatedAt),
@@ -597,7 +594,7 @@ function summaryFromCatalog(entry: DiskSessionCatalogEntry): SessionSummary {
   return {
     id: entry.sessionId,
     workDir: entry.workDir,
-    ...(entry.ownerKey !== undefined ? { ownerKey: entry.ownerKey } : {}),
+    ...(entry.userId !== undefined ? { userId: entry.userId } : {}),
     ...(entry.deletedAt !== undefined ? { deletedAt: entry.deletedAt } : {}),
     ...(entry.title !== undefined ? { title: entry.title } : {}),
     createdAt: entry.createdAt,
@@ -612,7 +609,7 @@ function asSessionMeta(value: unknown): SessionMeta | undefined {
   const meta = value as Partial<SessionMeta>;
   return typeof meta.id === "string"
     && typeof meta.workDir === "string"
-    && (meta.ownerKey === undefined || typeof meta.ownerKey === "string")
+    && (meta.userId === undefined || typeof meta.userId === "string")
     && (meta.deletedAt === undefined || typeof meta.deletedAt === "number")
     && typeof meta.createdAt === "number"
     && typeof meta.updatedAt === "number"

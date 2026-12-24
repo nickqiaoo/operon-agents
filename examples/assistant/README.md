@@ -29,7 +29,7 @@ before starting. To load a local file explicitly, run
 | --- | --- |
 | `PORT` | Defaults to 5271. |
 | `DATABASE_URL` | A PostgreSQL connection string. The default embedded PGlite runs the same schema and SQL. |
-| `ASSISTANT_TOKENS` | JSON object mapping stable account IDs to distinct bearer tokens, each at least 12 characters. The server derives ownership from the token. |
+| `ASSISTANT_TOKENS` | JSON object mapping stable user IDs to distinct bearer tokens, each at least 12 characters. The server derives the user ID from the token. |
 | `ASSISTANT_MODEL` and `ASSISTANT_MODEL_KEY` | Set both to use a registered provider/model and its key. The default scripted model runs locally. |
 
 **Use a dedicated PostgreSQL database or schema per service.** In particular,

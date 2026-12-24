@@ -20,7 +20,7 @@ const STDIO: McpServerConfig = McpServerConfigSchema.parse({ command: "npx", arg
 const HTTP: McpServerConfig = McpServerConfigSchema.parse({ transport: "http", url: "https://mcp.example.com/sse" });
 
 /** What the harness hands a capability factory for a session that sees `servers`. */
-function contextFor(servers: Record<string, McpServerConfig>, policy: SessionPolicy = {}): SessionCapabilityContext {
+function createCapabilityContext(servers: Record<string, McpServerConfig>, policy: SessionPolicy = {}): SessionCapabilityContext {
   return { sessionId: "s", workDir: "/tmp", config: { mcp: { servers } }, shared: {}, bindings: {}, policy };
 }
 
@@ -34,24 +34,24 @@ function thrownBy(fn: () => unknown): unknown {
 }
 
 function main(): void {
-  const refused = thrownBy(() => defaultCapabilities(contextFor({ local: STDIO }, { allowedMcpTransports: ["http"] })));
+  const refused = thrownBy(() => defaultCapabilities(createCapabilityContext({ local: STDIO }, { allowedMcpTransports: ["http"] })));
   check("a stdio server is refused while capabilities are assembled on an http-only host", refused instanceof McpTransportNotPermittedError);
 
   // Servers offered beside the session's configuration (a directory's, a plugin's) are held to it too.
-  const offered = { ...contextFor({}, { allowedMcpTransports: ["http"] }), config: {} };
+  const offered = { ...createCapabilityContext({}, { allowedMcpTransports: ["http"] }), config: {} };
   const beside = thrownBy(() => defaultCapabilities(offered, { workspaceMcp: { pool: undefined!, servers: { local: STDIO } } }));
   check("a stdio server the host offers is refused too", beside instanceof McpTransportNotPermittedError);
 
   check(
     "http servers assemble normally on an http-only host",
-    thrownBy(() => defaultCapabilities(contextFor({ remote: HTTP }, { allowedMcpTransports: ["http"] }))) === undefined,
+    thrownBy(() => defaultCapabilities(createCapabilityContext({ remote: HTTP }, { allowedMcpTransports: ["http"] }))) === undefined,
   );
   check(
     "strict isolation alone rules out stdio",
-    thrownBy(() => defaultCapabilities(contextFor({ local: STDIO }, { strictIsolation: true }))) instanceof McpTransportNotPermittedError,
+    thrownBy(() => defaultCapabilities(createCapabilityContext({ local: STDIO }, { strictIsolation: true }))) instanceof McpTransportNotPermittedError,
   );
   // A local host states nothing and keeps every transport, and the capability is actually built.
-  const local = defaultCapabilities(contextFor({ local: STDIO }));
+  const local = defaultCapabilities(createCapabilityContext({ local: STDIO }));
   check("a host that states nothing still runs stdio", local.some((c) => c.name === "mcp"));
 
   const passed = checks.filter(([, ok]) => ok).length;

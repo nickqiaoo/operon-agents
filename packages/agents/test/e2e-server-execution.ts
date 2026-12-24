@@ -15,7 +15,7 @@ for (const local of [false, true]) {
     const environment = new NullEnvironment();
     let executions = 0;
     Object.assign(environment.commands, { async start() { executions++; throw new Error("must not start"); } });
-    const s = await harness.sessions.for("alice").create({ bindings: { environment, tools: [bashTool, askUserQuestionTool] } });
+    const s = await harness.sessions.asUser("alice").create({ bindings: { environment, tools: [bashTool, askUserQuestionTool] } });
     const inspect = (context: Parameters<typeof offeredTools>[0]) => {
       const tools = offeredTools(context);
       for (const name of ["Agent", "Monitor", "Workflow"]) assert.equal(tools.some(t => t.name === name), local, name);
@@ -42,8 +42,8 @@ const scoped = await createServerHarness({
   extensions: [{ id: "business", session(api) { actions.set(api.sessionId, api.actions); } }],
 });
 try {
-  const a = await scoped.sessions.for("alice").create();
-  const b = await scoped.sessions.for("bob").create();
+  const a = await scoped.sessions.asUser("alice").create();
+  const b = await scoped.sessions.asUser("bob").create();
   const api = actions.get(a.id)!;
   assert.deepEqual((await api.listSessions()).map(row => row.id), [a.id]);
   await assert.rejects(api.resumeSession(b.id));

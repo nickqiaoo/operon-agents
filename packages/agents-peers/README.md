@@ -79,15 +79,15 @@ const harness = await createServerHarness({
     }),
   ],
 });
-const network = harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE).for(ownerKey);
+const network = harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE).asUser(userId);
 await network.reconcile();
 ```
 
-Supply the unscoped `SessionService` to the extension on every worker. Derive `ownerKey`
-from server authentication for host operations. Tools obtain the owner from the session.
+Supply the unscoped `SessionService` to the extension on every worker. Derive `userId`
+from server authentication for host operations. Tools obtain the user ID from the session.
 Managed supports root sessions only. Local subagents can also form teams.
 
-The host should run `reconcile()` at startup and periodically for each owner. The two
+The host should run `reconcile()` at startup and periodically for each user. The two
 tables `peer_teams` and `peer_members` persist team usage, membership and unfinished spawns.
 A spawn charges the first send while reserving the name and prompt, creates an empty session,
 binds it to the member and sends the first task using the member ID as the delivery key.
@@ -130,7 +130,7 @@ Previously accepted mail survives removal and disbanding.
 
 ## Pre-arranged teams
 
-Use a local handle or a Managed handle scoped to the authenticated owner. Only the host can
+Use a local handle or a Managed handle scoped to the authenticated user. Only the host can
 add existing sessions. A busy session rejects the join immediately. Try again when idle.
 After a successful join, `Hub` is available for the first incoming peer message.
 Session configuration and history stay intact.

@@ -46,7 +46,7 @@ export class ConfigStore {
     return this.resolvedLayers;
   }
 
-  pathFor(tier: ConfigTier): string {
+  getPath(tier: ConfigTier): string {
     return tier === "user" ? this.paths.user : tier === "project" ? this.paths.project : this.paths.local;
   }
 
@@ -56,7 +56,7 @@ export class ConfigStore {
    * `ConfigError` (without writing) if the patched file would be invalid.
    */
   async patch(patch: Partial<AgentFrameworkConfig>, tier: ConfigTier = "user"): Promise<AgentFrameworkConfig> {
-    const path = this.pathFor(tier);
+    const path = this.getPath(tier);
     const current = await this.readRaw(path);
     const next = stripUndefined(deepMerge(current, patch as Record<string, unknown>));
     try {

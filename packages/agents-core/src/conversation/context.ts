@@ -117,18 +117,18 @@ export class ConversationContext {
 
   /** Exact input occupancy of the last measured request. Categories are estimated separately. */
   observedInputTokens(model: ChatModel): number | undefined {
-    return this.usageFor(model)?.input;
+    return this.getModelUsage(model)?.input;
   }
 
   /** For the next compaction decision only: measured input + output, then newly added history.
    * History replacement/compaction invalidates this baseline instead of carrying old usage over. */
   projectedContextTokens(model: ChatModel): number | undefined {
-    const usage = this.usageFor(model);
+    const usage = this.getModelUsage(model);
     if (usage === undefined) return undefined;
     return usage.input + usage.output + Math.max(0, estimateTokensForMessages(this.messages) - usage.historyEstimate);
   }
 
-  private usageFor(model: ChatModel): typeof this.contextUsage {
+  private getModelUsage(model: ChatModel): typeof this.contextUsage {
     return this.contextUsage?.model === modelKeyOf(model)
       ? this.contextUsage
       : undefined;

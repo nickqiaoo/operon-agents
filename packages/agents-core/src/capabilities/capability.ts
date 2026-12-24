@@ -55,14 +55,14 @@ export interface SessionContext {
   /** Session-owned registrar once the background capability has opened. */
   readonly background?: BackgroundManager;
   /** Private state and audit namespace for a named contributor within this capability. */
-  readonly dataFor?: (owner: string) => Pick<SessionContext, "state" | "records" | "record">;
+  readonly getCapabilityData?: (owner: string) => Pick<SessionContext, "state" | "records" | "record">;
   readonly resumed?: boolean;
   readonly permissionMode?: () => string;
   readonly sessionId: string;
   /** The root environment. */
   readonly environment: Environment;
   /** Where news about work started at an address goes: the frame there, else whoever took over. */
-  readonly inboxFor?: (address: string) => { readonly address: string; readonly steer: SteerBus };
+  readonly getInbox?: (address: string) => { readonly address: string; readonly steer: SteerBus };
   /** Every named environment of the session (root first); one entry in the usual case. */
   readonly environments?: EnvironmentTable;
   readonly store?: SessionStore;

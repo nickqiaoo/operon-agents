@@ -75,13 +75,13 @@ async function main(): Promise<void> {
       [projA]: { ws: { transport: "http", url: "http://ws.example" } },
       [projB]: { ws: { transport: "http", url: "http://wsb.example" } },
     };
-    const serversFor = (workDir: string) => dirServers[workDir === linkA ? projA : workDir] ?? {};
+    const getServers = (workDir: string) => dirServers[workDir === linkA ? projA : workDir] ?? {};
     let poolClosed = 0;
     const harness = createHarness({
     ...faux.harnessModel(),
     infrastructure: () => ({ close: async () => { poolClosed += 1; await pool.close(); } }),
     sessionCapabilities: (ctx) =>
-        defaultCapabilities(ctx, { workspaceMcp: { pool, servers: serversFor(ctx.workDir) } }),
+        defaultCapabilities(ctx, { workspaceMcp: { pool, servers: getServers(ctx.workDir) } }),
     config: { workDir: projA, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
 

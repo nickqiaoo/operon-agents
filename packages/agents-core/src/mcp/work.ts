@@ -9,7 +9,7 @@ import type { ToolRunContext } from "../tool/types.ts";
 import { followTask, pollInterval } from "./follow-task.ts";
 import { mcpResultToContent } from "./output.ts";
 
-export type McpWorkSpec = Pick<McpTaskInfo, "ownerKey" | "serverName" | "serverFingerprint" | "toolName" | "remoteTaskId" |
+export type McpWorkSpec = Pick<McpTaskInfo, "userId" | "serverName" | "serverFingerprint" | "toolName" | "remoteTaskId" |
   "remoteStatus" | "pollIntervalMs" | "expiresAt" | "subscription" | "toolCallId" | "parentAddress">;
 
 function remoteFields(handle: McpTaskHandle) {

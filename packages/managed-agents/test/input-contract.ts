@@ -8,7 +8,7 @@ import type { SessionWork } from "../src/server/work.ts";
 
 /** Run against independent API instances backed by the same storage. */
 export async function checkInputContract(work: SessionWork, metadataStore: ManagedSessionStore, peer: SessionWork) {
-  const api = (work: SessionWork) => new SessionService({ work, metadataStore }).for("contract");
+  const api = (work: SessionWork) => new SessionService({ work, metadataStore }).asUser("contract");
   const a = api(work), b = api(peer);
   const create = () => a.create({ agent: "test", environment_id: "test" });
   const { id } = await create();
@@ -102,7 +102,7 @@ export async function checkInputContract(work: SessionWork, metadataStore: Manag
   assert(t && retry);
   assert.equal(t.id, retry.id);
   assert.equal((await peer.reportState(t.id))?.to, main.id);
-  const foreign = new SessionService({ work, metadataStore }).for("foreign");
+  const foreign = new SessionService({ work, metadataStore }).asUser("foreign");
   await assert.rejects(foreign.create(scoped, { reportTo: main.id }));
   await assert.rejects(foreign.delegate(t.id, { text: "forged", operationId: "1" }));
   await assert.rejects(foreign.latestReport(t.id));

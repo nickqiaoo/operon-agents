@@ -94,7 +94,7 @@ export function isValidPersistedTask(value: unknown): value is PersistedTask {
     if (typeof o.sessionId !== "string" || !o.sessionId) return false;
     if (o.pollIntervalMs !== undefined && (typeof o.pollIntervalMs !== "number" || !Number.isFinite(o.pollIntervalMs))) return false;
     if (typeof o.serverName !== "string" || typeof o.serverFingerprint !== "string" || typeof o.toolName !== "string") return false;
-    if (o.ownerKey !== undefined && typeof o.ownerKey !== "string") return false;
+    if (o.userId !== undefined && typeof o.userId !== "string") return false;
     if (o.remoteTaskId !== undefined && typeof o.remoteTaskId !== "string") return false;
     if (o.result !== undefined && typeof o.result !== "string") return false;
     const ref = o.outputRef as TaskOutputRef | undefined;

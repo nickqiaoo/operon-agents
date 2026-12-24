@@ -11,28 +11,28 @@ export class Threads {
   constructor(readonly account: Account, readonly project: string) {}
 
   list() {
-    return this.account.rows<Thread>("SELECT * FROM project_threads WHERE owner=$1 AND project=$2 ORDER BY created_at", this.project);
+    return this.account.rows<Thread>("SELECT * FROM project_threads WHERE user_id=$1 AND project=$2 ORDER BY created_at", this.project);
   }
 
   async get(id: string) {
-    return found((await this.account.rows<Thread>("SELECT * FROM project_threads WHERE owner=$1 AND project=$2 AND id=$3", this.project, id))[0]);
+    return found((await this.account.rows<Thread>("SELECT * FROM project_threads WHERE user_id=$1 AND project=$2 AND id=$3", this.project, id))[0]);
   }
 
   async start(input: Start, key: string, byUser = false) {
     // Charge only the request that reserves the thread. The thread ID also
     // identifies its first message across retries and service restarts.
     const [reserved] = await this.account.rows<Thread>(`WITH active AS (
-      SELECT consecutive FROM projects WHERE owner=$1 AND id=$2 AND status='active' FOR UPDATE
+      SELECT consecutive FROM projects WHERE user_id=$1 AND id=$2 AND status='active' FOR UPDATE
     ), reserved AS (
-      INSERT INTO project_threads(owner,project,id,start_key,first_prompt,title,by_user)
+      INSERT INTO project_threads(user_id,project,id,start_key,first_prompt,title,by_user)
       SELECT $1,$2,$3,$4,$5,$6,$7 FROM active WHERE $7 OR consecutive < $8
-      ON CONFLICT (owner,project,start_key) DO NOTHING RETURNING *
+      ON CONFLICT (user_id,project,start_key) DO NOTHING RETURNING *
     ) UPDATE projects SET consecutive=CASE WHEN $7 THEN 0 ELSE consecutive+1 END
-      FROM reserved WHERE projects.owner=$1 AND projects.id=$2 RETURNING reserved.*`,
+      FROM reserved WHERE projects.user_id=$1 AND projects.id=$2 RETURNING reserved.*`,
       this.project, randomUUID(), key, input.prompt, input.title, byUser, DELEGATION_LIMIT);
     const project = await this.account.project(this.project, true);
     const thread = reserved ?? (await this.account.rows<Thread>(`SELECT * FROM project_threads
-      WHERE owner=$1 AND project=$2 AND start_key=$3`, this.project, key))[0];
+      WHERE user_id=$1 AND project=$2 AND start_key=$3`, this.project, key))[0];
     if (!thread) throw new ManagedConflictError(limitMessage);
     return this.launch(project, thread);
   }
@@ -43,7 +43,7 @@ export class Threads {
         agent: "project-thread", environment_id: "project", title: thread.title,
       }, { reportTo: project.main_id, operationId: "project:" + thread.id });
       thread = found((await this.account.rows<Thread>(`UPDATE project_threads SET session_id=COALESCE(session_id,$4)
-        WHERE owner=$1 AND project=$2 AND id=$3 RETURNING *`, this.project, thread.id, candidate.id))[0]);
+        WHERE user_id=$1 AND project=$2 AND id=$3 RETURNING *`, this.project, thread.id, candidate.id))[0]);
     }
     return thread;
   }
@@ -58,7 +58,7 @@ export class Threads {
             operationId: thread.id, text: thread.first_prompt, mode: "follow_up",
           })).messageId;
       await this.account.rows(`UPDATE project_threads SET first_message_id=$4
-        WHERE owner=$1 AND project=$2 AND id=$3`, this.project, thread.id, messageId);
+        WHERE user_id=$1 AND project=$2 AND id=$3`, this.project, thread.id, messageId);
       this.account.updates.emit(this.project);
     }
     return { thread_id: thread.id, messageId };
@@ -74,7 +74,7 @@ export class Threads {
   async send(id: string, text: string, key: string, mode: MessageMode = "follow_up") {
     const session = this.ready(await this.get(id));
     const [charged] = await this.account.rows(`UPDATE projects SET consecutive=consecutive+1
-      WHERE owner=$1 AND id=$2 AND status='active' AND consecutive < $3 RETURNING id`, this.project, DELEGATION_LIMIT);
+      WHERE user_id=$1 AND id=$2 AND status='active' AND consecutive < $3 RETURNING id`, this.project, DELEGATION_LIMIT);
     if (!charged) {
       await this.account.project(this.project, true);
       throw new ManagedConflictError(limitMessage);
@@ -92,7 +92,7 @@ export class Threads {
   async chat(threadId: string | null, text: string, key: string, mode?: MessageMode) {
     const project = await this.account.project(this.project, true);
     const session = threadId ? this.ready(await this.get(threadId)) : project.main_id;
-    await this.account.rows("UPDATE projects SET consecutive=0 WHERE owner=$1 AND id=$2", this.project);
+    await this.account.rows("UPDATE projects SET consecutive=0 WHERE user_id=$1 AND id=$2", this.project);
     const messageId = await this.prompt(session, text, key, mode);
     this.account.updates.emit(this.project);
     return { messageId };
@@ -107,7 +107,7 @@ export class Threads {
   }
 
   async archive() {
-    await this.account.rows("UPDATE projects SET status='archiving' WHERE owner=$1 AND id=$2 AND status='active'", this.project);
+    await this.account.rows("UPDATE projects SET status='archiving' WHERE user_id=$1 AND id=$2 AND status='active'", this.project);
     this.account.updates.emit(this.project);
     const project = await this.account.project(this.project);
     if (project.status === "archived") return;
@@ -115,7 +115,7 @@ export class Threads {
     const threads = await Promise.all((await this.list()).map(t => this.bind(project, t)));
     await this.account.sessions.archive(project.main_id, { discardPending: true });
     await Promise.all(threads.map(t => this.account.sessions.archive(t.session_id!, { discardPending: true })));
-    await this.account.rows("UPDATE projects SET status='archived' WHERE owner=$1 AND id=$2", this.project);
+    await this.account.rows("UPDATE projects SET status='archived' WHERE user_id=$1 AND id=$2", this.project);
     this.account.updates.emit(this.project);
   }
 }

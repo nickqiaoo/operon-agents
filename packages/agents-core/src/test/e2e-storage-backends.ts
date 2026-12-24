@@ -51,17 +51,17 @@ function firstImageData(recs: readonly AgentRecord[]): string | undefined {
 
 async function fencedWrites(name: string, storage: SessionStorage) {
   const id = "session_fenced";
-  const ownerKey = "alice";
+  const userId = "alice";
   // Simulate a partition. The stale process has not seen the abort signal yet.
   const lease = (fence: number) => ({ sessionId: id, fence, signal: new AbortController().signal,
     renew: async () => true, release: async () => {} });
-  const stale = await storage.create({ id, ownerKey, lease: lease(1), workDir: "/work", title: "one" });
+  const stale = await storage.create({ id, userId, lease: lease(1), workDir: "/work", title: "one" });
   await stale.store.appendRecord(msg("one"));
   await stale.store.putState("interrupt", { value: "old" });
-  assert.equal(await storage.open(id, { lease: lease(3), ownerKey: "eve" }), undefined);
-  const current = await storage.open(id, { lease: lease(2), ownerKey });
+  assert.equal(await storage.open(id, { lease: lease(3), userId: "eve" }), undefined);
+  const current = await storage.open(id, { lease: lease(2), userId });
   assert(current);
-  assert.equal(current.metadata?.ownerKey, ownerKey);
+  assert.equal(current.metadata?.userId, userId);
   assert.equal(current.metadata?.title, "one");
   await current.store.appendRecord(msg("two"));
   await current.store.putState("meta", { title: "new" });
@@ -74,16 +74,16 @@ async function fencedWrites(name: string, storage: SessionStorage) {
     () => stale.store.putSessionSettings!({ "session:model": "stale" }),
     () => stale.store.deleteState("session:model"),
     () => stale.store.rewrite!("main"),
-    () => storage.open(id, { ownerKey, lease: lease(1) }),
+    () => storage.open(id, { userId, lease: lease(1) }),
   ]) await assert.rejects(op, /superseded/);
-  await storage.delete(id, { ownerKey, lease: lease(1), purge: true });
+  await storage.delete(id, { userId, lease: lease(1), purge: true });
   assert.equal((await storage.get(id))?.title, "new");
   assert.equal(await current.store.getState("session:model"), "new");
   assert.equal(await current.store.getState("interrupt"), null);
   assert.equal(texts(await records(current.store)), "one,two");
-  await storage.delete(id, { ownerKey, lease: lease(3) });
+  await storage.delete(id, { userId, lease: lease(3) });
   await assert.rejects(current.store.appendRecord(msg("closed")), /superseded/);
-  await storage.delete(id, { ownerKey, lease: lease(4), purge: true });
+  await storage.delete(id, { userId, lease: lease(4), purge: true });
   assert.equal(await storage.get(id), undefined);
   check(name + ": atomic fencing after takeover, delete and purge", true);
 }
@@ -124,6 +124,15 @@ async function runBackend(name: string, storage: SessionStorage, tracksActivity 
   check(`${name}: reopened sees persisted log`, texts(await records(reopened!.store)) === "a1,a2,a3");
   const direct = await storage.get(a.id);
   check(`${name}: get returns one catalog summary`, direct?.id === a.id && direct.title === "first");
+  const alice = { userId: "alice" };
+  check(`${name}: a session without a user ID is invisible to a scoped caller`,
+    !(await storage.open(a.id, alice)) && !(await storage.get(a.id, alice))
+      && !(await storage.list(alice)).some(row => row.id === a.id));
+  await storage.rename(a.id, "blocked", alice);
+  await storage.delete(a.id, alice);
+  check(`${name}: scoped writes cannot change a session without a user ID`,
+    (await storage.open(a.id)) !== undefined && (await storage.get(a.id))?.title === "first");
+  await assert.rejects(storage.fork(a.id, { sourceUserId: "alice" }), SessionRepositoryNotFoundError);
 
   await storage.create({ workDir: "/other", title: "second" });
   const here = await storage.list({ workDir: "/proj" });
@@ -159,25 +168,25 @@ async function runBackend(name: string, storage: SessionStorage, tracksActivity 
   check(`${name}: open unknown id → undefined`, (await storage.open("does-not-exist")) === undefined);
   check(`${name}: get unknown id → undefined`, (await storage.get("does-not-exist")) === undefined);
 
-  const owner = { ownerKey: "a" };
-  const foreign = { ownerKey: "b" };
-  const { id } = await storage.create({ ...owner, title: "mine", workDir: "/private" });
-  check(`${name}: owner-only open and lookup`, !(await storage.open(id, foreign)) && !(await storage.get(id, foreign)));
+  const user = { userId: "a" };
+  const foreign = { userId: "b" };
+  const { id } = await storage.create({ ...user, title: "mine", workDir: "/private" });
+  check(`${name}: user-scoped open and lookup`, !(await storage.open(id, foreign)) && !(await storage.get(id, foreign)));
   await storage.rename(id, "wrong", foreign);
   await storage.delete(id, { ...foreign, purge: true });
-  check(`${name}: foreign mutation ignored`, (await storage.get(id, owner))?.title === "mine");
-  const refused = await storage.fork(id, { sourceOwnerKey: "b" }).then(() => false, error => error instanceof SessionRepositoryNotFoundError);
+  check(`${name}: foreign mutation ignored`, (await storage.get(id, user))?.title === "mine");
+  const refused = await storage.fork(id, { sourceUserId: "b" }).then(() => false, error => error instanceof SessionRepositoryNotFoundError);
   check(`${name}: foreign fork denied`, refused);
-  const copy = await storage.fork(id, { sourceOwnerKey: "a" });
-  check(`${name}: fork keeps owner`, (await storage.get(copy.id, owner))?.ownerKey === "a");
-  await storage.rename(id, "new", owner);
-  await storage.delete(id, owner);
+  const copy = await storage.fork(id, { sourceUserId: "a" });
+  check(`${name}: fork keeps the user ID`, (await storage.get(copy.id, user))?.userId === "a");
+  await storage.rename(id, "new", user);
+  await storage.delete(id, user);
   await storage.restore(id, foreign);
-  check(`${name}: foreign restore ignored`, !(await storage.open(id, owner)));
-  await storage.restore(id, owner);
-  check(`${name}: owner can restore`, !!(await storage.open(id, owner)) && (await storage.get(id, owner))?.title === "new");
-  await storage.delete(id, { ...owner, purge: true });
-  check(`${name}: owner can purge`, !(await storage.get(id)));
+  check(`${name}: foreign restore ignored`, !(await storage.open(id, user)));
+  await storage.restore(id, user);
+  check(`${name}: user can restore`, !!(await storage.open(id, user)) && (await storage.get(id, user))?.title === "new");
+  await storage.delete(id, { ...user, purge: true });
+  check(`${name}: user can purge`, !(await storage.get(id)));
 
   await storage.close();
 }
@@ -235,7 +244,13 @@ async function runRedis(): Promise<void> {
     label = "redis(mock)";
   }
   try {
-    await runBackend(label, redisStorage({ client, keyPrefix }), true);
+    const storage = redisStorage({ client, keyPrefix });
+    // Older metadata hashes lack user_id entirely. A new unscoped row stores an empty string.
+    await client.hset(`${keyPrefix}:s:legacy:meta`, { id: "legacy", work_dir: "/proj", created_at: "1", updated_at: "1" });
+    const alice = { userId: "alice" };
+    check(`${label}: a missing user_id cannot match a scoped read`,
+      !!(await storage.get("legacy")) && !(await storage.get("legacy", alice)) && !(await storage.open("legacy", alice)));
+    await runBackend(label, storage, true);
   } finally {
     const left = await client.keys(`${keyPrefix}:*`);
     if (left.length > 0) await client.del(...left);

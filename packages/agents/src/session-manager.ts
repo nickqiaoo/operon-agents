@@ -13,24 +13,24 @@ import type {
 import type { HarnessSession } from "./harness-session.ts";
 import type { ExtensionSessionState } from "./extensions/types.ts";
 
-type Options<T, Owner> = Owner extends string ? Omit<T, "ownerKey"> : T;
+type Options<T, UserId> = UserId extends string ? Omit<T, "userId"> : T;
 
 interface SessionHost<C> {
   readonly signal: AbortSignal;
-  readonly requireOwnerKey?: boolean;
+  readonly requireUserId?: boolean;
   readonly workDir?: string;
   repository(): Promise<SessionRepository>;
   logger(): Logger;
   assemble(args: AssembleArgs<C>): Promise<HarnessSession<C>>;
 }
 
-/** The single lifecycle shared by the host, owner views and leased workers.
+/** The single lifecycle shared by the host, user views and leased workers.
  * Assembly constructs a handle; only this registry can publish or retire it. */
 export class SessionRegistry<C> {
   private readonly host: SessionHost<C>;
   private readonly live = new Map<string, HarnessSession<C>>();
   private readonly opening = new Map<string, {
-    readonly ownerKey?: string;
+    readonly userId?: string;
     readonly ready: Promise<HarnessSession<C>>;
     phase: "opening" | "committing" | "cancelled";
   }>();
@@ -45,15 +45,15 @@ export class SessionRegistry<C> {
   /** Also includes closing handles, for host barriers and teardown. */
   get active(): ReadonlyMap<string, HarnessSession<C>> { return this.live; }
 
-  get(id: string, ownerKey?: string): HarnessSession<C> | undefined {
+  get(id: string, userId?: string): HarnessSession<C> | undefined {
     const live = this.live.get(id);
-    if (this.host.signal.aborted || !live || (ownerKey !== undefined && live.ownerKey !== ownerKey)) return;
+    if (this.host.signal.aborted || !live || (userId !== undefined && live.userId !== userId)) return;
     if (!this.opening.has(id) && live.status.state !== "closed") return live;
   }
 
-  async summary(id: string, ownerKey?: string): Promise<SessionSummary | undefined> {
-    const row = await (await this.repository()).get(id, ownerKey === undefined ? {} : { ownerKey });
-    return ownerKey === undefined || row?.ownerKey === ownerKey ? row : undefined;
+  async summary(id: string, userId?: string): Promise<SessionSummary | undefined> {
+    const row = await (await this.repository()).get(id, userId === undefined ? {} : { userId });
+    return userId === undefined || row?.userId === userId ? row : undefined;
   }
 
   /** Observe a session without loading it or postponing its idle unload. */
@@ -65,39 +65,39 @@ export class SessionRegistry<C> {
   }
 
   /** Older custom repositories can ignore optional filters. Check the returned identity too. */
-  async checkOwner(id: string, ownerKey?: string): Promise<void> {
-    if (ownerKey !== undefined && !await this.summary(id, ownerKey)) throw new SessionRepositoryNotFoundError(id);
+  async checkUserAccess(id: string, userId?: string): Promise<void> {
+    if (userId !== undefined && !await this.summary(id, userId)) throw new SessionRepositoryNotFoundError(id);
   }
 
   /** `source` is the session an extension created this one from: it lends its directory and its
-   *  owner, and — because the new session runs for the same party — its execution boundary: a
+   *  user ID, and — because the new session runs for the same party — its execution boundary: a
    *  source on an environment of its own means this one must be given one too. */
   create(opts: CreateSessionOptions<C>, source?: SessionSource): Promise<HarnessSession<C>> {
     return withSessionBindings(this.host, opts, request => this.createBound(opts, source, request));
   }
 
-  private assertSessionOwner(ownerKey: string | undefined): void {
-    if (this.host.requireOwnerKey && (typeof ownerKey !== "string" || !ownerKey.trim())) {
-      throw new HarnessConfigError("This harness requires a non-empty ownerKey for every session");
+  private assertSessionUserId(userId: string | undefined): void {
+    if (this.host.requireUserId && (typeof userId !== "string" || !userId.trim())) {
+      throw new HarnessConfigError("This harness requires a non-empty userId for every session");
     }
   }
 
   private async createBound(opts: CreateSessionOptions<C>, source: SessionSource | undefined, request: OpenRequest<C>): Promise<HarnessSession<C>> {
-    const ownerKey = opts.ownerKey ?? source?.ownerKey;
-    this.assertSessionOwner(ownerKey);
+    const userId = opts.userId ?? source?.userId;
+    this.assertSessionUserId(userId);
     const id = opts.id ?? randomUUID();
-    return this.trackOpen(id, ownerKey, request, () => this.createRecord(id, ownerKey, opts, request, source));
+    return this.trackOpen(id, userId, request, () => this.createRecord(id, userId, opts, request, source));
   }
 
-  private async createRecord(id: string, ownerKey: string | undefined, opts: CreateSessionOptions<C>,
+  private async createRecord(id: string, userId: string | undefined, opts: CreateSessionOptions<C>,
     request: OpenRequest<C>, source?: SessionSource, lease?: SessionLease): Promise<HarnessSession<C>> {
     const workDir = opts.workDir ?? source?.workDir ?? this.host.workDir ?? process.cwd();
     const repository = await this.repository();
     if (lease) assertSessionLease(lease, id);
-    const handle = await repository.create({ id, workDir, ownerKey, title: opts.title, ...(lease && { lease }) });
+    const handle = await repository.create({ id, workDir, userId, title: opts.title, ...(lease && { lease }) });
     return this.assembleNew(repository, {
       operation: "create", id, workDir: handle.workDir, store: handle.store, request, source,
-      ownerKey, title: opts.title, lease,
+      userId, title: opts.title, lease,
     });
   }
 
@@ -115,10 +115,10 @@ export class SessionRegistry<C> {
     try {
       return await this.assemble(args);
     } catch (error) {
-      const { id, lease, ownerKey } = args;
+      const { id, lease, userId } = args;
       try {
         if (lease) assertSessionLease(lease, id);
-        await repository.delete(id, { purge: true, ...(lease && { lease, ownerKey }) });
+        await repository.delete(id, { purge: true, ...(lease && { lease, userId }) });
       } catch (deleteError) {
         this.host.logger().log("warn", "removing the record of a session whose open failed also failed", { sessionId: id, error: String(deleteError) });
       }
@@ -134,39 +134,39 @@ export class SessionRegistry<C> {
     Promise<{ session: HarnessSession<C>; restored: boolean }> {
     const { createIfMissing, ...opts } = options;
     const { sessionId: id } = lease;
-    const { ownerKey } = opts;
+    const { userId } = opts;
     let restored = true;
     const session = await withSessionBindings(this.host, opts, request => {
-      this.assertSessionOwner(ownerKey);
-      return this.trackOpen(id, ownerKey, request, async () => {
+      this.assertSessionUserId(userId);
+      return this.trackOpen(id, userId, request, async () => {
         const repository = await this.repository();
         assertSessionLease(lease, id);
-        const handle = await repository.open(id, { ownerKey, lease });
-        if (handle) return this.restoreRecord(repository, handle, ownerKey, request, lease);
+        const handle = await repository.open(id, { userId, lease });
+        if (handle) return this.restoreRecord(repository, handle, userId, request, lease);
         if (!createIfMissing) throw new SessionRepositoryNotFoundError(id);
         restored = false;
-        return this.createRecord(id, ownerKey, opts, request, undefined, lease);
+        return this.createRecord(id, userId, opts, request, undefined, lease);
       });
     });
     return { session, restored };
   }
 
-  private async restoreRecord(repository: SessionRepository, handle: SessionHandle, ownerKey: string | undefined,
+  private async restoreRecord(repository: SessionRepository, handle: SessionHandle, userId: string | undefined,
     request: OpenRequest<C>, lease?: SessionLease): Promise<HarnessSession<C>> {
     const { id } = handle;
-    const meta = handle.metadata ?? await repository.get(id, ownerKey === undefined ? undefined : { ownerKey });
-    if (!meta || ((lease || ownerKey !== undefined) && meta.ownerKey !== ownerKey)) throw new SessionRepositoryNotFoundError(id);
-    this.assertSessionOwner(meta.ownerKey);
+    const meta = handle.metadata ?? await repository.get(id, userId === undefined ? undefined : { userId });
+    if (!meta || ((lease || userId !== undefined) && meta.userId !== userId)) throw new SessionRepositoryNotFoundError(id);
+    this.assertSessionUserId(meta.userId);
     return this.assemble({
       operation: "restore", id, workDir: handle.workDir, store: handle.store, request,
-      ownerKey: meta.ownerKey, title: meta.title, lease,
+      userId: meta.userId, title: meta.title, lease,
     });
   }
 
   /** Reserve the id before the first await. Close can cancel up to the commit
    * boundary in publish(), and joins the same promise through rollback. */
   private trackOpen(
-    id: string, ownerKey: string | undefined, request: OpenRequest<C>, open: () => Promise<HarnessSession<C>>,
+    id: string, userId: string | undefined, request: OpenRequest<C>, open: () => Promise<HarnessSession<C>>,
   ): Promise<HarnessSession<C>> {
     if (this.deleting.has(id)) throw new SessionClosedError(id);
     if (this.opening.has(id)) throw new SessionAlreadyLoadingError(id);
@@ -185,62 +185,62 @@ export class SessionRegistry<C> {
         this.opening.delete(id);
       }
     });
-    this.opening.set(id, { ready: promise, ownerKey, phase: "opening" });
+    this.opening.set(id, { ready: promise, userId, phase: "opening" });
     return promise;
   }
 
-  resume(id: string, opts?: ResumeSessionOptions<C>, ownerKey?: string): Promise<HarnessSession<C>> {
+  resume(id: string, opts?: ResumeSessionOptions<C>, userId?: string): Promise<HarnessSession<C>> {
     const exclusive = opts?.replaceConfig !== undefined || opts?.bindings !== undefined;
-    return withSessionBindings(this.host, opts, request => this.resumeBound(id, exclusive, request, ownerKey), true);
+    return withSessionBindings(this.host, opts, request => this.resumeBound(id, exclusive, request, userId), true);
   }
 
-  private async resumeBound(id: string, hasOptions: boolean, request: OpenRequest<C>, ownerKey?: string): Promise<HarnessSession<C>> {
+  private async resumeBound(id: string, hasOptions: boolean, request: OpenRequest<C>, userId?: string): Promise<HarnessSession<C>> {
     if (this.host.signal.aborted) throw new HarnessClosedError();
     const inflight = this.opening.get(id);
     if (this.deleting.has(id)) throw new SessionClosedError(id);
-    if (inflight && ownerKey !== undefined && inflight.ownerKey !== ownerKey) {
+    if (inflight && userId !== undefined && inflight.userId !== userId) {
       // A foreign caller might have requested this cold id first. Its failed authorization
-      // must neither occupy the id for its owner nor expose its construction error.
-      if (!await this.summary(id, ownerKey)) throw new SessionRepositoryNotFoundError(id);
-      if (inflight.ownerKey !== undefined) {
+      // must neither occupy the id for its user nor expose its construction error.
+      if (!await this.summary(id, userId)) throw new SessionRepositoryNotFoundError(id);
+      if (inflight.userId !== undefined) {
         await inflight.ready.catch(() => undefined);
-        return this.resumeBound(id, hasOptions, request, ownerKey);
+        return this.resumeBound(id, hasOptions, request, userId);
       }
     }
     if (inflight && hasOptions) throw new SessionAlreadyLoadingError(id);
     const loaded = inflight ? await inflight.ready : this.get(id);
     if (loaded !== undefined) {
-      if (ownerKey !== undefined && loaded.ownerKey !== ownerKey) throw new SessionRepositoryNotFoundError(id);
+      if (userId !== undefined && loaded.userId !== userId) throw new SessionRepositoryNotFoundError(id);
       if (hasOptions) throw new SessionAlreadyLoadedError(id);
       loaded.noteActivity();
       return loaded;
     }
-    return this.trackOpen(id, ownerKey, request, async () => {
+    return this.trackOpen(id, userId, request, async () => {
       const repository = await this.repository();
-      const filter = ownerKey === undefined ? undefined : { ownerKey };
+      const filter = userId === undefined ? undefined : { userId };
       const handle = await repository.open(id, filter);
       if (!handle) throw new SessionRepositoryNotFoundError(id);
-      return this.restoreRecord(repository, handle, ownerKey, request);
+      return this.restoreRecord(repository, handle, userId, request);
     });
   }
 
-  fork(sourceId: string, opts: ForkSessionOptions<C>, sourceOwnerKey?: string): Promise<HarnessSession<C>> {
-    return withSessionBindings(this.host, opts, request => this.forkBound(sourceId, opts, request, sourceOwnerKey));
+  fork(sourceId: string, opts: ForkSessionOptions<C>, sourceUserId?: string): Promise<HarnessSession<C>> {
+    return withSessionBindings(this.host, opts, request => this.forkBound(sourceId, opts, request, sourceUserId));
   }
 
-  private async forkBound(sourceId: string, opts: ForkSessionOptions<C>, request: OpenRequest<C>, sourceOwnerKey?: string): Promise<HarnessSession<C>> {
+  private async forkBound(sourceId: string, opts: ForkSessionOptions<C>, request: OpenRequest<C>, sourceUserId?: string): Promise<HarnessSession<C>> {
     const id = opts.id ?? randomUUID();
-    return this.trackOpen(id, opts.ownerKey, request, async () => {
+    return this.trackOpen(id, opts.userId, request, async () => {
       const repository = await this.repository();
-      const origin = await repository.get(sourceId, { ownerKey: sourceOwnerKey });
-      if (!origin || (sourceOwnerKey !== undefined && origin.ownerKey !== sourceOwnerKey)) throw new SessionRepositoryNotFoundError(sourceId);
-      const ownerKey = opts.ownerKey ?? origin.ownerKey;
-      this.assertSessionOwner(ownerKey);
-      const handle = await repository.fork(sourceId, { id, sourceOwnerKey, ownerKey: opts.ownerKey, title: opts.title });
+      const origin = await repository.get(sourceId, { userId: sourceUserId });
+      if (!origin || (sourceUserId !== undefined && origin.userId !== sourceUserId)) throw new SessionRepositoryNotFoundError(sourceId);
+      const userId = opts.userId ?? origin.userId;
+      this.assertSessionUserId(userId);
+      const handle = await repository.fork(sourceId, { id, sourceUserId, userId: opts.userId, title: opts.title });
       return this.assembleNew(repository, {
         operation: "fork", id: handle.id, workDir: handle.workDir, store: handle.store, request,
-        source: { id: sourceId, workDir: origin.workDir, ownerKey: origin.ownerKey, requires: [] },
-        ownerKey, title: opts.title ?? origin.title,
+        source: { id: sourceId, workDir: origin.workDir, userId: origin.userId, requires: [] },
+        userId, title: opts.title ?? origin.title,
       });
     });
   }
@@ -294,37 +294,37 @@ export class SessionRegistry<C> {
   }
 
   /** Release the instance, including an open in progress. History stays intact. */
-  async close(id: string, ownerKey?: string): Promise<void> {
+  async close(id: string, userId?: string): Promise<void> {
     const pending = this.opening.get(id);
     if (pending) {
-      if (ownerKey === undefined || pending.ownerKey === ownerKey) {
+      if (userId === undefined || pending.userId === userId) {
         if (pending.phase === "opening") pending.phase = "cancelled";
         const built = await pending.ready.catch(() => undefined);
         await built?.close();
       } else {
-        // A host open may not know its owner until the repository lookup completes.
-        await this.checkOwner(id, ownerKey);
+        // A host open may not know its user ID until the repository lookup completes.
+        await this.checkUserAccess(id, userId);
         const built = await pending.ready.catch(() => undefined);
-        if (built?.ownerKey === ownerKey) await built.close();
+        if (built?.userId === userId) await built.close();
       }
       return;
     }
     const live = this.live.get(id);
-    if (ownerKey !== undefined && live?.ownerKey !== ownerKey) {
-      await this.checkOwner(id, ownerKey);
+    if (userId !== undefined && live?.userId !== userId) {
+      await this.checkUserAccess(id, userId);
       return;
     }
     await live?.close();
   }
 
   async delete(id: string, options: DeleteSessionOptions): Promise<void> {
-    const { ownerKey } = options;
-    await this.checkOwner(id, ownerKey);
+    const { userId } = options;
+    await this.checkUserAccess(id, userId);
     // No wake (including a cron fire) can recreate the live instance between close and delete.
     if (this.deleting.has(id)) throw new SessionClosedError(id);
     this.deleting.add(id);
     try {
-      await this.close(id, ownerKey);
+      await this.close(id, userId);
       await (await this.repository()).delete(id, options);
       for (const listener of this.deleted) await listener(id);
     } finally { this.deleting.delete(id); }
@@ -346,15 +346,15 @@ export class SessionRegistry<C> {
 }
 
 /** A request's view over the same live instances. Acquiring a view holds no resources. */
-export class SessionAccess<C = unknown, Owner extends string | undefined = string> {
+export class SessionAccess<C = unknown, UserId extends string | undefined = string> {
   readonly #registry: SessionRegistry<C>;
-  readonly #owner: Owner;
-  constructor(registry: SessionRegistry<C>, ownerKey: Owner) {
+  readonly #userId: UserId;
+  constructor(registry: SessionRegistry<C>, userId: UserId) {
     this.#registry = registry;
-    this.#owner = ownerKey;
+    this.#userId = userId;
   }
 
-  get ownerKey(): Owner { return this.#owner; }
+  get userId(): UserId { return this.#userId; }
 
   /** Snapshot of the same fully open instances visible through get(). */
   get loaded(): ReadonlyMap<string, HarnessSession<C>> {
@@ -367,10 +367,10 @@ export class SessionAccess<C = unknown, Owner extends string | undefined = strin
   }
 
   private bind<T>(options: T): T {
-    return this.#owner === undefined ? options : { ...options, ownerKey: this.#owner };
+    return this.#userId === undefined ? options : { ...options, userId: this.#userId };
   }
 
-  create(options?: Options<CreateSessionOptions<C>, Owner>): Promise<HarnessSession<C>>;
+  create(options?: Options<CreateSessionOptions<C>, UserId>): Promise<HarnessSession<C>>;
   create(options: CreateSessionOptions<C> = {}): Promise<HarnessSession<C>> {
     return this.#registry.create(this.bind(options));
   }
@@ -379,27 +379,27 @@ export class SessionAccess<C = unknown, Owner extends string | undefined = strin
    * Supplying bindings or replaceConfig requires an unloaded instance. Empty options attach
    * too. Use replaceConfig only to replace the saved setup. */
   resume(id: string, options?: ResumeSessionOptions<C>): Promise<HarnessSession<C>> {
-    return this.#registry.resume(id, options, this.#owner);
+    return this.#registry.resume(id, options, this.#userId);
   }
 
   /** Copy history and saved configuration. Live dependencies are resolved again. */
-  fork(id: string, options?: Options<ForkSessionOptions<C>, Owner>): Promise<HarnessSession<C>>;
+  fork(id: string, options?: Options<ForkSessionOptions<C>, UserId>): Promise<HarnessSession<C>>;
   fork(id: string, options: ForkSessionOptions<C> = {}): Promise<HarnessSession<C>> {
-    return this.#registry.fork(id, this.bind(options), this.#owner);
+    return this.#registry.fork(id, this.bind(options), this.#userId);
   }
 
   /** A lookup never brings a parked session back to life. */
   get(id: string): HarnessSession<C> | undefined {
-    return this.#registry.get(id, this.#owner);
+    return this.#registry.get(id, this.#userId);
   }
 
-  async list(filter: Options<ListSessionsFilter, Owner> = {} as Options<ListSessionsFilter, Owner>): Promise<readonly SessionSummary[]> {
+  async list(filter: Options<ListSessionsFilter, UserId> = {} as Options<ListSessionsFilter, UserId>): Promise<readonly SessionSummary[]> {
     const rows = await (await this.#registry.repository()).list(this.bind(filter));
-    return this.#owner === undefined ? rows : rows.filter(row => row.ownerKey === this.#owner);
+    return this.#userId === undefined ? rows : rows.filter(row => row.userId === this.#userId);
   }
 
   summary(id: string): Promise<SessionSummary | undefined> {
-    return this.#registry.summary(id, this.#owner);
+    return this.#registry.summary(id, this.#userId);
   }
 
   /** Read a durable transcript page without reopening the session. Flush a live
@@ -412,8 +412,8 @@ export class SessionAccess<C = unknown, Owner extends string | undefined = strin
     }
     const handle = await (await this.#registry.repository()).open(id, this.bind({}));
     if (!handle) throw new SessionRepositoryNotFoundError(id);
-    if (!handle.metadata) await this.#registry.checkOwner(id, this.#owner);
-    else if (this.#owner !== undefined && handle.metadata.ownerKey !== this.#owner) throw new SessionRepositoryNotFoundError(id);
+    if (!handle.metadata) await this.#registry.checkUserAccess(id, this.#userId);
+    else if (this.#userId !== undefined && handle.metadata.userId !== this.#userId) throw new SessionRepositoryNotFoundError(id);
     return readTranscriptPage(handle.store, options);
   }
 
@@ -421,32 +421,32 @@ export class SessionAccess<C = unknown, Owner extends string | undefined = strin
    * open, or return a cleanup callback. Attaching to a live instance skips this. */
   onOpened(listener: SessionOpenedListener<C>): () => void {
     return this.#registry.onOpened((session, info) => {
-      if (this.#owner === undefined || session.ownerKey === this.#owner) return listener(session, info);
+      if (this.#userId === undefined || session.userId === this.#userId) return listener(session, info);
     });
   }
 
   /** Release the instance, including an open in progress. History stays intact. */
   close(id: string): Promise<void> {
-    return this.#registry.close(id, this.#owner);
+    return this.#registry.close(id, this.#userId);
   }
 
   /** Close and soft-delete. Only an explicit purge removes the stored record. */
-  delete(id: string, options: Options<DeleteSessionOptions, Owner> = {} as Options<DeleteSessionOptions, Owner>): Promise<void> {
+  delete(id: string, options: Options<DeleteSessionOptions, UserId> = {} as Options<DeleteSessionOptions, UserId>): Promise<void> {
     return this.#registry.delete(id, this.bind(options));
   }
 
   async restore(id: string): Promise<void> {
-    await this.#registry.checkOwner(id, this.#owner);
+    await this.#registry.checkUserAccess(id, this.#userId);
     await (await this.#registry.repository()).restore(id, this.bind({}));
   }
 
   async rename(id: string, title: string): Promise<void> {
-    await this.#registry.checkOwner(id, this.#owner);
+    await this.#registry.checkUserAccess(id, this.#userId);
     await (await this.#registry.repository()).rename(id, title.trim(), this.bind({}));
   }
 }
 
-/** The unbound manager is for trusted host operations. Bind a verified key at request ingress. */
+/** The unbound manager is for trusted host operations. Bind a verified user ID at request ingress. */
 export class SessionManager<C = unknown> extends SessionAccess<C, undefined> {
   readonly #registry: SessionRegistry<C>;
   constructor(registry: SessionRegistry<C>) {
@@ -454,8 +454,8 @@ export class SessionManager<C = unknown> extends SessionAccess<C, undefined> {
     this.#registry = registry;
   }
 
-  for(ownerKey: string): SessionAccess<C> {
-    if (typeof ownerKey !== "string" || !ownerKey.trim()) throw new TypeError("Missing session ownerKey");
-    return new SessionAccess(this.#registry, ownerKey);
+  asUser(userId: string): SessionAccess<C> {
+    if (typeof userId !== "string" || !userId.trim()) throw new TypeError("Missing session userId");
+    return new SessionAccess(this.#registry, userId);
   }
 }

@@ -5,7 +5,7 @@ import { estimateTokens } from "../llm/tokens.ts";
 import type { Agent } from "./agent.ts";
 import { formatSystemPromptDate, renderInstructionFiles } from "./instruction-context.ts";
 import { digestOf, type PromptInputs, type PromptSnapshot, type SystemPromptState } from "./prompt-snapshot.ts";
-import { runCtxFor, withEnvironmentSection } from "./run-support.ts";
+import { createRunContext, withEnvironmentSection } from "./run-support.ts";
 import type { RunState } from "./runner.ts";
 
 export interface ActiveSystemPrompt {
@@ -47,7 +47,7 @@ export async function resolveSystemPrompt<TContext>(
     let used: PromptInputs = {};
     let frame: string | undefined;
     const text = await agent.resolveInstructions({
-      ...runCtxFor(state),
+      ...createRunContext(state),
       resolveSystemPromptContext: async (own) => {
         const live = await session.resolveSystemPromptContext(state.environment);
         const files = inputs?.files ?? live.instructionFiles.flatMap(({ path, text }) => {
@@ -150,7 +150,7 @@ function changedParts(context: ConversationContext, prompt: PromptInputs, now: P
     const text = current.get(key);
     const digest = text === undefined ? null : digestOf(text);
     if (digest === (shown.get(key) ?? null)) continue;
-    changed.push({ key, group, digest, note: noteFor(group, path, text, inPrompt.get(key)) });
+    changed.push({ key, group, digest, note: buildNote(group, path, text, inPrompt.get(key)) });
   }
   return changed;
 }
@@ -165,7 +165,7 @@ function partsOf(inputs: PromptInputs): Map<string, string> {
   return parts;
 }
 
-function noteFor(group: keyof PromptInputs, path: string | undefined, text: string | undefined, before: string | undefined): string {
+function buildNote(group: keyof PromptInputs, path: string | undefined, text: string | undefined, before: string | undefined): string {
   if (group === "date") return `Today's date is now ${text ?? "unknown"}.`;
   if (path !== undefined) return text === undefined ? `${path} is gone. Its instructions no longer apply.` : `Contents of ${path}:\n${text}`;
   // This text has no name in the prompt, so point at it by how it begins.

@@ -87,9 +87,9 @@ export class OTelTracingProcessor implements TracingProcessor {
     const traceRecord = this.activeTraces.get(span.traceId);
     const parent = span.parentId === null ? undefined : this.activeSpans.get(span.parentId);
     const parentContext = parent?.context ?? ROOT_CONTEXT;
-    const attributes = this.attributesFor(span, traceRecord, "start");
+    const attributes = this.buildAttributes(span, traceRecord, "start");
     const otelSpan = this.tracer.startSpan(
-      this.nameFor(span.data),
+      this.buildSpanName(span.data),
       {
         attributes,
         kind: SpanKind.INTERNAL,
@@ -107,8 +107,8 @@ export class OTelTracingProcessor implements TracingProcessor {
     const active = this.activeSpans.get(span.spanId);
     if (active === undefined) return;
     const traceRecord = this.activeTraces.get(span.traceId);
-    active.span.setAttributes(this.attributesFor(span, traceRecord, "end"));
-    active.span.updateName(this.nameFor(span.data));
+    active.span.setAttributes(this.buildAttributes(span, traceRecord, "end"));
+    active.span.updateName(this.buildSpanName(span.data));
     for (const event of span.events) {
       active.span.addEvent(event.name, event.data === undefined ? undefined : this.primitiveAttributes("", event.data), event.timestamp);
     }
@@ -145,7 +145,7 @@ export class OTelTracingProcessor implements TracingProcessor {
     }
   }
 
-  private attributesFor(span: Span, traceRecord: { name: string; groupId: string | null; metadata?: Record<string, unknown> } | undefined, phase: "start" | "end"): Attributes {
+  private buildAttributes(span: Span, traceRecord: { name: string; groupId: string | null; metadata?: Record<string, unknown> } | undefined, phase: "start" | "end"): Attributes {
     return {
       ...(this.includeFrameworkIds
         ? {
@@ -305,7 +305,7 @@ export class OTelTracingProcessor implements TracingProcessor {
     return attributes;
   }
 
-  private nameFor(data: Span["data"]): string {
+  private buildSpanName(data: Span["data"]): string {
     switch (data.type) {
       case "agent":
         return data.prompt === undefined ? `agent ${data.name}` : `agent ${data.name}: ${data.prompt}`;

@@ -128,7 +128,7 @@ process.env.OPERON_MANAGED_URL = `http://127.0.0.1:${address.port}/v1`;
 process.env.GITHUB_REPO = "acme/demo";
 const { client } = await import("../src/bridge.ts");
 const { onGitHubComment, onLinearSession, resolveRepo, sessionIdForLinear } = await import("../src/flows.ts");
-const { answersFor, renderPending } = await import("../src/answers.ts");
+const { buildAnswers, renderPending } = await import("../src/answers.ts");
 const { GitHubSurface } = await import("../src/surfaces.ts");
 
 // A surface that remembers every call, in order.
@@ -323,17 +323,17 @@ try {
   // ── 5. Answers, in isolation ───────────────────────────────────────────────────────────
   const approval = { type: "agent.tool_use", id: "sevt_a1", processed_at: null, name: "Bash", input: { detail: "rm -rf build" }, evaluated_permission: "ask" } as const;
   check("answers: an approval renders the command", renderPending([approval]).includes("**Approval needed:** `Bash` — rm -rf build"));
-  const approved = answersFor([approval], "approve")[0];
+  const approved = buildAnswers([approval], "approve")[0];
   check("answers: 'approve' allows the call it blocks on",
     approved?.type === "user.tool_confirmation" && approved.tool_use_id === "sevt_a1" && approved.result === "allow", approved);
-  const rejected = answersFor([approval], "no, that wipes the cache")[0];
+  const rejected = buildAnswers([approval], "no, that wipes the cache")[0];
   check("answers: 'no' denies with the rest as the reason",
     rejected?.type === "user.tool_confirmation" && rejected.result === "deny" && rejected.deny_message === "that wipes the cache", rejected);
-  const unclear = answersFor([approval], "hmm, what does that do?")[0];
+  const unclear = buildAnswers([approval], "hmm, what does that do?")[0];
   check("answers: an unclear reply is a denial carrying the words",
     unclear?.type === "user.tool_confirmation" && unclear.result === "deny" && unclear.deny_message === "hmm, what does that do?", unclear);
   const questionEvent = { type: "agent.custom_tool_use", id: "sevt_q1", processed_at: null, name: "AskUserQuestion", input: { kind: "question", display: { questions: [{ question: "Which?" }] } } } as const;
-  const reply = answersFor([questionEvent], "  the second one ")[0];
+  const reply = buildAnswers([questionEvent], "  the second one ")[0];
   check("answers: a question gets the reply as a custom tool result",
     reply?.type === "user.custom_tool_result" && reply.custom_tool_use_id === "sevt_q1" && reply.content[0]?.text === "the second one", reply);
   check("marker: round-trips", sessionOfPullRequest(`body\n\n${sessionMarker("lin-abc")}\n`) === "lin-abc");

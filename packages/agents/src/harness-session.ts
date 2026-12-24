@@ -133,8 +133,8 @@ export class MutableResponder implements Responder {
 export class HarnessSession<TContext = unknown> {
   readonly id: string;
   readonly workDir: string;
-  /** The owner this session is partitioned under, when it has one. */
-  readonly ownerKey: string | undefined;
+  /** The user ID assigned to this session, if any. */
+  readonly userId: string | undefined;
   /** The configuration this session was assembled with: its own setup over the harness defaults.
    *  A snapshot of the open — `setModel` and the other setters do not rewrite it. */
   readonly config: DeepReadonly<SessionConfig>;
@@ -204,7 +204,7 @@ export class HarnessSession<TContext = unknown> {
     responder: MutableResponder;
     projection: SessionProjection;
     workDir: string;
-    ownerKey?: string;
+    userId?: string;
     config: SessionConfig;
     requires: readonly SessionBindingKey[];
     hasCallerBindings?: boolean;
@@ -217,7 +217,7 @@ export class HarnessSession<TContext = unknown> {
     this.id = args.core.id;
     this.projection = args.projection;
     this.workDir = args.workDir;
-    this.ownerKey = args.ownerKey;
+    this.userId = args.userId;
     this.config = args.config;
     this.requires = args.requires;
     this.hasCallerBindings = args.hasCallerBindings ?? false;

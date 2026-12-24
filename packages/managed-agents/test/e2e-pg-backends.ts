@@ -113,14 +113,14 @@ class FakeExecutor {
       return { rows: row !== undefined && row.lease_until !== null && row.lease_until > this.now ? [{ "?column?": 1 }] : [] };
     }
 
-    if (sql.startsWith("SELECT id, owner_key")) {
+    if (sql.startsWith("SELECT id, user_id")) {
       const row = this.metadata.get(String(params[0]));
       return { rows: row ? [JSON.parse(row)] : [] };
     }
     if (sql.startsWith("INSERT INTO managed_sessions")) {
-      const [id, owner_key, agent_id, agent_version, environment_id, title, metadata, created_at, updated_at] = params;
+      const [id, user_id, agent_id, agent_version, environment_id, title, metadata, created_at, updated_at] = params;
       if (this.metadata.has(String(id))) return { rows: [] };
-      this.metadata.set(String(id), JSON.stringify({ id, owner_key, agent_id, agent_version, environment_id, title, metadata, created_at, updated_at }));
+      this.metadata.set(String(id), JSON.stringify({ id, user_id, agent_id, agent_version, environment_id, title, metadata, created_at, updated_at }));
       return { rows: [{ id }] };
     }
     throw new Error(`unhandled statement: ${sql.slice(0, 80)}`);

@@ -5,14 +5,14 @@ import { z } from "zod";
 
 export const schema = `
 CREATE TABLE IF NOT EXISTS assistants (
-  owner_key text NOT NULL, id text NOT NULL, name text NOT NULL, role text NOT NULL,
+  user_id text NOT NULL, id text NOT NULL, name text NOT NULL, role text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY(owner_key, id)
+  PRIMARY KEY(user_id, id)
 );
 CREATE TABLE IF NOT EXISTS assistant_messages (
-  owner_key text NOT NULL, bot text NOT NULL, id text NOT NULL, body text NOT NULL,
+  user_id text NOT NULL, bot text NOT NULL, id text NOT NULL, body text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY(owner_key, bot, id), FOREIGN KEY(owner_key, bot) REFERENCES assistants
+  PRIMARY KEY(user_id, bot, id), FOREIGN KEY(user_id, bot) REFERENCES assistants
 );
 `;
 
@@ -65,31 +65,31 @@ export class Bots {
   readonly changes = new EventEmitter();
   constructor(readonly db: PgPool, readonly service: SessionService) { }
 
-  async create(owner: string, input: Profile) {
-    const { id } = await this.service.for(owner).create({ agent: "assistant", environment_id: "assistant", title: input.name });
-    await this.db.query("INSERT INTO assistants(owner_key,id,name,role) VALUES ($1,$2,$3,$4)",
-      [owner, id, input.name, input.role]);
+  async create(userId: string, input: Profile) {
+    const { id } = await this.service.asUser(userId).create({ agent: "assistant", environment_id: "assistant", title: input.name });
+    await this.db.query("INSERT INTO assistants(user_id,id,name,role) VALUES ($1,$2,$3,$4)",
+      [userId, id, input.name, input.role]);
     return id;
   }
 
-  async find(owner: string, id: string) {
-    const { rows } = await this.db.query("SELECT id,name,role FROM assistants WHERE owner_key=$1 AND id=$2", [owner, id]);
+  async find(userId: string, id: string) {
+    const { rows } = await this.db.query("SELECT id,name,role FROM assistants WHERE user_id=$1 AND id=$2", [userId, id]);
     return rows[0] as Bot | undefined;
   }
 
-  async say(owner: string, id: string, invocation: string, text: string) {
-    await this.db.query(`INSERT INTO assistant_messages(owner_key,bot,id,body)
-      VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [owner, id, invocation, text]);
+  async say(userId: string, id: string, invocation: string, text: string) {
+    await this.db.query(`INSERT INTO assistant_messages(user_id,bot,id,body)
+      VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [userId, id, invocation, text]);
     this.changes.emit(id);
   }
 
-  async snapshot(owner: string, bot: Bot) {
+  async snapshot(userId: string, bot: Bot) {
     const id = bot.id;
-    const sessions = this.service.for(owner);
+    const sessions = this.service.asUser(userId);
     const [session, speech] = await Promise.all([
       sessions.retrieve(id),
       this.db.query(`SELECT id, body, created_at FROM assistant_messages
-        WHERE owner_key=$1 AND bot=$2 ORDER BY created_at DESC,id DESC LIMIT 100`, [owner, id]),
+        WHERE user_id=$1 AND bot=$2 ORDER BY created_at DESC,id DESC LIMIT 100`, [userId, id]),
     ]);
     const tasks = [];
     let page: string | undefined;

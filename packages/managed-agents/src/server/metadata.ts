@@ -4,7 +4,8 @@ import type { AgentRef, EnvironmentRef } from "../protocol/types.ts";
 
 export interface ManagedSessionMetadata {
   readonly title?: string;
-  readonly ownerKey?: string;
+  /** Stable, opaque ID supplied by the host and compared only for equality. Use a team ID for team isolation. */
+  readonly userId?: string;
   readonly archivedAt?: number;
   /** Soft-deleted through the API. Retained until the host purges it. */
   readonly deletedAt?: number;
@@ -16,7 +17,7 @@ export interface ManagedSessionMetadata {
   readonly updatedAt: number;
 }
 
-export interface SessionScope { readonly ownerKey?: string }
+export interface SessionScope { readonly userId?: string }
 export interface SessionCursor { readonly createdAt: number; readonly sessionId: string }
 export interface SessionListQuery extends SessionScope {
   readonly limit: number;
@@ -73,14 +74,14 @@ abstract class LocalSessionStore implements ManagedSessionStore {
   async get(id: string, scope: SessionScope & { readonly includeDeleted?: boolean } = {}) {
     const row = await this.read(id);
     if (!row || (!scope.includeDeleted && row.deletedAt !== undefined) ||
-        (scope.ownerKey !== undefined && row.ownerKey !== scope.ownerKey)) return undefined;
+        (scope.userId !== undefined && row.userId !== scope.userId)) return undefined;
     return structuredClone(row);
   }
 
-  async list({ ownerKey, cursor, order, limit }: SessionListQuery): Promise<SessionPage> {
+  async list({ userId, cursor, order, limit }: SessionListQuery): Promise<SessionPage> {
     const sign = order === "desc" ? -1 : 1;
     const rows = [...(await this.records()).values()]
-      .filter(m => m.deletedAt === undefined && (ownerKey === undefined || m.ownerKey === ownerKey)
+      .filter(m => m.deletedAt === undefined && (userId === undefined || m.userId === userId)
         && (!cursor || sign * compare(m, cursor) > 0))
       .sort((a, b) => sign * compare(a, b));
     return structuredClone(sessionPage(rows, limit));
@@ -150,7 +151,7 @@ export class DiskManagedSessionStore extends LocalSessionStore {
 
   protected records() { return this.all ??= this.loadAll(); }
 
-  // A worker opening a single session never needs to enumerate other owners' files.
+  // A worker opening a single session never needs to enumerate other users' files.
   protected async read(id: string) {
     if (!SAFE_SESSION_ID.test(id)) return undefined;
     if (this.all) return (await this.all).get(id);

@@ -81,7 +81,7 @@ export interface SessionWorkerOptions<TContext = unknown> {
    * Who this worker's sessions belong to. `"multi-tenant"` (the default) refuses what would leak
    * across tenants or run outside the sandbox: a fallback to a local environment, a harness
    * holding process-wide MCP connections or an OAuth service, MCP over stdio, a token read from
-   * the process environment. `"single-tenant"` lifts all of that for a self-hosted, one-owner
+   * the process environment. `"single-tenant"` lifts all of that for a self-hosted, single-user
    * deployment, and says so once at construction. See Worker isolation in the package README.
    */
   readonly profile?: "multi-tenant" | "single-tenant";

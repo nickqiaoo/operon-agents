@@ -7,14 +7,14 @@ import type { SessionWork, WorkLease } from "./work.ts";
 export interface ManagedTaskLimits {
   /** Total outstanding children, including queued and suspended calls. */
   readonly perRoot?: number;
-  readonly perOwner?: number;
+  readonly perUser?: number;
   readonly maxDepth?: number;
   readonly timeoutMs?: number;
 }
 
 export interface ManagedTask extends SubagentTicket {
   readonly rootId: string;
-  readonly ownerKey: string;
+  readonly userId: string;
   readonly parentId: string;
   readonly childId: string;
   readonly runId: string;
@@ -106,7 +106,7 @@ export async function dispatch(work: SessionWork, task: ManagedTask): Promise<vo
   await work.tasks!.sent(task);
 }
 
-export function executorFor(work: SessionWork, lease: WorkLease, ownerKey: string,
+export function createTaskExecutor(work: SessionWork, lease: WorkLease, userId: string,
   current: ManagedTask | undefined, limits: ManagedTaskLimits): SubagentExecutor | false {
   const store = work.tasks;
   if (!store) return false;
@@ -117,7 +117,7 @@ export function executorFor(work: SessionWork, lease: WorkLease, ownerKey: strin
     async send(parent, to, message, mode, invocationId) {
       lease.assertCurrent();
       const task = await store.previous(parentId, to);
-      if (!task?.background || task.ownerKey !== ownerKey || task.route.at(-1)?.parent !== parent
+      if (!task?.background || task.userId !== userId || task.route.at(-1)?.parent !== parent
         || task.result || task.cancelled || !task.sent) return false;
       const id = spawnId(task.taskId) + "_" + key(invocationId);
       await work.append(task.childId, [{ acceptedAt: Date.now(), event: {
@@ -150,13 +150,13 @@ export function executorFor(work: SessionWork, lease: WorkLease, ownerKey: strin
       const prior = await store.previous(parentId, agentId);
       if (request.resume && !prior) throw new Error("Unknown subagent " + agentId);
       if (prior && !request.resume) throw new Error("Agent name already in use: " + agentId);
-      if (prior && (!prior.result || prior.ownerKey !== ownerKey || prior.route.at(-1)?.parent !== request.parent)) {
+      if (prior && (!prior.result || prior.userId !== userId || prior.route.at(-1)?.parent !== request.parent)) {
         throw new Error("Cannot resume this subagent here");
       }
       const type = prior?.type ?? request.type!;
       const createdAt = Date.now();
       const task: ManagedTask = {
-        taskId, parentId, ownerKey, agentId, type, createdAt, rootId: current?.rootId ?? parentId,
+        taskId, parentId, userId, agentId, type, createdAt, rootId: current?.rootId ?? parentId,
         runId: request.runId, toolCallId: request.toolCallId, title: request.description, prompt: request.prompt, background: request.background,
         deadline: createdAt + (limits.timeoutMs ?? 1_800_000),
         childId: prior?.childId ?? childSessionId(key(parentId, agentId)),
@@ -216,7 +216,7 @@ export class MemoryTasks implements ManagedTaskStore {
     const live = [...this.rows.values()].filter(r => !r.result);
     if (live.some(r => r.childId === t.childId)) throw new Error("Agent is busy");
     if (live.filter(r => r.rootId === t.rootId).length >= (limits.perRoot ?? 32) ||
-        live.filter(r => r.ownerKey === t.ownerKey).length >= (limits.perOwner ?? 128)) throw new Error("Subagent quota reached");
+        live.filter(r => r.userId === t.userId).length >= (limits.perUser ?? 128)) throw new Error("Subagent quota reached");
     this.rows.set(t.taskId, t);
   }
   async updateClock(t: ManagedTask, fence: number) {

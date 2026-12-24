@@ -28,7 +28,7 @@ async function scenario(seed: number, unload: boolean) {
   const harness = await createServerHarness({
     ...faux.harnessModel(),
     infrastructure: () => ({ sessionRepository: repository }),
-    resolveBindings: ({ session }) => ({ extraTools: tools, context: session.ownerKey }),
+    resolveBindings: ({ session }) => ({ extraTools: tools, context: session.userId }),
     autoApprover: { classify: async () => { reviews++; return { decision: "allow" }; } },
     config: {
       defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "manual" } },
@@ -38,16 +38,16 @@ async function scenario(seed: number, unload: boolean) {
       api.on("compaction.before", () => ({ replacement: { summary: "Prior steps completed." } }));
     } }],
   });
-  const owner = harness.sessions.for("alice");
-  const other = harness.sessions.for("bob");
+  const alice = harness.sessions.asUser("alice");
+  const other = harness.sessions.asUser("bob");
   try {
-    let session = await owner.create();
+    let session = await alice.create();
     const reopen = async () => {
       const id = session.id;
-      await owner.close(id);
-      assert.equal(owner.get(id), undefined);
+      await alice.close(id);
+      assert.equal(alice.get(id), undefined);
       await assert.rejects(other.resume(id), SessionRepositoryNotFoundError);
-      session = await owner.resume(id);
+      session = await alice.resume(id);
       assert.equal(session.context, "alice");
     };
     const modes: PermissionMode[] = ["yolo", "auto", "manual"];
@@ -61,8 +61,8 @@ async function scenario(seed: number, unload: boolean) {
     for (const [i, { op, cold, reject }] of sequence(seed).entries()) {
       if (unload && cold) await reopen();
       if (op === "fork") {
-        const branch = await owner.fork(session.id);
-        assert.equal(branch.ownerKey, "alice");
+        const branch = await alice.fork(session.id);
+        assert.equal(branch.userId, "alice");
         await session.close();
         session = branch;
       }
@@ -122,7 +122,7 @@ async function policyChange() {
   const submit = () => fauxAssistantMessage(fauxToolCall("Submit", {}), { stopReason: "toolUse" });
   const approve = async () => { approvals++; return { decision: "approved", scope: "session" } as const; };
   const first = await makeHarness();
-  const session = await first.sessions.for("alice").create();
+  const session = await first.sessions.asUser("alice").create();
   const id = session.id;
   session.setApprovalHandler(approve);
   faux.setResponses([submit(), fauxAssistantMessage("done"), submit(), fauxAssistantMessage("done")]);
@@ -132,7 +132,7 @@ async function policyChange() {
   await first.close();
 
   const mandatory = await makeHarness("ask");
-  const live = await mandatory.sessions.for("alice").resume(id);
+  const live = await mandatory.sessions.asUser("alice").resume(id);
   live.setApprovalHandler(approve);
   faux.setResponses([submit(), fauxAssistantMessage("done"), submit(), fauxAssistantMessage("done"), submit(), fauxAssistantMessage("done")]);
   await live.prompt("ask despite old grant");
@@ -146,7 +146,7 @@ async function policyChange() {
   await mandatory.close();
 
   const tightened = await makeHarness("deny");
-  const reopened = await tightened.sessions.for("alice").resume(id);
+  const reopened = await tightened.sessions.asUser("alice").resume(id);
   const resumed = await reopened.respond({ [paused.interruptions![0]!.approvalId]: { decision: "approved" } });
   assert.equal(resumed.status, "completed");
   assert.equal(calls, 4);
@@ -167,13 +167,13 @@ async function runtimeAutoMode() {
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "manual", autoApproval: { twoStageMode: "fast" } } } },
   });
   try {
-    const owner = harness.sessions.for("alice");
-    let session = await owner.create();
+    const alice = harness.sessions.asUser("alice");
+    let session = await alice.create();
     await session.setPermissionMode("auto");
     for (const cold of [false, true]) {
       if (cold) {
-        await owner.close(session.id);
-        session = await owner.resume(session.id);
+        await alice.close(session.id);
+        session = await alice.resume(session.id);
       }
       faux.setResponses([
         fauxAssistantMessage(fauxToolCall("Submit", {}), { stopReason: "toolUse" }),

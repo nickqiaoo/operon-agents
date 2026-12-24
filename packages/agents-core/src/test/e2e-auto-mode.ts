@@ -141,7 +141,7 @@ async function main(): Promise<void> {
   // PER AGENT: a sibling's blocks neither bring the human in early nor hide one that is stuck.
   const agentPrompts = countingResponder("rejected");
   const agentPm = new PermissionManager({ mode: "auto", autoApprover: judge("block").approver, responder: agentPrompts.responder });
-  const [one, two, three] = ["main/a", "main/b", "main/c"].map((address) => agentPm.authorizerFor({ address }));
+  const [one, two, three] = ["main/a", "main/b", "main/c"].map((address) => agentPm.createAuthorizer({ address }));
   const riskyCall = authCtx("Bash", { command: "rm -rf build" });
   for (const agent of [one!, two!, three!, one!]) await agent(riskyCall);
   const promptsAcrossAgents = agentPrompts.prompts();

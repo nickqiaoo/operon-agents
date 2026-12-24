@@ -53,7 +53,7 @@ export interface McpSessionService extends Omit<SessionConnections, "current"> {
 export class McpSessionRuntime {
   readonly context: SessionContext;
   readonly options: McpRuntimeOptions;
-  readonly ownerKey?: string;
+  readonly userId?: string;
   readonly service: McpSessionService;
   readonly active = new Map<string, McpWork>();
   private readonly connections: SessionConnections;
@@ -62,10 +62,10 @@ export class McpSessionRuntime {
   private readonly undefine?: () => void;
   private closed = false;
 
-  constructor(context: SessionContext, handle: SessionConnections, options: McpRuntimeOptions = {}, ownerKey?: string) {
+  constructor(context: SessionContext, handle: SessionConnections, options: McpRuntimeOptions = {}, userId?: string) {
     this.context = context;
     this.connections = handle;
-    this.ownerKey = ownerKey;
+    this.userId = userId;
     this.options = options;
     const feature = <K extends "resources" | "prompts" | "events">(server: string, key: K): NonNullable<McpClient[K]> => {
       const value = this.client(server)?.[key];
@@ -122,13 +122,13 @@ export class McpSessionRuntime {
     this.undefine = this.background?.define({
       kind: "mcp",
       readOutput: async record => {
-        if (record.kind !== "mcp" || record.sessionId !== context.sessionId || record.ownerKey !== ownerKey) return;
+        if (record.kind !== "mcp" || record.sessionId !== context.sessionId || record.userId !== userId) return;
         const result = record.outputRef?.kind === "store" ? await context.store?.getState(record.outputRef.address) : undefined;
         return result != null ? JSON.stringify(result) : record.result;
       },
       restore: async record => {
         if (record.kind !== "mcp" || (!record.remoteTaskId && !record.subscription)) return "lost";
-        if (record.sessionId !== context.sessionId || !record.serverFingerprint || record.ownerKey !== ownerKey || !this.client(record.serverName, record.serverFingerprint)) return "parked";
+        if (record.sessionId !== context.sessionId || !record.serverFingerprint || record.userId !== userId || !this.client(record.serverName, record.serverFingerprint)) return "parked";
         let validPayload: ((data: unknown) => boolean) | undefined;
         if (record.subscription) {
           const { name, arguments: args } = record.subscription;
@@ -140,7 +140,7 @@ export class McpSessionRuntime {
           }
         }
         return new McpWork(this, {
-          ownerKey, serverName: record.serverName, serverFingerprint: record.serverFingerprint, toolName: record.toolName,
+          userId, serverName: record.serverName, serverFingerprint: record.serverFingerprint, toolName: record.toolName,
           remoteTaskId: record.remoteTaskId, pollIntervalMs: record.pollIntervalMs, expiresAt: record.expiresAt,
           remoteStatus: record.remoteStatus, toolCallId: record.toolCallId, subscription: record.subscription,
           parentAddress: record.parentAddress,
@@ -209,7 +209,7 @@ export class McpSessionRuntime {
 
   private specOf(server: MCPServer, toolName: string, ctx: ToolRunContext): McpWorkSpec {
     return {
-      serverName: server.name, serverFingerprint: server.fingerprint ?? "", ownerKey: this.ownerKey, toolName,
+      serverName: server.name, serverFingerprint: server.fingerprint ?? "", userId: this.userId, toolName,
       toolCallId: ctx.toolCallId, parentAddress: ctx.address,
     };
   }
@@ -243,7 +243,7 @@ export class McpSessionRuntime {
     if (!await this.approved(server, name, args, false)) throw new Error("MCP subscription denied");
     if (this.connections.current?.(server) !== endpoint) throw new Error("MCP server changed during approval");
     return this.register(new McpWork(this, {
-      ownerKey: this.ownerKey, serverName: server, serverFingerprint: endpoint.fingerprint, toolName: name,
+      userId: this.userId, serverName: server, serverFingerprint: endpoint.fingerprint, toolName: name,
       toolCallId: ctx?.toolCallId, parentAddress: ctx?.address,
       subscription: { name, arguments: args, cursor: null, recentIds: [] },
     }, { validPayload }));

@@ -13,7 +13,7 @@ async function childResult(timeoutMs: number, background: boolean, stop?: (servi
   const work = new MemorySessionWork();
   const metadataStore = new MemoryManagedSessionStore();
   const repository = new MemorySessionRepository();
-  const alice = new SessionService({ metadataStore, work }).for("alice");
+  const alice = new SessionService({ metadataStore, work }).asUser("alice");
   const harness = await createServerHarness({
     infrastructure: () => ({ sessionRepository: repository }), ...faux.harnessModel(),
   });

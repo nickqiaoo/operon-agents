@@ -13,7 +13,7 @@ import { SessionWorker, type SessionWorkerOptions } from "./session-worker.ts";
  */
 export interface ManagedServerOptions<TContext = unknown> extends
   SessionWorkerOptions<TContext>,
-  Pick<SessionServiceOptions, "ownerKey" | "validateCreate">,
+  Pick<SessionServiceOptions, "userId" | "validateCreate">,
   Omit<ManagedHttpServerOptions, "service"> {}
 
 export interface ManagedServer<TContext = unknown> {
@@ -29,13 +29,13 @@ export interface ManagedServer<TContext = unknown> {
 /** Wire one harness into a managed server. To run the API and the workers as separate services,
  *  build `SessionService` + `createManagedHttpServer` and `SessionWorker` on their own nodes. */
 export function createManagedServer<TContext = unknown>(options: ManagedServerOptions<TContext>): ManagedServer<TContext> {
-  const { ownerKey, validateCreate, authorize, basePath, heartbeatMs, maxBodyBytes, ...rest } = options;
+  const { userId, validateCreate, authorize, basePath, heartbeatMs, maxBodyBytes, ...rest } = options;
   const distributed = rest.deployment === undefined ? rest.work.distributed === true : rest.deployment === "distributed";
   if (rest.broadcaster === undefined && distributed) {
     throw new Error("createManagedServer: a distributed deployment needs a cross-process broadcaster (RedisEventBroadcaster); an in-memory one would drop the events of sessions running on other nodes");
   }
   const broadcaster = rest.broadcaster ?? new MemoryEventBroadcaster();
-  const service = new SessionService({ work: rest.work, metadataStore: rest.metadataStore, broadcaster, ownerKey, validateCreate });
+  const service = new SessionService({ work: rest.work, metadataStore: rest.metadataStore, broadcaster, userId, validateCreate });
   const worker = new SessionWorker<TContext>({ ...rest, broadcaster });
   const http = createManagedHttpServer({ service, authorize, basePath, heartbeatMs, maxBodyBytes });
   return {

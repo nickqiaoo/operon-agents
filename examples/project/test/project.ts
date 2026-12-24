@@ -13,7 +13,7 @@ import { Threads } from "../server/threads.ts";
 
 const account = "alice";
 const token = "test-account";
-const users = [{ owner: account, token }, { owner: "bob", token: "other" }];
+const users = [{ userId: account, token }, { userId: "bob", token: "other" }];
 const brief = { name: "Login", goal: "One-time codes", rules: "Review every change" };
 const input: Start = { title: "Test plan", prompt: "Review test cases." };
 const pool = await database(schema, process.env.PROJECT_TEST_PG_URL);
@@ -56,11 +56,11 @@ async function workflow() {
     return reader;
   };
   assert.equal((await api(path, undefined, "unknown")).status, 401);
-  assert.equal((await ok<{ owner: string }>("")).owner, account);
+  assert.equal((await ok<{ userId: string }>("")).userId, account);
   assert.equal((await api(path, undefined, "other")).status, 404);
   assert.equal((await api(path + "/live", undefined, "other")).status, 404);
   assert.equal((await api(path, { action: "start", ...input, key: randomUUID(), session_id: project.main_id })).status, 400);
-  assert.equal((await api(path, { action: "start", ...input, key: randomUUID(), owner: "bob" })).status, 400);
+  assert.equal((await api(path, { action: "start", ...input, key: randomUUID(), userId: "bob" })).status, 400);
   assert.equal((await api(path, { action: "start", ...input, key: randomUUID(), type: "admin" })).status, 400);
   assert.equal((await api(path, { action: "chat", thread: null, text: "Hello", key: randomUUID(), mode: "later" })).status, 400);
   assert.equal(changesOverview({ type: "event_start", event: { id: "preview", type: "agent.message" } }), false);
@@ -94,7 +94,7 @@ async function workflow() {
   assert.equal((await snapshot()).threads.find(t => t.id === login.id)!.approvals[0]!.id, pending.id);
   const approve = { action: "approve", thread: login.id, target: pending.id, allow: true, key: randomUUID() };
   assert.equal((await api(path, approve, "other")).status, 404);
-  const foreign = await server.byOwner.get("bob")!.create(brief);
+  const foreign = await server.byUserId.get("bob")!.create(brief);
   assert.equal((await api("/" + foreign.id, approve, "other")).status, 404);
   await resumed.cancel();
   await ok(path, approve);
@@ -119,7 +119,7 @@ async function workflow() {
   assert.match(reported.main.messages.at(-1)!.text, /Simulated publication: Implement OTP login/);
   assert.match(reported.main.messages.at(-1)!.text, /strings/);
   assert.match(reported.main.messages.at(-1)!.text, /expired codes/);
-  const sessions = server.byOwner.get(account)!.sessions;
+  const sessions = server.byUserId.get(account)!.sessions;
   const mainEvents = (await sessions.listEvents(project.main_id)).data;
   assert.equal(mainEvents.find(e => e.type === "user.message")?.mode, "follow_up");
   const loginEvents = (await sessions.listEvents(login.sessionId!)).data;
@@ -149,7 +149,7 @@ async function workflow() {
   await ok(path, { action: "archive" });
   assert.equal((await snapshot()).project.status, "archived");
   assert.equal((await api(path, { action: "chat", text: "again", key: randomUUID(), thread: null })).status, 409);
-  console.log("PASS independent threads, approvals, reconnect, reports, restart and ownership");
+  console.log("PASS independent threads, approvals, reconnect, reports, restart and user isolation");
 }
 
 async function directStart() {
@@ -164,7 +164,7 @@ async function directStart() {
   });
   assert.equal(waiting.threads[0]?.messages[0]?.author, "You");
   assert.deepEqual(waiting.main.messages, []);
-  const sessions = server.byOwner.get(account)!.sessions;
+  const sessions = server.byUserId.get(account)!.sessions;
   for (let i = 0; i < 3; i++) {
     await sessions.sendEvents(waiting.threads[0]!.sessionId!, {
       events: Array.from({ length: 50 }, (_, j) => ({
@@ -191,7 +191,7 @@ async function directStart() {
 }
 
 async function retry() {
-  const user = server.byOwner.get(account)!;
+  const user = server.byUserId.get(account)!;
   const project = await user.create(brief);
   const threads = new Threads(user, project.id);
   const sessions = user.sessions;
@@ -216,7 +216,7 @@ async function retry() {
   });
   await server.close();
   server = await service(pool, users);
-  const fresh = server.byOwner.get(account)!;
+  const fresh = server.byUserId.get(account)!;
   const resumed = new Threads(fresh, project.id);
   assert((await resumed.get(slot.id)).first_message_id, "Startup should finish the pending thread before any retry");
   const [first, second] = await Promise.all([resumed.start(input, key), resumed.start(input, key)]);
@@ -258,7 +258,7 @@ async function interrupted() {
     return fauxAssistantMessage("Continued");
   });
   server = await service(pool, users, model);
-  const user = server.byOwner.get(account)!;
+  const user = server.byUserId.get(account)!;
   const project = await user.create(brief);
   const threads = new Threads(user, project.id);
   const state = () => overview(user, project);
@@ -308,7 +308,7 @@ async function limitsAndArchive() {
     return fauxAssistantMessage("late reply");
   });
   server = await service(pool, users, model);
-  const user = server.byOwner.get(account)!;
+  const user = server.byUserId.get(account)!;
   const one = new Threads(user, (await user.create(brief)).id);
   const key = randomUUID();
   const [first, duplicate] = await Promise.all([one.start(input, key), one.start(input, key)]);
@@ -354,7 +354,7 @@ async function autonomousLimit() {
     return fauxAssistantMessage(call, { stopReason: "toolUse" });
   });
   server = await service(pool, users, model);
-  const user = server.byOwner.get(account)!;
+  const user = server.byUserId.get(account)!;
   const project = await user.create(brief);
   const threads = new Threads(user, project.id);
   await threads.chat(null, "Start reviewing", randomUUID());

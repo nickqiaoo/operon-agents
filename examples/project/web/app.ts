@@ -293,13 +293,13 @@ function select(project?: Project) {
 }
 
 async function load(current = sessionStorage.getItem("project-id")) {
-  const result = await request<{ projects: Project[]; demo: boolean; owner: string }>();
+  const result = await request<{ projects: Project[]; demo: boolean; userId: string }>();
   projects = result.projects;
   demo = result.demo;
   sessionStorage.setItem("project-token", token);
   login.hidden = true;
   workspace.hidden = false;
-  const name = result.owner[0]!.toUpperCase() + result.owner.slice(1);
+  const name = result.userId[0]!.toUpperCase() + result.userId.slice(1);
   el("#account").textContent = name;
   el("#avatar").textContent = name[0]!;
   el("#welcome").textContent = "Welcome back, " + name + ".";

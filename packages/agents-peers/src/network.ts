@@ -61,30 +61,30 @@ export class PeerNetwork<T extends { description?: string } = TeammateSessionOpt
   private readonly options: PeerOptions<T>;
   private readonly host: ExtensionHostContext;
   private readonly mounted = new Map<string, PeerSession>();
-  private readonly scope?: string;
+  private readonly userId?: string;
   private readonly starting = new Map<string, Promise<SpawnResult>>();
 
-  constructor(host: ExtensionHostContext, options: PeerOptions<T>, scope?: string) {
+  constructor(host: ExtensionHostContext, options: PeerOptions<T>, userId?: string) {
     this.options = options;
     this.host = host;
-    this.scope = scope;
-    if (!scope) options.runtime.attach(host, options.store);
+    this.userId = userId;
+    if (!userId) options.runtime.attach(host, options.store);
   }
 
-  for(ownerKey: string): PeerNetwork<T> {
-    if (!ownerKey || (this.scope && this.scope !== ownerKey)) throw new Error("Invalid owner");
+  asUser(userId: string): PeerNetwork<T> {
+    if (!userId || (this.userId && this.userId !== userId)) throw new Error("Invalid userId");
     const { store, runtime } = this.options;
-    if (!runtime.for || !store.for) throw new Error("An owner-scoped runtime and store are required");
-    return new PeerNetwork(this.host, { ...this.options, runtime: runtime.for(ownerKey), store: store.for(ownerKey) }, ownerKey);
+    if (!runtime.asUser || !store.asUser) throw new Error("Peers requires a runtime and store that support asUser()");
+    return new PeerNetwork(this.host, { ...this.options, runtime: runtime.asUser(userId), store: store.asUser(userId) }, userId);
   }
 
   async mount(api: ExtensionAPI): Promise<void> {
     const { runtime, teammates } = this.options;
-    if (runtime.for && !this.scope) {
-      if (api.ownerKey) return this.for(api.ownerKey).mount(api);
+    if (runtime.asUser && !this.userId) {
+      if (api.userId) return this.asUser(api.userId).mount(api);
       return;
     }
-    const root = runtime.for ? await runtime.root(api.sessionId) : api.sessionId;
+    const root = runtime.asUser ? await runtime.root(api.sessionId) : api.sessionId;
     if (!root) return;
     const types = Object.entries(teammates ?? {}).map(([type, value]) => ({
       type, description: typeof value === "function" ? undefined : value.description,
@@ -127,7 +127,7 @@ export class PeerNetwork<T extends { description?: string } = TeammateSessionOpt
     checkName(name);
     let leader: Leader | undefined;
     if (caller) {
-      if (this.options.runtime.for && (caller.address !== "main" || await this.options.runtime.root(caller.sessionId) !== caller.sessionId)) {
+      if (this.options.runtime.asUser && (caller.address !== "main" || await this.options.runtime.root(caller.sessionId) !== caller.sessionId)) {
         throw new Error("Only root sessions may create teams");
       }
       if (await this.options.store.memberBySession(caller.sessionId)) throw new Error("Members cannot create a team");
@@ -334,7 +334,7 @@ export class PeerNetwork<T extends { description?: string } = TeammateSessionOpt
 export type PeerNetworkHandle = Pick<PeerNetwork,
   "mount" | "createTeam" | "addMember" | "removeMember" | "disbandTeam" | "list" | "getAgent" | "getMemberHistory" |
   "reconcile" | "send" | "spawn" | "visible" | "stats" | "inbox" | "observe"
-> & { for(ownerKey: string): PeerNetworkHandle };
+> & { asUser(userId: string): PeerNetworkHandle };
 
 class PeerSession {
   private readonly api: ExtensionAPI;

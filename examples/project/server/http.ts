@@ -51,7 +51,7 @@ export async function http(accounts: ReadonlyMap<string, Account>, broadcaster: 
     c.header("Cache-Control", "no-store");
     await next();
   });
-  app.get("/api/projects", async c => c.json({ projects: await c.var.account.list(), owner: c.var.account.owner, demo }));
+  app.get("/api/projects", async c => c.json({ projects: await c.var.account.list(), userId: c.var.account.userId, demo }));
   app.post("/api/projects", async c => c.json(await c.var.account.create(brief.parse(await c.req.json()))));
   app.get("/api/projects/:id", async c => {
     const account = c.var.account;

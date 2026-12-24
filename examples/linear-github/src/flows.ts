@@ -11,7 +11,7 @@
 // choice can live; the server clones whatever the id names.
 
 import { sessionOfPullRequest } from "../server/pull-request-tool.ts";
-import { answersFor } from "./answers.ts";
+import { buildAnswers } from "./answers.ts";
 import { AGENT_ID, client, deliver, ownedSession, pendingActions, resume, truncate, type Surface, type TurnOutcome } from "./bridge.ts";
 
 /** The repository sessions default to when the issue names none (`owner/name`, optional). */
@@ -168,7 +168,7 @@ async function continueSession(surface: Surface, sessionId: string, text: string
     return { status: "gone" };
   }
   const pending = await pendingActions(sessionId);
-  if (pending.length > 0) return resume(surface, sessionId, pending, answersFor(pending, reply));
+  if (pending.length > 0) return resume(surface, sessionId, pending, buildAnswers(pending, reply));
   return deliver(surface, sessionId, text);
 }
 

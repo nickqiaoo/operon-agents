@@ -8,7 +8,7 @@ import { mcpToolProvider, type McpToolCallOptions } from "./provider.ts";
 export interface MCPCapabilityOptions extends McpToolCallOptions {
   readonly injectResources?: boolean;
   readonly sessionOptions?: McpRuntimeOptions;
-  readonly ownerKey?: string;
+  readonly userId?: string;
 }
 
 interface CollectedResource {
@@ -75,7 +75,7 @@ export function mcpCapability(servers: readonly MCPServer[], options: MCPCapabil
         listTools: async name => byName.get(name)?.listTools() ?? [],
         reconnect: async () => { throw new Error("Cannot rebuild a custom MCP server"); },
         onStatusChange: listener => { listeners.add(listener); return () => listeners.delete(listener); },
-      }, options.sessionOptions, options.ownerKey);
+      }, options.sessionOptions, options.userId);
       await runtime.open();
     },
     closeSession: async () => { await runtime?.close(); await closeAll(); },

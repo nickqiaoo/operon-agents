@@ -40,21 +40,21 @@ const server = await createServerHarness({
   config: { defaults: { model } },
   infrastructure: () => ({ sessionRepository }),
   resolveBindings: ({ session }) => ({
-    mcpCredentials: credentialsFor(session.ownerKey),
+    mcpCredentials: createCredentialProvider(session.userId),
   }),
 });
 
 // Bind a fresh view to the identity verified by the host for this request.
-const sessions = server.sessions.for(authenticatedOwnerKey);
+const sessions = server.sessions.asUser(authenticatedUserId);
 const conversation = await sessions.create();
 const history = await sessions.messages(conversation.id);
 ```
 
-The unbound manager is for trusted host operations. The owner view filters loaded sessions,
-catalog queries, transcripts and changes. A fork stays with its owner. The server preset
-requires an owner even without a resolver and uses a fileless environment, HTTP MCP and
+The unbound manager is for trusted host operations. The user view filters loaded sessions,
+catalog queries, transcripts and changes. A fork keeps the same user ID. The server preset
+requires a user ID even without a resolver and uses a fileless environment, HTTP MCP and
 committed event publication. Extensions run as trusted host code and receive the current
-`ownerKey` on the session API and event contexts.
+`userId` on the session API and event contexts.
 
 `resolveBindings({ session, config, operation, origin, source, signal })` runs on creation,
 cold restore and fork. It sees a read-only snapshot of the effective configuration and returns
@@ -309,9 +309,9 @@ Answers are keyed by input request ID, with a value such as
 The main agent follows remote tasks through the existing background manager.
 Use `session.background` to inspect status, read the result and stop a task.
 The agent receives a completion notice. Closing a session releases local tracking.
-On reopen the session uses the saved remote handle after checking the owner,
+On reopen the session uses the saved remote handle after checking the user ID,
 session and server identity. Set `principal` on a credential when the upstream
-account can change independently of the owner. Keep it stable across token refreshes.
+account can change independently of the user ID. Keep it stable across token refreshes.
 `autoBackgroundMs` on the server or runtime opts ordinary long calls into background
 execution. Such a call can only resume after a restart if it obtained a remote task ID.
 The framework never retries the original tool invocation to recover a missing result.

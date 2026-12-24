@@ -19,7 +19,7 @@ import {
   hookContext,
   lastAssistant,
   mapTerminalStatus,
-  runCtxFor,
+  createRunContext,
 } from "../agent/run-support.ts";
 import type { RunResult, RunState } from "../agent/runner.ts";
 import type { RunAgentFn } from "./toolset.ts";
@@ -391,7 +391,7 @@ export class AgentRun<TContext> {
           if (result?.additionalContext) additions.push(result.additionalContext);
         }
         if (blocked) continue;
-        await runInputGuardrails(guardrails, { agent, input: [item.message], context: runCtxFor(state) });
+        await runInputGuardrails(guardrails, { agent, input: [item.message], context: createRunContext(state) });
         admitted.push(item);
         for (const addition of additions) admitted.push(hookContext("queued", addition));
       } catch (error) {

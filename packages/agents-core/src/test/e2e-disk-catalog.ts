@@ -20,7 +20,7 @@ try {
   const repo = new DiskSessionRepository(home);
   const paths: string[] = [];
   for (let i = 0; i < 60; i++) {
-    const handle = await repo.create({ id: "s" + i, ownerKey: "alice", workDir: home });
+    const handle = await repo.create({ id: "s" + i, userId: "alice", workDir: home });
     paths.push(handle.store.storageDir!());
     await handle.store.putState("ext:example", "x".repeat(256 * 1024));
     await handle.store.flush?.();
@@ -32,9 +32,9 @@ try {
   reads = 0;
   unavailable = join(paths[0]!, "state.json");
   const cold = new DiskSessionRepository(home);
-  assert.equal((await cold.get("s59"))?.ownerKey, "alice");
-  assert.equal((await cold.list({ ownerKey: "alice" })).length, 59);
-  assert.equal((await cold.list({ ownerKey: "bob" })).length, 0);
+  assert.equal((await cold.get("s59"))?.userId, "alice");
+  assert.equal((await cold.list({ userId: "alice" })).length, 59);
+  assert.equal((await cold.list({ userId: "bob" })).length, 0);
   assert.equal((await cold.get("s1"))?.title, "unchanged");
   assert.equal((await cold.get("s2"))?.durableState, "interrupted");
   assert.equal(await cold.open("s0"), undefined);
@@ -105,7 +105,7 @@ try {
   assert(long);
   await fs.unlink(join(long.store.storageDir!(), "state.json"));
   await assert.rejects(long.store.putState("goal", {}), /ENOENT/);
-  console.log("PASS cold catalog, bounded repair, ownership, tombstones and disk read errors");
+  console.log("PASS cold catalog, bounded repair, user isolation, tombstones and disk read errors");
 } finally {
   fs.readFile = read;
   syncBuiltinESMExports();

@@ -462,7 +462,7 @@ export class Session implements RunSession {
     this.environmentTable = environments;
     this.environment = environments.root.environment;
     this.sandboxTtlMs = opts.sandboxTtlMs ?? 600_000;
-    this.sandboxKeepalives = this.keepalivesFor(environments);
+    this.sandboxKeepalives = this.createKeepalives(environments);
     this.eventPublisher = publisher;
     // The publishing wrapper around the host's store: record-backed events surface on `events` when
     // the append commits, so everything in the session writes through THIS store. Beneath it, the
@@ -627,7 +627,7 @@ export class Session implements RunSession {
    * environment that is not connected has nothing to renew. The root keeps the message it always
    * had; another environment's failure names that environment.
    */
-  private keepalivesFor(table: EnvironmentTable): SandboxKeepalive[] {
+  private createKeepalives(table: EnvironmentTable): SandboxKeepalive[] {
     const seenSandboxes = new Set<string>();
     const out: SandboxKeepalive[] = [];
     for (const entry of table.entries) {
@@ -767,7 +767,7 @@ export class Session implements RunSession {
 
     for (const keepalive of this.sandboxKeepalives) keepalive.close();
     this.environmentTable = table;
-    this.sandboxKeepalives = this.keepalivesFor(table);
+    this.sandboxKeepalives = this.createKeepalives(table);
     this.background?.setEnvironments?.(table.entries.filter((e) => e.available).map((e) => e.environment));
 
     const lines: string[] = [];
@@ -837,14 +837,14 @@ export class Session implements RunSession {
       events: this.events,
       signal: this.signal,
       steer: this.steer,
-      inboxFor: (address: string) => this.inboxFor(address),
+      getInbox: (address: string) => this.getInbox(address),
       controls: this.controls(),
       logRecords,
       ...(this.store !== undefined ? { store: this.store } : {}),
       ...(this.logger !== undefined ? { logger: this.logger } : {}),
     };
-    const dataFor = (owner: string) => ({
-      state: data.stateFor(owner), records: data.recordsFor(owner), record: data.recorderFor(owner),
+    const getCapabilityData = (owner: string) => ({
+      state: data.createState(owner), records: data.createRecordReader(owner), record: data.createRecordWriter(owner),
     });
     const opened: Capability[] = [];
     const seen = new Set<string>();
@@ -856,7 +856,7 @@ export class Session implements RunSession {
         seen.add(cap.name);
         await this.restoreOwner(cap, DEFAULT_ADDRESS);
         await cap.openSession?.({
-          ...shared, ...dataFor(cap.name), dataFor, background: this.background,
+          ...shared, ...getCapabilityData(cap.name), getCapabilityData, background: this.background,
           persistState: (address = DEFAULT_ADDRESS) => this.persistOwnerState(cap.name, address),
         });
         opened.push(cap);
@@ -1345,7 +1345,7 @@ export class Session implements RunSession {
       if (this.frameBuses.get(address) === bus) this.frameBuses.delete(address);
       // A task can settle between the frame's last look at its inbox and this line. Its notice
       // belongs to whoever takes over the frame's work.
-      const heir = this.inboxFor(address).steer;
+      const heir = this.getInbox(address).steer;
       if (heir === bus) return;
       for (const item of bus.queued()) if (item.origin.kind === "background_task") heir.requeue(item);
     };
@@ -1361,7 +1361,7 @@ export class Session implements RunSession {
    * The inbox for news about work started at `address`: that frame's own while it runs, else its
    * nearest running ancestor's — the one its result went to — and finally the main conversation.
    */
-  inboxFor(address: string): { readonly address: string; readonly steer: SteerBus } {
+  getInbox(address: string): { readonly address: string; readonly steer: SteerBus } {
     for (let at = address; at !== ""; at = at.slice(0, Math.max(0, at.lastIndexOf("/")))) {
       const steer = this.frameBuses.get(at);
       if (steer !== undefined) return { address: at, steer };

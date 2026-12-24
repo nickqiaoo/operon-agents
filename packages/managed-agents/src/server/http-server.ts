@@ -47,7 +47,7 @@ export interface ManagedAuthorizationContext {
   readonly sessionId?: string;
 }
 
-type Authorization = boolean | void | { readonly ownerKey: string };
+type Authorization = boolean | void | { readonly userId: string };
 
 export type ManagedAuthorize = (
   request: IncomingMessage,
@@ -70,7 +70,7 @@ export interface ManagedHttpServerOptions {
   readonly heartbeatMs?: number;
   readonly maxBodyBytes?: number;
   /**
-   * Authentication and ownership. REQUIRED — a managed server has no safe default here.
+   * Authentication and user scoping. REQUIRED — a managed server has no safe default here.
    *
    * It used to be optional and absent meant "allow everything", so a deployment that forgot to
    * wire it was open to anyone who could reach the port, with no symptom to notice. Making it
@@ -78,7 +78,7 @@ export interface ManagedHttpServerOptions {
    * not let you skip. To deliberately run without checks (a local demo, a test), pass
    * `allowAllRequests` and let the name say so at the call site.
    *
-   * Return { ownerKey } from trusted authentication to bind the entire request, including SSE.
+   * Return { userId } from trusted authentication to bind the entire request, including SSE.
    * Returning false denies the request; throwing ManagedUnauthorizedError or
    * ManagedForbiddenError preserves the distinction between "who are you" and "not yours".
    * Throwing ManagedSessionNotFoundError instead is how a multi-tenant deployment avoids
@@ -248,8 +248,8 @@ export function createManagedHttpServer(options: ManagedHttpServerOptions): Mana
     });
     if (allowed === false) throw new ManagedForbiddenError();
     if (allowed === true || allowed === undefined) return options.service;
-    if (!allowed || typeof allowed.ownerKey !== "string" || !allowed.ownerKey.trim()) throw new ManagedForbiddenError();
-    return options.service.for(allowed.ownerKey);
+    if (!allowed || typeof allowed.userId !== "string" || !allowed.userId.trim()) throw new ManagedForbiddenError();
+    return options.service.asUser(allowed.userId);
   }
 
   return {

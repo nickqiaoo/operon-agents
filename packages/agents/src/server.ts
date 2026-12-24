@@ -6,22 +6,22 @@ import {
 } from "./harness.ts";
 
 type Shared = Pick<HarnessInfrastructure, "logger" | "sessionRepository" | "tracing" | "close">;
-type OwnedRequest = ResolveBindingsRequest & { readonly session: { readonly ownerKey: string } };
+type UserBindingsRequest = ResolveBindingsRequest & { readonly session: { readonly userId: string } };
 
-/** One worker, many owners. The host supplies authentication and any live credentials. */
+/** One worker, many users. The host supplies authentication and any live credentials. */
 export interface ServerDeploymentOptions<C = unknown> extends Omit<HarnessOptions<C>,
   "config" | "context" | "infrastructure" | "extensionDir" | "extensionDataDir" | "extensionSettings" | "resolveBindings"> {
   readonly config?: Partial<HarnessConfig>;
   readonly infrastructure?: () => Shared | Promise<Shared>;
-  readonly resolveBindings?: (request: OwnedRequest) => ReturnType<NonNullable<HarnessOptions<C>["resolveBindings"]>>;
+  readonly resolveBindings?: (request: UserBindingsRequest) => ReturnType<NonNullable<HarnessOptions<C>["resolveBindings"]>>;
 }
 
-type OwnedCreate<C> = CreateSessionOptions<C> & { readonly ownerKey: string };
+type UserCreateOptions<C> = CreateSessionOptions<C> & { readonly userId: string };
 interface ServerSessions<C> extends SessionManager<C> {
-  create(options: OwnedCreate<C>): Promise<HarnessSession<C>>;
+  create(options: UserCreateOptions<C>): Promise<HarnessSession<C>>;
 }
 
-/** Prefer sessions.for(verifiedOwner). The trusted root can create only with an explicit owner. */
+/** Prefer sessions.asUser(verifiedUserId). The trusted root can create only with an explicit user ID. */
 export interface ServerHarness<C = unknown> extends Harness<C> {
   readonly sessions: ServerSessions<C>;
 }
@@ -50,11 +50,11 @@ export async function createServerHarness<C = unknown>(
         ...config,
         workDir: config?.workDir ?? "/",
         defaults: config?.defaults ?? {},
-        policy: { ...config?.policy, requireOwnerKey: true, strictIsolation: true, allowInlineMcpSecrets: false },
+        policy: { ...config?.policy, requireUserId: true, strictIsolation: true, allowInlineMcpSecrets: false },
         eventPublication: "committed",
       },
       infrastructure: () => ({ ...parts, environment: new NullEnvironment() }),
-      // The harness verifies the owner before invoking any resolver.
+      // The harness checks the user ID before invoking any resolver.
       resolveBindings: resolveBindings as HarnessOptions<C>["resolveBindings"],
     });
   } catch (error) {

@@ -61,7 +61,7 @@ async function main(): Promise<void> {
     });
     check("the session knows both environments", session.core.environments.names.join(",") === "local,build");
     check("additional environments are not a reopen requirement", !session.requires.includes("additionalEnvironments"));
-    check("subagent access is part of the declaration", session.core.environments.subagentAccessFor("build") === "home-only");
+    check("subagent access is part of the declaration", session.core.environments.getSubagentAccess("build") === "home-only");
     const result = await session.prompt("write it on both");
     check("the run completes", result.status === "completed");
     check("the targeted write landed on build", readFileSync(join(build, "where.txt"), "utf8") === "build");
@@ -71,7 +71,7 @@ async function main(): Promise<void> {
     const bare = await harness.sessions.resume(session.id, { bindings: { environment: localEnv } });
     check("reopening without them keeps the declaration", bare.core.environments.names.join(",") === "local,build");
     check("the missing one is unavailable, not gone", bare.core.environments.get("build")?.available === false);
-    check("the declaration keeps its description and access", bare.core.environments.get("build")?.description === "the build machine" && bare.core.environments.subagentAccessFor("build") === "home-only");
+    check("the declaration keeps its description and access", bare.core.environments.get("build")?.description === "the build machine" && bare.core.environments.getSubagentAccess("build") === "home-only");
     await bare.close();
     check(
       "reopening with an undeclared name is refused",
@@ -85,7 +85,7 @@ async function main(): Promise<void> {
     check("reopening with it connects it again", again.core.environments.get("build")?.available === true);
     await again.updateEnvironments({ add: { test: { environment: new LocalEnvironment(local), description: "tests" } }, update: { build: { subagentAccess: null } } });
     check("updateEnvironments adds to the declaration", again.core.environments.names.join(",") === "local,build,test");
-    check("updateEnvironments clears a field with null", again.core.environments.subagentAccessFor("build") === "inherit");
+    check("updateEnvironments clears a field with null", again.core.environments.getSubagentAccess("build") === "inherit");
     check("updateEnvironments refuses removing the root", await rejectsWith(again.updateEnvironments({ remove: ["local"] }), HarnessConfigError));
     await again.close();
     const later = await harness.sessions.resume(session.id, { bindings: { environment: localEnv } });

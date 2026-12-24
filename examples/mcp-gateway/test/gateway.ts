@@ -45,9 +45,9 @@ const remote = await listen(upstream);
 const key = randomBytes(32);
 const vault = new Vault(pool, randomBytes(32), remote.origin);
 const gateway = new Gateway(vault, key, app.origin);
-const owner = "alice-" + randomUUID();
+const userId = "alice-" + randomUUID();
 const other = "bob-" + randomUUID();
-const runtime = await service(gateway, new Map([["login-a", owner], ["login-b", other]]));
+const runtime = await service(gateway, new Map([["login-a", userId], ["login-b", other]]));
 const work = "work@example.test";
 const personal = "personal@example.test";
 let expireNextCall = false;
@@ -121,7 +121,7 @@ async function send(id: string, input: string | { id: string; result: "allow" | 
 }
 
 async function assertPrivate(chat: string) {
-  const events = await runtime.sessions.for(owner).listEvents(chat, { limit: 1000 });
+  const events = await runtime.sessions.asUser(userId).listEvents(chat, { limit: 1000 });
   assert(events.data.some(e => e.type === "agent.tool_result"));
   const sources = new Map([
     ["logs", logs.join("\n")], ["API", responses.join("\n")], ["events", JSON.stringify(events)],
@@ -151,15 +151,15 @@ try {
   await api("chats/" + original, undefined, "login-b", 404);
   assert.equal(await status(first), 401);
   assert.equal(await status(first, "invalid"), 401);
-  const credential = await gateway.sign(owner, original, [first]);
+  const credential = await gateway.sign(userId, original, [first]);
   secrets.add(credential);
   assert.equal(await status(second, credential), 403);
-  assert.equal(await status(foreign, await gateway.sign(owner, original, [foreign])), 403);
-  assert.equal(await status(first, await new SignJWT({ ownerKey: owner, sessionId: original, connections: [first] })
+  assert.equal(await status(foreign, await gateway.sign(userId, original, [foreign])), 403);
+  assert.equal(await status(first, await new SignJWT({ userId, sessionId: original, connections: [first] })
     .setProtectedHeader({ alg: "HS256" }).setAudience("other").setExpirationTime("10m").sign(key)), 401);
-  assert.equal(await status(first, await new SignJWT({ ownerKey: owner, sessionId: original, connections: [first] })
+  assert.equal(await status(first, await new SignJWT({ userId, sessionId: original, connections: [first] })
     .setProtectedHeader({ alg: "HS384" }).setAudience("mcp-gateway").setExpirationTime("10m").sign(key)), 401);
-  output.log("PASS login, JWT audience and algorithm, owner and per-session mailbox scope");
+  output.log("PASS login, JWT audience and algorithm, user and per-session mailbox scope");
 
   expireNextCall = true;
   const one = await send(original, "Search both mailboxes for Atlas");
@@ -171,12 +171,12 @@ try {
   assert(attempts[0]!.token !== attempts[1]!.token);
   assert.equal(requests.filter(r => r.method === "initialize").length, 1);
   const { payload } = await jwtVerify(attempts[1]!.token, key);
-  assert.equal(payload.ownerKey, owner);
+  assert.equal(payload.userId, userId);
   assert.equal(payload.sessionId, original);
   assert.deepEqual(payload.connections, [first]);
   output.log("PASS expired session JWT replaced on the same MCP connection, tool ran once");
 
-  expiredAuthorization = "Bearer " + (await vault.access(owner, first))!.token;
+  expiredAuthorization = "Bearer " + (await vault.access(userId, first))!.token;
   const refreshes = mail.refreshes;
   // The stateless mail server answers authenticated GETs with 405.
   const statuses = await Promise.all(Array.from({ length: 8 }, () => status(first, credential)));
@@ -218,7 +218,7 @@ try {
   await fetch(remote.origin + "/cancel", { method: "POST", body: new URLSearchParams({ account: work }), redirect: "manual" });
   const failed = await send(chat, "Search work for Atlas");
   assert.match(failed.messages.at(-1).text, /Reconnect work@example.test/);
-  assert.equal((await vault.list(owner)).find(a => a.id === first)?.status, "reconnect");
+  assert.equal((await vault.list(userId)).find(a => a.id === first)?.status, "reconnect");
   assert.equal(await status(first, credential), 403);
   assert.equal(await connect(work, first), first);
   assert.match((await send(chat, "Search work for Atlas")).messages.at(-1).text, /Atlas project launch/);

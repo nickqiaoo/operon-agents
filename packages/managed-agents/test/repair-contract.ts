@@ -12,7 +12,7 @@ export async function checkRepairContract(work: SessionWork, peer: SessionWork) 
   const parentId = "repair_root", childId = "repair_child";
   const now = Date.now(), until = now + 60_000;
   const task: ManagedTask = {
-    taskId: "repair_task", agentId: "reviewer", parentId, childId, rootId: parentId, ownerKey: "repair",
+    taskId: "repair_task", agentId: "reviewer", parentId, childId, rootId: parentId, userId: "repair",
     runId: "run", toolCallId: "call", type: "review", route: [{ parent: "main", type: "review" }],
     prompt: "check", title: "Review", createdAt: now, deadline: now + 30_000, background: true, sent: false,
   };

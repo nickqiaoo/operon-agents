@@ -56,10 +56,10 @@ const says = (state: Snapshot, word: string) => state.chat.some(m => m.by !== "Y
 
 try {
   await api("", undefined, 401, "");
-  await api("", { name: "A", owner: "bob" }, 400);
+  await api("", { name: "A", userId: "bob" }, 400);
   const { id } = await api("", { name: "Alex", role: "Help with travel and correspondence." });
   const second = (await api("", { name: "Work" })).id;
-  const session = bots.service.for("alice");
+  const session = bots.service.asUser("alice");
   async function history(sessionId: string) {
     const { data, next_page } = await session.listEvents(sessionId, { limit: 1000 });
     assert.equal(next_page, null);
@@ -67,7 +67,7 @@ try {
   }
   await api("/" + id, undefined, 404, "bob-key");
   await api("/" + id + "/message", { key: randomUUID(), text: "hi" }, 404, "bob-key");
-  await assert.rejects(bots.service.for("bob").listTasks(id));
+  await assert.rejects(bots.service.asUser("bob").listTasks(id));
   await send(id, "Friday flights to Shanghai and a leave email");
   const waiting = await until(id, s => s.approvals.length === 1 && says(s, "drafting"));
   assert.equal(waiting.tasks.length, 2);
@@ -96,7 +96,7 @@ try {
   assert(!says(done, "16:30"));
   assert(!says(done, "Private coordination"));
   assert((await history(id)).some(e => e.type === "agent.message" && e.content[0]?.text.includes("Private coordination")));
-  console.log("PASS two background agents, live amendment, conversation and approval after two hours, completion, private speech and ownership");
+  console.log("PASS two background agents, live amendment, conversation and approval after two hours, completion, private speech and user isolation");
 
   let compacted = false;
   const unsubscribe = server.harness.sessions.onOpened(session => {
@@ -156,7 +156,9 @@ try {
   assert(finished.stopped);
   assert.deepEqual(finished.chat, paused.chat);
   const followUp = await send(second, "Tasks", "follow_up");
-  const resumed = await until(second, s => s.status === "idle" && says(s, "08:15"));
+  // send_to_user can commit before the worker marks the follow-up as consumed.
+  const resumed = await until(second, s => s.status === "idle" && says(s, "08:15") &&
+    s.chat.some(m => m.id === followUp.id && "disposition" in m && m.disposition === "consumed"));
   assert((await history(second)).some(e => e.id === followUp.id && e.type === "user.message" && e.mode === "follow_up"));
   assert(!resumed.stopped);
   console.log("PASS completion stays quiet after stop until a new user message");

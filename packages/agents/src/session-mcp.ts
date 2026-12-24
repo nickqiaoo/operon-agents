@@ -117,7 +117,7 @@ export function sessionMcpCapability(
   if (plan === undefined) return undefined;
   const options: McpServersCapabilityOptions = {
     sessionOptions: ctx.bindings.mcpRuntime,
-    ownerKey: ctx.ownerKey,
+    userId: ctx.userId,
     oauthService: sources.oauthService ?? (ctx.policy.strictIsolation === true ? undefined : ctx.shared.oauthService),
     allowedTransports: allowedMcpTransports(ctx.policy),
     credentials: ctx.bindings.mcpCredentials,

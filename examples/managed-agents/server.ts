@@ -64,12 +64,12 @@ const managed = createManagedServer({
   environments,
   work: new MemorySessionWork(),
   // This example has one demo account. A production authenticator returns the verified
-  // owner for each request, including event streams.
+  // user ID for each request, including event streams.
   authorize(request) {
     if (API_KEY !== undefined && request.headers.authorization !== `Bearer ${API_KEY}`) {
       throw new ManagedUnauthorizedError();
     }
-    return { ownerKey: "demo" };
+    return { userId: "demo" };
   },
 });
 await managed.listen(PORT);

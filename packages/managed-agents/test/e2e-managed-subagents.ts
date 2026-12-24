@@ -13,7 +13,7 @@ const repository = new MemorySessionRepository();
 const work = new MemorySessionWork();
 const metadataStore = new MemoryManagedSessionStore();
 const service = new SessionService({ metadataStore, work });
-const alice = service.for("alice");
+const alice = service.asUser("alice");
 const session = await alice.create({ agent: "default", environment_id: "default" });
 let rootId = session.id;
 const harness = await createServerHarness({
@@ -28,7 +28,7 @@ const opens: string[] = [];
 const worker = new SessionWorker({
   harness, metadataStore, work, concurrency: 1,
   environments: { resolve: (_, ctx) => {
-    assert.equal(ctx.ownerKey, "alice");
+    assert.equal(ctx.userId, "alice");
     if (ctx.sessionId !== rootId) {
       assert.equal(ctx.subagent?.rootSessionId, rootId);
       assert.equal(ctx.subagent?.parentSessionId, rootId);
@@ -133,7 +133,7 @@ try {
   const first = await alice.listTasks(session.id, { limit: 2 });
   const rest = await alice.listTasks(session.id, { page: first.next_page! });
   assert.equal(new Set([...first.data, ...rest.data].map(t => t.taskId)).size, 9);
-  await assert.rejects(service.for("bob").listTasks(session.id));
+  await assert.rejects(service.asUser("bob").listTasks(session.id));
   assert(!("prompt" in first.data[0]!));
   async function until(check: () => Promise<boolean>) {
     for (let i = 0; i < 300; i++) {

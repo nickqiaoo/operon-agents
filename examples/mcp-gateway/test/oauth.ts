@@ -32,10 +32,10 @@ try {
 
 const pool = await database(schema, process.env.GATEWAY_TEST_PG_URL);
 const key = randomBytes(32);
-const owner = "oauth-" + randomUUID();
+const userId = "oauth-" + randomUUID();
 const work = "work@example.test";
 const personal = "personal@example.test";
-const client = new Hono<{ Variables: { owner: string } }>();
+const client = new Hono<{ Variables: { userId: string } }>();
 const provider = new Hono();
 
 async function listen(fetch: Hono["fetch"]) {
@@ -85,7 +85,7 @@ const upstream = await listen(provider.fetch);
 const vault = new Vault(pool, key, upstream.url);
 const replica = new Vault(pool, key, upstream.url);
 client.use("/api/*", async (c, next) => {
-  c.set("owner", owner);
+  c.set("userId", userId);
   await next();
 });
 client.route("/", oauth(vault, app.url));
@@ -132,7 +132,7 @@ async function complete(flow: Awaited<ReturnType<typeof begin>>, cookie = flow.c
 
 async function connect(account: string, id?: string) {
   assert.equal(await complete(await begin(account, id)), "/");
-  return (await vault.list(owner)).find(c => c.account === account)!;
+  return (await vault.list(userId)).find(c => c.account === account)!;
 }
 
 async function stored(id: string) {
@@ -152,7 +152,7 @@ async function assertRevoked(refresh: string) {
 
 async function proxy(id: string) {
   const url = app.url + "/mcp/" + id;
-  const authorization = "Bearer " + await gateway.sign(owner, randomUUID(), [id]);
+  const authorization = "Bearer " + await gateway.sign(userId, randomUUID(), [id]);
   const response = await fetch(url, {
     signal: AbortSignal.timeout(5000),
     headers: {
@@ -223,14 +223,14 @@ try {
   const callbacks = await Promise.all([complete(flow), complete(flow)]);
   assert.deepEqual(callbacks.sort(), ["/", "/?error=Invalid or expired authorization. Start again in the same browser."]);
   assert.equal(grants.length, 1);
-  const [first] = await vault.list(owner);
+  const [first] = await vault.list(userId);
   assert(first);
   const duplicate = await connect(work);
   assert.deepEqual(duplicate, first);
   await assertRevoked(grants[0]!.refresh_token);
-  assert.equal((await vault.list(owner)).length, 1);
+  assert.equal((await vault.list(userId)).length, 1);
   assert.match(await complete(await begin(personal, first.id)), /different mailbox/);
-  assert.deepEqual(await vault.list(owner), [first]);
+  assert.deepEqual(await vault.list(userId), [first]);
   console.log("PASS single-use state, expiry, browser binding, duplicate grant and account pinning");
 
   const other = await connect(personal);
@@ -239,31 +239,31 @@ try {
   assert(row.sealed instanceof Uint8Array);
   for (const token of [grants.at(-1)!.access_token, grants.at(-1)!.refresh_token]) {
     assert(!Buffer.from(row.sealed).includes(token));
-    assert(!JSON.stringify(await vault.list(owner)).includes(token));
+    assert(!JSON.stringify(await vault.list(userId)).includes(token));
   }
-  await pool.query("UPDATE mail_connections SET owner_key=$2 WHERE id=$1", [other.id, owner + "-other"]);
-  await assert.rejects(vault.access(owner + "-other", other.id), /authenticat/i);
+  await pool.query("UPDATE mail_connections SET user_id=$2 WHERE id=$1", [other.id, userId + "-other"]);
+  await assert.rejects(vault.access(userId + "-other", other.id), /authenticat/i);
   const different = (await stored(first.id)).sealed;
-  await pool.query("UPDATE mail_connections SET owner_key=$2,sealed=$3 WHERE id=$1", [other.id, owner, different]);
-  await assert.rejects(vault.access(owner, other.id), /authenticat/i);
+  await pool.query("UPDATE mail_connections SET user_id=$2,sealed=$3 WHERE id=$1", [other.id, userId, different]);
+  await assert.rejects(vault.access(userId, other.id), /authenticat/i);
   await pool.query("UPDATE mail_connections SET sealed=$2 WHERE id=$1", [other.id, row.sealed]);
   assert.equal(await vault.access("someone-else", other.id), undefined);
-  console.log("PASS encrypted credentials are bound to both owner and connection");
+  console.log("PASS encrypted credentials are bound to both user and connection IDs");
 
-  const before = await vault.access(owner, other.id);
+  const before = await vault.access(userId, other.id);
   assert(before?.token);
   const refresh = grants.at(-1)!.refresh_token;
   await delay(1100);
   const previous = mail.refreshes;
   const readers = Array.from({ length: 12 }, (_, i) => i % 2 ? replica : vault);
-  const reads = await Promise.all(readers.map(v => v.access(owner, other.id)));
+  const reads = await Promise.all(readers.map(v => v.access(userId, other.id)));
   assert.equal(mail.refreshes, previous + 1);
   assert(reads[0]?.token && reads[0].token !== before.token);
   assert(reads.every(item => item?.token === reads[0]?.token));
   await assertRevoked(refresh);
-  await Promise.all(readers.map(v => v.access(owner, other.id, reads[0]!.token)));
+  await Promise.all(readers.map(v => v.access(userId, other.id, reads[0]!.token)));
   assert.equal(mail.refreshes, previous + 2);
-  await vault.reject(owner, other.id, reads[0].token);
+  await vault.reject(userId, other.id, reads[0].token);
   assert.equal((await stored(other.id)).status, "connected");
   console.log("PASS simultaneous expiry and forced retries each rotate once across Vault instances");
 
@@ -271,22 +271,22 @@ try {
     method: "POST", body: new URLSearchParams({ account: personal }), redirect: "manual",
   });
   assert.equal(cancel.status, 303);
-  assert.deepEqual(await vault.access(owner, other.id, grants.at(-1)!.access_token), { account: personal });
+  assert.deepEqual(await vault.access(userId, other.id, grants.at(-1)!.access_token), { account: personal });
   assert.equal((await stored(other.id)).status, "reconnect");
   assert.equal((await stored(other.id)).sealed, null);
   assert.deepEqual(await connect(personal, other.id), other);
-  await vault.reject(owner, other.id, grants.at(-1)!.access_token);
+  await vault.reject(userId, other.id, grants.at(-1)!.access_token);
   assert.equal((await stored(other.id)).status, "reconnect");
   assert.deepEqual(await connect(personal, other.id), other);
   assert.equal((await post("disconnect", other.id)).status, 200);
   assert.equal((await stored(other.id)).sealed, null);
-  assert.equal(await replica.access(owner, other.id), undefined);
+  assert.equal(await replica.access(userId, other.id), undefined);
   await assertRevoked(grants.at(-1)!.refresh_token);
   await proxy(first.id);
   assert.deepEqual(await connect(personal), other);
   upstream.server.close();
-  assert(await vault.disconnect(owner, other.id));
-  assert.equal(await vault.access(owner, other.id), undefined);
+  assert(await vault.disconnect(userId, other.id));
+  assert.equal(await vault.access(userId, other.id), undefined);
   assert.equal((await stored(other.id)).sealed, null);
   console.log("PASS reconnect after rejection, remote revocation and local disconnect even during outage");
 } finally {

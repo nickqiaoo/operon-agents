@@ -4,7 +4,7 @@
  *
  * Covers:
  *  - both registries are told which session they resolve for on every open — and never at
- *    create — with the server-stamped `ownerKey` and the client's `metadata`;
+ *    create — with the server-stamped `userId` and the client's `metadata`;
  *  - a multi-tenant worker refuses: an environment registry that resolves no environment, a
  *    harness holding process-wide MCP connections, an stdio MCP server, a token read from the
  *    process environment. Each refusal reaches `onError` and nothing runs;
@@ -75,7 +75,7 @@ async function scenario(name: string, options: FixtureOptions) {
     config: { eventPublication: "committed", policy: { strictIsolation: true }, defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
   const sessionWork = new MemorySessionWork();
-  const service = new SessionService({ metadataStore, work: sessionWork, ownerKey: "tenant-a" });
+  const service = new SessionService({ metadataStore, work: sessionWork, userId: "tenant-a" });
   const errors: string[] = [];
   const worker = new SessionWorker({
     harness,
@@ -106,7 +106,7 @@ async function scenario(name: string, options: FixtureOptions) {
 }
 
 const tenantOf = (context: ManagedSessionContext | undefined, sessionId: string): boolean =>
-  context?.sessionId === sessionId && context.ownerKey === "tenant-a" && context.metadata?.["vault"] === "vlt-a";
+  context?.sessionId === sessionId && context.userId === "tenant-a" && context.metadata?.["vault"] === "vlt-a";
 
 async function main(): Promise<void> {
   // ── a well-formed multi-tenant session runs, and the registries know whose it is ──

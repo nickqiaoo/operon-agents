@@ -91,10 +91,10 @@ export interface BackgroundManagerRuntime {
    * root environment only.
    */
   readonly environments?: readonly Environment[];
-  /** The main conversation's inbox, and the only one without `inboxFor`. */
+  /** The main conversation's inbox, and the only one without `getInbox`. */
   readonly steer?: SteerBus;
-  /** The inbox of the frame a task was started from (`SessionContext.inboxFor`). */
-  readonly inboxFor?: SessionContext["inboxFor"];
+  /** The inbox of the frame a task was started from (`SessionContext.getInbox`). */
+  readonly getInbox?: SessionContext["getInbox"];
   readonly events?: EventSink;
   readonly sessionId?: string;
   readonly address?: string;
@@ -189,7 +189,7 @@ export class BackgroundManager implements BackgroundSpawner {
   private readonly now: () => number;
 
   private steer?: SteerBus;
-  private inboxes?: SessionContext["inboxFor"];
+  private inboxes?: SessionContext["getInbox"];
   private events?: EventSink;
   private sessionId = "";
   private address = "main";
@@ -224,7 +224,7 @@ export class BackgroundManager implements BackgroundSpawner {
     this.environment = runtime.environment;
     this.environments = runtime.environments ?? [];
     this.steer = runtime.steer;
-    this.inboxes = runtime.inboxFor;
+    this.inboxes = runtime.getInbox;
     this.events = runtime.events;
     this.sessionId = runtime.sessionId ?? "";
     this.address = runtime.address ?? "main";

@@ -2,9 +2,9 @@ import type { Account } from "./data.ts";
 import { Threads } from "./threads.ts";
 
 // The Managed creation key returns the same session after a lost receipt.
-// Only product rows establish ownership. Session metadata is user-supplied.
+// Only product rows identify the user. Session metadata is user-supplied.
 export async function recover(account: Account) {
-  const missing = await account.rows<{ id: string; name: string }>("SELECT id,name FROM projects WHERE owner=$1 AND main_id IS NULL");
+  const missing = await account.rows<{ id: string; name: string }>("SELECT id,name FROM projects WHERE user_id=$1 AND main_id IS NULL");
   for (const row of missing) await account.bindMain(row.id, row.name);
   for (const p of await account.list()) {
     const threads = new Threads(account, p.id);

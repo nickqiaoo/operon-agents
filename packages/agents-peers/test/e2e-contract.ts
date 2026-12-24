@@ -265,14 +265,14 @@ for (const managed of [false, true]) {
   if (managed) await stopped(f, true);
   await approval(f);
   if (managed) {
-    const other = f.harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE).for("bob");
+    const other = f.harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE).asUser("bob");
     const member = (await f.net.list())[0]!;
     assert.deepEqual(await other.list(), []);
     await assert.rejects(other.getMemberHistory(member.agentId));
     assert.equal((await other.send(call(member.sessionId), { to: "backend", message: "fake" })).status, "failed");
     await assert.rejects(other.addMember((await other.createTeam({ name: "other" })).id, { sessionId: member.sessionId, name: "fake" }));
     await assert.rejects(f.net.createTeam({ name: "evil" }, { ...call(member.sessionId), address: "main/child" }));
-    console.log("PASS single worker slot, worker change, owner and root isolation");
+    console.log("PASS single worker slot, worker change, user and root isolation");
   }
 }
 

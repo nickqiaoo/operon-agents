@@ -90,7 +90,7 @@ const REJECT = /^\s*(reject(ed)?|no(pe)?|deny|denied|don'?t|stop|拒绝|不行|�
  *  the reason: the agent reads why and can ask again, whereas a guessed approval cannot be
  *  undone. A question gets the whole reply as text; the server hands it to every question the
  *  call asked, as a freeform answer. */
-export function answersFor(pending: readonly BlockingEvent[], reply: string): ManagedInputEvent[] {
+export function buildAnswers(pending: readonly BlockingEvent[], reply: string): ManagedInputEvent[] {
   const text = reply.trim();
   return pending.map((entry): ManagedInputEvent => {
     if (entry.type === "agent.tool_use") {

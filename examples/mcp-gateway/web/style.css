@@ -121,7 +121,7 @@ dt { color: var(--muted) }
   width: min(720px, 100% - 36px); margin: 4px 0 max(24px, env(safe-area-inset-bottom));
   border-radius: 28px; background: var(--card); border: 1px solid var(--line); box-shadow: var(--shadow);
 }
-textarea { resize: none; min-width: 0; flex: 1; padding: 6px 0; max-height: 25dvh; outline: none }
+textarea { resize: none; min-width: 0; flex: 1; padding: 6px 0; line-height: 24px; max-height: 25dvh; outline: none }
 #compose:focus-within { border-color: var(--focus) }
 ::placeholder { color: var(--muted) }
 #error, #notice { color: var(--danger); overflow-wrap: anywhere }

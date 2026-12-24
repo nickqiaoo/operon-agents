@@ -199,23 +199,28 @@ async function suite(url: string, mysql: boolean) {
     await store.update("m1", { title: "renamed" });
     check("metadata: update round-trips", (await store.get("m1"))?.title === "renamed");
     check("metadata: list", (await store.list({ limit: 5, order: "desc" })).data.some((m) => m.sessionId === "m1"));
+    const scope = { userId: "Acme" };
+    await store.update("m1", { title: "hidden" }, scope);
+    check("scope: a NULL user_id grants no read or write access", !(await store.get("m1", scope))
+      && !(await store.list({ ...scope, limit: 5, order: "desc" })).data.some(m => m.sessionId === "m1")
+      && (await store.get("m1"))?.title === "renamed");
     await store.markDeleted("m1");
     await store.purge("m1");
     const api = new SessionService({ metadataStore: store, work: workerStore("api") });
-    const tenant = api.for("Acme");
-    const foreign = api.for("acme");
-    for (const id of ["x", "y", "z"]) await store.create({ ...doc, sessionId: id, ownerKey: "Acme", agent: {id: "a", version: "4"} });
+    const tenant = api.asUser("Acme");
+    const foreign = api.asUser("acme");
+    for (const id of ["x", "y", "z"]) await store.create({ ...doc, sessionId: id, userId: "Acme", agent: {id: "a", version: "4"} });
     await foreign.create({ agent: "agent", environment_id: "env" });
     const first = await tenant.list({ limit: 1 });
     await tenant.delete("z");
     await tenant.delete("z");
-    check("delete: retained, hidden and owner scoped", !(await store.get("z")) &&
-      (await store.get("z", { ownerKey: "Acme", includeDeleted: true }))?.deletedAt !== undefined &&
-      !(await store.get("z", { ownerKey: "acme", includeDeleted: true })));
+    check("delete: retained, hidden and user scoped", !(await store.get("z")) &&
+      (await store.get("z", { userId: "Acme", includeDeleted: true }))?.deletedAt !== undefined &&
+      !(await store.get("z", { userId: "acme", includeDeleted: true })));
     const second = await tenant.list({ page: first.next_page!, limit: 1 });
     check("page: tied timestamps, deleted cursor", first.data[0]?.id === "z" && second.data[0]?.id === "y");
-    check("scope: case sensitive owner", (await foreign.list()).data.length === 1);
-    await store.update("x", {title:"foreign"}, {ownerKey:"acme"});
+    check("scope: case sensitive user ID", (await foreign.list()).data.length === 1);
+    await store.update("x", {title:"foreign"}, {userId:"acme"});
     check("scope: no foreign writes", (await store.get("x"))?.title === undefined);
     await Promise.all([tenant.update("x", { title: "hello" }), tenant.update("x", { metadata: { n: 3 } })]);
     const x = await tenant.retrieve("x");
@@ -246,10 +251,10 @@ async function suite(url: string, mysql: boolean) {
   async function indexedPage() {
     // A late page in a multi-tenant catalog. Inspect the actual SQL the service issues.
     const records = Array.from({ length: 20000 }, (_, i) =>
-      `('id_${i}', 'owner_${i % 100}', 'agent', 'env', ${i}, ${i})`);
+      `('id_${i}', 'user_${i % 100}', 'agent', 'env', ${i}, ${i})`);
     for (let i = 0; i < records.length; i += 1000) {
       await pool.query(`INSERT INTO ${metadataTable}
-        (id, owner_key, agent_id, environment_id, created_at, updated_at) VALUES ${records.slice(i, i + 1000).join(",")}`);
+        (id, user_id, agent_id, environment_id, created_at, updated_at) VALUES ${records.slice(i, i + 1000).join(",")}`);
     }
     await pool.query((mysql ? "ANALYZE TABLE " : "ANALYZE ") + metadataTable);
     const queries: { sql: string; values: unknown[] }[] = [];
@@ -267,7 +272,7 @@ async function suite(url: string, mysql: boolean) {
       },
     };
     const service = new SessionService({
-      ownerKey: "owner_41",
+      userId: "user_41",
       metadataStore: mysql
         ? new MysqlManagedSessionStore({ pool: mysqlTrace, table: metadataTable })
         : new PgManagedSessionStore({ pool: pgTrace, table: metadataTable }),
@@ -283,10 +288,10 @@ async function suite(url: string, mysql: boolean) {
     if (myPool) {
       const [plan] = await myPool.query("EXPLAIN " + sql, values);
       const row = (plan as { key: string; Extra: string }[])[0]!;
-      check("catalog: owner index without filesort", row.key === "idx_owner_list" && !row.Extra?.includes("filesort"));
+      check("catalog: user index without filesort", row.key === "idx_user_list" && !row.Extra?.includes("filesort"));
     } else {
       const plan = (await pgPool!.query("EXPLAIN " + sql, values)).rows.map(r => r["QUERY PLAN"]).join(" ");
-      check("catalog: scoped index range scan", plan.includes(metadataTable + "_owner_list") && plan.includes("ROW(created_at, id)"));
+      check("catalog: scoped index range scan", plan.includes(metadataTable + "_user_list") && plan.includes("ROW(created_at, id)"));
     }
   }
 
@@ -297,7 +302,7 @@ async function suite(url: string, mysql: boolean) {
     const root = mkdtempSync(join(tmpdir(), "worker-transfer-"));
     const faux = registerFauxProvider();
     const api = workerStore("api");
-    const service = new SessionService({ work: api, metadataStore: sessionStore() }).for("alice");
+    const service = new SessionService({ work: api, metadataStore: sessionStore() }).asUser("alice");
     const fault = new Error("injected output disconnect");
     const errors: unknown[] = [];
     const questionAgent = new Agent({
@@ -370,7 +375,7 @@ async function suite(url: string, mysql: boolean) {
             return !!(await repository.get(session.id))?.deletedAt && !await api.peek(session.id);
           });
           check("delete: runtime hidden and SQL history retained", !(await sessionStore().get(session.id)) &&
-            (await sessionStore().get(session.id, { ownerKey: "alice", includeDeleted: true }))?.deletedAt !== undefined &&
+            (await sessionStore().get(session.id, { userId: "alice", includeDeleted: true }))?.deletedAt !== undefined &&
             (await api.listEvents(session.id, { limit: 100 })).data.length === history.length && calls === 1);
         } finally { await first.stop(); await next.stop(); }
       }

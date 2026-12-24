@@ -13,16 +13,16 @@ const mailPort = Number(process.env.MAIL_PORT ?? 5282);
 const hostname = "127.0.0.1";
 const origin = "http://" + hostname + ":" + port;
 const mailOrigin = "http://" + hostname + ":" + mailPort;
-const owners = new Map<string, string>();
+const userIdsByToken = new Map<string, string>();
 if (process.env.GATEWAY_TOKENS) {
   const tokens = z.record(z.string().min(1), z.string().min(12)).parse(JSON.parse(process.env.GATEWAY_TOKENS));
-  for (const [owner, token] of Object.entries(tokens)) {
-    if (owners.has(token)) throw new Error("Tokens must be unique.");
-    owners.set(token, owner);
+  for (const [userId, token] of Object.entries(tokens)) {
+    if (userIdsByToken.has(token)) throw new Error("Tokens must be unique.");
+    userIdsByToken.set(token, userId);
   }
 } else {
   const token = randomBytes(24).toString("base64url");
-  owners.set(token, "local");
+  userIdsByToken.set(token, "local");
   console.log("Local sign-in token", token);
 }
 
@@ -34,7 +34,7 @@ const vault = new Vault(pool, vaultKey, mailOrigin);
 const gateway = new Gateway(vault, gatewayKey, origin);
 const mail = new MockMail(origin + "/oauth/callback");
 const upstream = serve({ hostname, port: mailPort, fetch: mail.app.fetch });
-const runtime = await service(gateway, owners);
+const runtime = await service(gateway, userIdsByToken);
 const server = serve({ hostname, port, fetch: runtime.app.fetch });
 console.log("MCP Gateway", origin, "· Local mail simulator", mailOrigin);
 

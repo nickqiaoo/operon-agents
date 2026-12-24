@@ -71,10 +71,10 @@ shows the format.
 | --- | --- |
 | `PORT` | Loopback HTTP port, default `5262` |
 | `DATABASE_URL` | A dedicated PostgreSQL database. Omit to use PGlite with the same SQL. |
-| `PROJECT_USERS` | JSON array of distinct owners and bearer tokens |
+| `PROJECT_USERS` | JSON array of distinct `userId` and `token` pairs |
 | `PROJECT_MODEL` | Optional `provider/model` identifier. Requires explicit `PROJECT_USERS` and the provider's credentials. |
 
-The server derives the owner from the token. The browser keeps it in session
+The server derives the user ID from the token. The browser keeps the token in session
 storage. Replace the demo token with long random tokens before using a real
 model. Keep this example on loopback or behind authenticated HTTPS. Start with
 a fresh database and keep each service's Managed work queue separate.

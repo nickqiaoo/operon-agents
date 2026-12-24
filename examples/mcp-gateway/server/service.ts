@@ -9,7 +9,7 @@ import { demoModel } from "./demo.ts";
 import type { Gateway } from "./gateway.ts";
 import { http } from "./http.ts";
 
-export async function service(gateway: Gateway, owners: ReadonlyMap<string, string>) {
+export async function service(gateway: Gateway, userIdsByToken: ReadonlyMap<string, string>) {
   const pool = gateway.vault.pool;
   const metadataStore = new PgManagedSessionStore({ pool });
   const work = new PgSessionWork({ pool, ownerId: randomUUID() });
@@ -46,7 +46,7 @@ export async function service(gateway: Gateway, owners: ReadonlyMap<string, stri
     claimIntervalMs: 100, inputPollIntervalMs: 100,
     onError: (_error, id) => console.error("Mail worker error", id),
   });
-  const app = await http(gateway, sessions, owners);
+  const app = await http(gateway, sessions, userIdsByToken);
   await worker.start();
   return {
     app, sessions,

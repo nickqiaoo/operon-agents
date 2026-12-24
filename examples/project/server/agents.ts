@@ -59,7 +59,7 @@ export class Agents {
   constructor(private readonly accounts: ReadonlyMap<string, Account>, private readonly model: string) {}
 
   async resolve(session: ManagedSessionContext) {
-    const account = found(this.accounts.get(session.ownerKey!));
+    const account = found(this.accounts.get(session.userId!));
     const { project, thread } = await account.identity(session.sessionId);
     const instructions = thread
       ? `Work on the assignments in "${thread.title}". Your final answer goes to the coordinator automatically. Delegation does not grant permission to publish.`

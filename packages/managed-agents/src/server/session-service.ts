@@ -58,8 +58,8 @@ export interface SessionServiceOptions {
   readonly work: SessionWork;
   /** The session records. MUST be the store the workers read them from. */
   readonly metadataStore: ManagedSessionStore;
-  /** Pre-bind one owner. A multi-user API binds each authenticated request with `for()`. */
-  readonly ownerKey?: string;
+  /** Bind to one user, or use `asUser(userId)` for each authenticated request. */
+  readonly userId?: string;
   /** Where workers publish live events. Required for `stream`; history works without it. */
   readonly broadcaster?: EventBroadcaster;
   /**
@@ -75,7 +75,7 @@ export interface CreateValidationContext {
   readonly sessionId: string;
   readonly agent: AgentRef;
   readonly environment: EnvironmentRef;
-  readonly ownerKey?: string;
+  readonly userId?: string;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
@@ -87,29 +87,28 @@ export interface StreamEventsOptions {
 export class SessionService {
   private readonly work: SessionWork;
   private readonly metadata: ManagedSessionStore;
-  private readonly ownerKey: string | undefined;
+  private readonly userId: string | undefined;
   private readonly broadcaster: EventBroadcaster | undefined;
   private readonly validateCreate: SessionServiceOptions["validateCreate"];
 
   constructor(options: SessionServiceOptions) {
     this.work = options.work;
     this.metadata = options.metadataStore;
-    if (options.ownerKey !== undefined && (typeof options.ownerKey !== "string" || !options.ownerKey.trim())) {
-      throw new ManagedInvalidRequestError("Missing ownerKey");
+    if (options.userId !== undefined && (typeof options.userId !== "string" || !options.userId.trim())) {
+      throw new ManagedInvalidRequestError("Missing userId");
     }
-    this.ownerKey = options.ownerKey;
+    this.userId = options.userId;
     this.broadcaster = options.broadcaster;
     this.validateCreate = options.validateCreate;
   }
 
-  /** This service as one owner sees it: every read and write is confined to their sessions.
-   *  Stateless, so make one per request; views share the work table and broadcaster. */
-  for(ownerKey: string): SessionService {
-    if (typeof ownerKey !== "string" || !ownerKey.trim() || (this.ownerKey !== undefined && this.ownerKey !== ownerKey)) {
-      throw new ManagedInvalidRequestError("Invalid session owner");
+  /** Restrict all reads and writes to this user's sessions. Views share the work table and broadcaster. */
+  asUser(userId: string): SessionService {
+    if (typeof userId !== "string" || !userId.trim() || (this.userId !== undefined && this.userId !== userId)) {
+      throw new ManagedInvalidRequestError("Invalid session userId");
     }
     return new SessionService({
-      ownerKey, work: this.work, metadataStore: this.metadata,
+      userId, work: this.work, metadataStore: this.metadata,
       broadcaster: this.broadcaster, validateCreate: this.validateCreate,
     });
   }
@@ -125,7 +124,7 @@ export class SessionService {
     const input = parseRequest(CreateSessionRequestSchema, request);
     const { reportTo, operationId } = options;
     if (reportTo !== undefined || operationId !== undefined) {
-      if (!this.ownerKey) throw new ManagedInvalidRequestError("Host creation requires owner scope");
+      if (!this.userId) throw new ManagedInvalidRequestError("Host creation requires user scope");
       if (operationId !== undefined && (!operationId.trim() || input.initial_events?.length)) {
         throw new ManagedInvalidRequestError("Idempotent creation requires a key and an empty session");
       }
@@ -133,16 +132,16 @@ export class SessionService {
         throw new ManagedConflictError("Report destination is archived");
     }
     const sessionId = "sesn_" + (operationId === undefined ? randomUUID().replaceAll("-", "") :
-      createHash("sha256").update(JSON.stringify([this.ownerKey, operationId])).digest("hex").slice(0, 32));
+      createHash("sha256").update(JSON.stringify([this.userId, operationId])).digest("hex").slice(0, 32));
     await this.validateCreate?.({
       sessionId,
       agent: input.agent,
       environment: { id: input.environment_id },
-      ...(this.ownerKey !== undefined ? { ownerKey: this.ownerKey } : {}),
+      ...(this.userId !== undefined ? { userId: this.userId } : {}),
       ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
     });
     // Registration precedes visibility. Public writes can now update an existing
-    // row atomically, even if deletion finished after their ownership check.
+    // row atomically, even if deletion finished after their user ID check.
     if (reportTo !== undefined && !this.work.register) throw new ManagedInvalidRequestError("Work store lacks report registration");
     await this.work.register?.(sessionId, reportTo);
     if (operationId !== undefined && (await this.work.reportState(sessionId))?.to !== reportTo) {
@@ -156,7 +155,7 @@ export class SessionService {
       createdAt: now,
       updatedAt: now,
       ...(input.title !== undefined ? { title: input.title } : {}),
-      ...(this.ownerKey !== undefined ? { ownerKey: this.ownerKey } : {}),
+      ...(this.userId !== undefined ? { userId: this.userId } : {}),
       ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
     };
     const claimed = await this.metadata.create(metadata);
@@ -185,7 +184,7 @@ export class SessionService {
     }
     const order = options.order ?? "desc";
     const page = await this.metadata.list({
-      ownerKey: this.ownerKey, limit, order,
+      userId: this.userId, limit, order,
       cursor: options.page === undefined ? undefined : decodePage(options.page, order),
     });
     const ids = page.data.filter(m => m.archivedAt === undefined).map(m => m.sessionId);
@@ -198,7 +197,7 @@ export class SessionService {
 
   async update(id: string, request: UpdateManagedSessionRequest): Promise<ManagedSessionResource> {
     const input = parseRequest(UpdateSessionRequestSchema, request);
-    await this.metadata.update(id, input, { ownerKey: this.ownerKey });
+    await this.metadata.update(id, input, { userId: this.userId });
     return this.retrieve(id);
   }
 
@@ -216,7 +215,7 @@ export class SessionService {
           await this.work.tasks?.cancelRoot(id, lease.fence);
           await discardInbox(this.work, lease);
           await this.work.refreshes?.schedule(id, null, lease.fence);
-          await this.metadata.archive(id, { ownerKey: this.ownerKey });
+          await this.metadata.archive(id, { userId: this.userId });
           break;
         } finally { await lease.release(); }
       }
@@ -263,14 +262,14 @@ export class SessionService {
       // The work row is also the admission gate. A concurrent append either
       // wins this row first and blocks termination or sees a terminal session.
       await lease.terminate();
-      await this.metadata.archive(id, { ownerKey: this.ownerKey });
+      await this.metadata.archive(id, { userId: this.userId });
       await this.work.refreshes?.schedule(id, null, lease.fence);
       await this.work.tasks?.cancelRoot(id, lease.fence);
       if (action === "delete") {
         // Reserve the wake while the lease still excludes workers. If this fails
-        // the archived row is still visible and the owner can retry the delete.
+        // the archived row is still visible and the user can retry the delete.
         await this.work.wake(id);
-        if (!await this.metadata.markDeleted(id, { ownerKey: this.ownerKey })) throw new ManagedSessionNotFoundError(id);
+        if (!await this.metadata.markDeleted(id, { userId: this.userId })) throw new ManagedSessionNotFoundError(id);
         lease.assertCurrent();
       } else if (lease.state === "terminated") {
         // A concurrent delete may have sealed the row after archive's initial read.
@@ -291,8 +290,8 @@ export class SessionService {
    * deleted as well. Only the host decides whether to physically purge stored data.
    */
   async delete(id: string): Promise<void> {
-    const metadata = await this.metadata.get(id, { ownerKey: this.ownerKey, includeDeleted: true });
-    if (!metadata || (this.ownerKey !== undefined && metadata.ownerKey !== this.ownerKey)) throw new ManagedSessionNotFoundError(id);
+    const metadata = await this.metadata.get(id, { userId: this.userId, includeDeleted: true });
+    if (!metadata || (this.userId !== undefined && metadata.userId !== this.userId)) throw new ManagedSessionNotFoundError(id);
     if (metadata.deletedAt === undefined) await this.seal(id, "delete");
   }
 
@@ -315,7 +314,7 @@ export class SessionService {
   /** Change host-side session bindings between opens. A concurrent send may enter
    * the inbox, but its worker cannot assemble the old toolset during the change. */
   async withIdleSession<T>(id: string, action: () => Promise<T>): Promise<T> {
-    if (!this.ownerKey) throw new ManagedInvalidRequestError("Changing bindings requires owner scope");
+    if (!this.userId) throw new ManagedInvalidRequestError("Changing bindings requires user scope");
     const { status } = await this.retrieve(id);
     if (status === "terminated") throw new ManagedConflictError("Session is archived");
     const lease = status === "idle" ? await this.work.acquire(id) : undefined;
@@ -339,7 +338,7 @@ export class SessionService {
   }
 
   async delegate(id: string, input: { operationId: string; text: string; mode?: MessageMode }): Promise<{ messageId: string }> {
-    if (!this.ownerKey || !input.operationId.trim()) throw new ManagedInvalidRequestError("Delegation requires owner scope and a key");
+    if (!this.userId || !input.operationId.trim()) throw new ManagedInvalidRequestError("Delegation requires user scope and a key");
     if ((await this.requireMetadata(id)).archivedAt !== undefined) throw new ManagedConflictError("Session is archived");
     const from = (await this.work.reportState(id))?.to ?? "main";
     const messageId = "delegate_" + createHash("sha256").update(JSON.stringify([id, input.operationId])).digest("hex");
@@ -355,14 +354,14 @@ export class SessionService {
 
   /** Authenticated host integrations only. Scope the service before accepting producer input. */
   async deliverExternal(id: string, input: ManagedExternalEvent, options?: { capacity: number }): Promise<string> {
-    if (!this.ownerKey) throw new ManagedInvalidRequestError("External events require owner scope");
+    if (!this.userId) throw new ManagedInvalidRequestError("External events require user scope");
     const metadata = await this.requireMetadata(id);
     if (metadata.archivedAt !== undefined) throw new ManagedConflictError("Session is archived");
     const delivery = parseRequest(ExternalEventSchema, input);
     if (Buffer.byteLength(JSON.stringify(delivery)) > 256 * 1024) {
       throw new ManagedInvalidRequestError("External event exceeds 256 KiB");
     }
-    const key = [this.ownerKey, id, delivery.type, delivery.source, delivery.event_id];
+    const key = [this.userId, id, delivery.type, delivery.source, delivery.event_id];
     const eventId = "sevt_ext_" + createHash("sha256").update(JSON.stringify(key)).digest("hex");
     const event = { ...delivery, id: eventId, processed_at: null };
     if (options && (delivery.source !== "peer" || !Number.isSafeInteger(options.capacity) || options.capacity < 1)) {
@@ -385,12 +384,12 @@ export class SessionService {
 
   /** Resolve the owning session while its child is running. */
   async taskRoot(id: string): Promise<string | undefined> {
-    if (!this.ownerKey) throw new ManagedInvalidRequestError("Task lookup requires owner scope");
+    if (!this.userId) throw new ManagedInvalidRequestError("Task lookup requires user scope");
     const task = await this.work.tasks?.active(id);
-    return task?.ownerKey === this.ownerKey ? task.rootId : undefined;
+    return task?.userId === this.userId ? task.rootId : undefined;
   }
 
-  /** Owner-scoped subagent history. No internal session IDs, prompts or full result bodies. */
+  /** User-scoped subagent history. No internal session IDs, prompts or full result bodies. */
   async listTasks(id: string, options: { limit?: number; page?: string } = {}) {
     await this.requireMetadata(id);
     const limit = options.limit ?? 20;
@@ -483,7 +482,7 @@ export class SessionService {
   private admission(id: string) {
     if (this.work.distributed) return "existing" as const;
     return async () => {
-      const row = await this.metadata.get(id, { ownerKey: this.ownerKey });
+      const row = await this.metadata.get(id, { userId: this.userId });
       return !!row && row.archivedAt === undefined;
     };
   }
@@ -534,9 +533,9 @@ export class SessionService {
   }
 
   private async requireMetadata(id: string): Promise<ManagedSessionMetadata> {
-    const metadata = await this.metadata.get(id, { ownerKey: this.ownerKey });
+    const metadata = await this.metadata.get(id, { userId: this.userId });
     // Soft-deleted sessions are hidden, including their task and event endpoints.
-    if (metadata === undefined || metadata.deletedAt !== undefined || (this.ownerKey !== undefined && metadata.ownerKey !== this.ownerKey)) throw new ManagedSessionNotFoundError(id);
+    if (metadata === undefined || metadata.deletedAt !== undefined || (this.userId !== undefined && metadata.userId !== this.userId)) throw new ManagedSessionNotFoundError(id);
     return metadata;
   }
 }

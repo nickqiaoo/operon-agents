@@ -104,7 +104,7 @@ export type ManagedInputEvent =
 /** Trusted server input only. Deliberately excluded from ManagedInputEvent and HTTP request schemas. */
 export type ManagedExternalEvent = {
   readonly source: string;
-  /** Retry key supplied by the producer, scoped to the owner, session, source and type. */
+  /** Retry key supplied by the producer, scoped to the user, session, source and type. */
   readonly event_id: string;
 } & (
   | { readonly type: "external.message"; readonly text: string; readonly mode?: MessageMode; readonly actor?: string; readonly replyTo?: string }

@@ -20,7 +20,7 @@ async function fixture() {
   const repo = new MemorySessionRepository();
   const work = new MemorySessionWork();
   const metadataStore = new MemoryManagedSessionStore();
-  const service = new SessionService({ work, metadataStore }).for("alice");
+  const service = new SessionService({ work, metadataStore }).asUser("alice");
   const { id } = await service.create({ agent: "default", environment_id: "default" });
   const harness = await createServerHarness({ ...faux.harnessModel(), infrastructure: () => ({ sessionRepository: repo }) });
   const errors: unknown[] = [];
@@ -43,7 +43,7 @@ async function resumeBeforeFollowUp() {
   await using f = await fixture();
   const sent = await f.service.sendEvents(f.id, { events: [message("original work")] });
   const previous = await createServerHarness({ ...f.faux.harnessModel(), infrastructure: () => ({ sessionRepository: f.repo }) });
-  const old = await previous.sessions.for("alice").create({ id: f.id, workDir: "/" });
+  const old = await previous.sessions.asUser("alice").create({ id: f.id, workDir: "/" });
   const store = old.core.store!;
   await store.appendRecord({ type: "event.lifecycle", address: "main", event: { type: "turn.started", turnId: "old" } });
   await store.appendRecord({ type: "context.append_message", address: "main",

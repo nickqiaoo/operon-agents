@@ -41,7 +41,7 @@ Reconnect a mailbox when its grant expires or is rejected.
    The original chat works again. **Disconnect** removes the stored tokens and
    blocks the next request immediately.
 
-Each chat captures its owner's connected account IDs at creation. Start a new
+Each chat captures the user's connected account IDs at creation. Start a new
 chat to use a newly added mailbox. Connecting the same mailbox again preserves
 its ID. The simulator is shared by everyone using this local example.
 
@@ -52,7 +52,7 @@ Export variables before starting. See [the sample settings](.env.example).
 | Variable | Effect |
 | --- | --- |
 | `PORT`, `MAIL_PORT` | Gateway and simulated provider ports. Defaults are 5281 and 5282. |
-| `GATEWAY_TOKENS` | JSON object mapping stable owner IDs to distinct sign-in tokens of at least 12 characters. |
+| `GATEWAY_TOKENS` | JSON object mapping stable user IDs to distinct sign-in tokens of at least 12 characters. |
 | `DATABASE_URL` | Optional dedicated PostgreSQL database. Embedded PGlite uses the same SQL by default. |
 | `VAULT_KEY`, `GATEWAY_KEY` | Two independent 32-byte keys in base64. Generate each with `openssl rand -base64 32`. Both are required for external PostgreSQL. |
 
@@ -63,19 +63,20 @@ Managed work queue stays separate from other examples.
 
 ## How a call reaches the mailbox
 
-- `oauth.ts` uses PKCE and a single-use, ten-minute state bound to the owner
+- `oauth.ts` uses PKCE and a single-use, ten-minute state bound to the user ID
   and an HttpOnly browser cookie. `vault.ts` stores access and refresh tokens
-  together under AES-256-GCM, with the owner and connection ID as authenticated
+  together under AES-256-GCM, with the user ID and connection ID as authenticated
   data. It locks one connection row while rotating tokens.
 - `agents.ts` exposes `mail_work` and `mail_personal` separately. The live
-  credential provider signs a ten-minute JWT for the owner, session and allowed
+  credential provider signs a ten-minute JWT for the user, session and allowed
   connections. The host requires approval for each `send_mail` call.
-- `gateway.ts` verifies the JWT, checks ownership and connection status on
+- `gateway.ts` verifies the JWT, checks the user ID and connection status on
   every request, then forwards to the configured mail service. An expired JWT
   returns HTTP 401 so the MCP client can sign again and retry in place. An
   upstream 401 triggers one vault refresh and retry. If access still fails,
   the mailbox needs authorization. Tool calls return a readable error and
-  other requests return 403. Upstream 404 responses pass through.
+  other requests return 403, including the handshake when a chat reopens. The
+  agent's instructions explain what that means. Upstream 404 responses pass through.
 
 To use a real provider, replace the simulator with fixed OAuth and MCP endpoints,
 register the callback and scopes, and adapt the token exchange, account identity,

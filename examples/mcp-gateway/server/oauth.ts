@@ -9,20 +9,20 @@ const digest = (value: string) => createHash("sha256").update(value).digest("bas
 const callback = "/oauth/callback";
 
 export function oauth(vault: Vault, origin: string) {
-  const app = new Hono<{ Variables: { owner: string } }>();
+  const app = new Hono<{ Variables: { userId: string } }>();
   const redirect = origin + callback;
   app.post("/api/connect", async c => {
-    const owner = c.var.owner;
+    const userId = c.var.userId;
     const { id } = z.strictObject({ id: z.uuid().optional() }).parse(await c.req.json());
-    if (id && !(await vault.list(owner)).some(account => account.id === id)) {
+    if (id && !(await vault.list(userId)).some(account => account.id === id)) {
       return c.json({ error: "Unknown connection." }, 403);
     }
     const state = nonce();
     const browser = nonce();
     const verifier = nonce();
     await vault.pool.query("DELETE FROM mail_authorizations WHERE expires_at <= now()");
-    await vault.pool.query(`INSERT INTO mail_authorizations (state,owner_key,browser_hash,verifier,connection_id)
-      VALUES ($1,$2,$3,$4,$5)`, [state, owner, digest(browser), verifier, id ?? null]);
+    await vault.pool.query(`INSERT INTO mail_authorizations (state,user_id,browser_hash,verifier,connection_id)
+      VALUES ($1,$2,$3,$4,$5)`, [state, userId, digest(browser), verifier, id ?? null]);
     setCookie(c, "mail_" + state, browser, {
       httpOnly: true, secure: origin.startsWith("https:"), sameSite: "Lax", maxAge: 600, path: callback,
     });
@@ -45,11 +45,11 @@ export function oauth(vault: Vault, origin: string) {
     deleteCookie(c, "mail_" + state, { path: callback });
     const { rows } = await vault.pool.query(`DELETE FROM mail_authorizations
       WHERE state=$1 AND browser_hash=$2 AND expires_at > now()
-      RETURNING owner_key, verifier, connection_id`, [state, digest(browser)]);
+      RETURNING user_id, verifier, connection_id`, [state, digest(browser)]);
     const flow = rows[0];
     if (!flow || !code) return c.redirect(invalid, 303);
     try {
-      const error = await vault.authorize(String(flow.owner_key), code, String(flow.verifier), redirect, flow.connection_id as string | null);
+      const error = await vault.authorize(String(flow.user_id), code, String(flow.verifier), redirect, flow.connection_id as string | null);
       return c.redirect(error ? "/?error=" + encodeURIComponent(error) : "/", 303);
     } catch {
       return c.redirect("/?error=" + encodeURIComponent("Could not connect the mailbox. Try again."), 303);
@@ -58,7 +58,7 @@ export function oauth(vault: Vault, origin: string) {
 
   app.post("/api/disconnect", async c => {
     const { id } = z.strictObject({ id: z.uuid() }).parse(await c.req.json());
-    if (!await vault.disconnect(c.var.owner, id)) return c.json({ error: "Unknown connection." }, 403);
+    if (!await vault.disconnect(c.var.userId, id)) return c.json({ error: "Unknown connection." }, 403);
     return c.json({ ok: true });
   });
   return app;

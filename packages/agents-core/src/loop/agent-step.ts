@@ -10,7 +10,7 @@ import { prepareToolCatalog, withToolLoads, type PreparedToolCatalog } from "../
 import type { AgentTurn } from "./agent-turn.ts";
 import { announceAgentTypes } from "../agent/type-catalog.ts";
 import { createOutputGuardrailMonitor } from "../agent/guardrail.ts";
-import { runCtxFor } from "../agent/run-support.ts";
+import { createRunContext } from "../agent/run-support.ts";
 
 export interface StepResult {
   readonly usage: Usage;
@@ -221,7 +221,7 @@ export class AgentStep<TContext> {
     const { agent, id, signal, state } = this.turn;
     const guardrails = agent.guardrails.output ?? [];
     if (guardrails.length === 0) return undefined;
-    return createOutputGuardrailMonitor(guardrails, agent, runCtxFor(state), { turnId: id, step: this.number, stepId: this.id, signal });
+    return createOutputGuardrailMonitor(guardrails, agent, createRunContext(state), { turnId: id, step: this.number, stepId: this.id, signal });
   }
 
   private async afterModelResponse(request: LlmRequest, answer: AssistantMessage): Promise<AssistantMessage> {

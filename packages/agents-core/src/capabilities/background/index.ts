@@ -77,7 +77,7 @@ export function backgroundCapability(manager: BackgroundManager = new Background
             ? { environments: ctx.environments.entries.map((entry) => entry.environment) }
             : {}),
           steer,
-          ...(ctx.inboxFor !== undefined ? { inboxFor: ctx.inboxFor } : {}),
+          ...(ctx.getInbox !== undefined ? { getInbox: ctx.getInbox } : {}),
           events,
           sessionId: ctx.sessionId,
           persistence: makeTaskPersistence(store),

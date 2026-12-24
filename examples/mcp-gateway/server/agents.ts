@@ -25,10 +25,10 @@ export class Agents {
   constructor(private readonly gateway: Gateway, private readonly model: string) {}
 
   async resolve(context: ManagedSessionContext): Promise<AgentResolution> {
-    const { ownerKey, sessionId } = context;
-    if (!ownerKey) throw new Error("Missing owner");
+    const { userId, sessionId } = context;
+    if (!userId) throw new Error("Missing user ID");
     const ids = z.array(z.uuid()).parse(context.metadata?.connections);
-    const accounts = (await this.gateway.vault.list(ownerKey)).filter(account => ids.includes(account.id));
+    const accounts = (await this.gateway.vault.list(userId)).filter(account => ids.includes(account.id));
     const connections = accounts.map(account => account.id);
     const servers: Record<string, McpServerConfig> = {};
     for (const { id, account } of accounts) {
@@ -40,13 +40,15 @@ export class Agents {
       bindings: {
         agent: new Agent({
           name: "mail", model: this.model, deferTools: false,
-          instructions: "Use each mailbox's own tools. Show the sending account and ask before sending mail.",
+          instructions: "Use each mailbox's own tools. Show the sending account and ask before sending mail. " +
+            // A chat that reopens is refused while connecting, before the gateway can answer the tool call.
+            "If a mailbox is not connected or answers HTTP 403, ask the user to reconnect it in Accounts.",
         }),
         mcpCredentials: {
-          credentialsFor: async request => {
+          getCredentials: async request => {
             if (request.sessionId !== sessionId || servers[request.serverName]?.url !== request.url) return;
-            const token = await this.gateway.sign(ownerKey, sessionId, connections);
-            return { principal: JSON.stringify([ownerKey, sessionId]), headers: { Authorization: "Bearer " + token } };
+            const token = await this.gateway.sign(userId, sessionId, connections);
+            return { principal: JSON.stringify([userId, sessionId]), headers: { Authorization: "Bearer " + token } };
           },
         },
       },

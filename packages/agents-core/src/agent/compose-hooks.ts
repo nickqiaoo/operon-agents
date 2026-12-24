@@ -17,7 +17,7 @@ import type { CapabilityProviderHooks, ProviderHeaders, ProviderHookContext } fr
 import type { ConversationContext } from "../conversation/context.ts";
 import type { Agent } from "./agent.ts";
 import { toolInputGuardrailHook, toolOutputGuardrailHook } from "./guardrail.ts";
-import { frameEnvironmentsFor, runCtxFor } from "./run-support.ts";
+import { buildFrameEnvironments, createRunContext } from "./run-support.ts";
 import type { RunState } from "./runner.ts";
 import { withToolCallRecoveryContext } from "./recovery.ts";
 import { permissionDenialDetails } from "../permission/denial.ts";
@@ -34,7 +34,7 @@ export function buildRunHooks<TContext>(
   tools: readonly Tool[] | (() => readonly Tool[]),
   onReviewUsage?: AutoApprovalInput["onUsage"],
 ): LoopHooks {
-  const ctx = runCtxFor(state);
+  const ctx = createRunContext(state);
   const parts: Array<Partial<LoopHooks> | undefined> = [...state.run.capabilities.loopHookParts];
   const providerHooks = state.run.capabilities.providerHooks;
   if (providerHooks.length > 0) {
@@ -142,14 +142,14 @@ function buildAuthorizer<TContext>(
   // The `auto`-mode judge needs THIS frame's live transcript + tool registry (the authorize
   // ctx carries neither). Bind them per turn as closure state — the manager is a session
   // singleton shared by concurrent frames, so they must never be stored on it.
-  const base = state.run.permission.authorizerFor({
+  const base = state.run.permission.createAuthorizer({
     address: state.address,
     onUsage: onReviewUsage,
     getTranscript: () => context.messages,
     originOf: (message) => context.originOf(message),
     getTools: typeof tools === "function" ? tools : () => tools,
     getEnvironments: () => {
-      const frame = frameEnvironmentsFor(state);
+      const frame = buildFrameEnvironments(state);
       if (frame === undefined || frame.declared.length <= 1) return undefined;
       return {
         home: frame.home,

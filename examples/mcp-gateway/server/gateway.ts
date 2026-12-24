@@ -6,7 +6,7 @@ import type { Vault } from "./vault.ts";
 
 const audience = "mcp-gateway";
 const claims = z.object({
-  ownerKey: z.string().min(1), sessionId: z.string().min(1), connections: z.array(z.string()),
+  userId: z.string().min(1), sessionId: z.string().min(1), connections: z.array(z.string()),
 });
 const protocolHeaders = ["content-type", "mcp-session-id", "mcp-protocol-version"];
 
@@ -42,8 +42,8 @@ export class Gateway {
     this.app.on(["GET", "POST", "DELETE"], "/mcp/:id", c => this.proxy(c.req.raw, c.req.param("id")));
   }
 
-  async sign(ownerKey: string, sessionId: string, connections: string[]) {
-    return new SignJWT({ ownerKey, sessionId, connections }).setProtectedHeader({ alg: "HS256" })
+  async sign(userId: string, sessionId: string, connections: string[]) {
+    return new SignJWT({ userId, sessionId, connections }).setProtectedHeader({ alg: "HS256" })
       .setAudience(audience).setIssuedAt().setJti(randomUUID()).setExpirationTime("10m").sign(this.key);
   }
 
@@ -54,7 +54,7 @@ export class Gateway {
     }).catch(() => undefined);
     const parsed = claims.safeParse(verified && verified.payload);
     if (!parsed.success) return new Response("Invalid session credential", { status: 401 });
-    const { ownerKey, connections } = parsed.data;
+    const { userId, connections } = parsed.data;
     if (!connections.includes(id)) return new Response("Forbidden", { status: 403 });
 
     const { method, signal } = request;
@@ -65,7 +65,7 @@ export class Gateway {
     ]);
     let rejected: string | undefined;
     for (;;) {
-      const access = await this.vault.access(ownerKey, id, rejected);
+      const access = await this.vault.access(userId, id, rejected);
       if (!access) return new Response("Forbidden", { status: 403 });
       if (!access.token) return reconnect(access.account, body);
       headers.set("authorization", "Bearer " + access.token);
@@ -75,7 +75,7 @@ export class Gateway {
       if (response.status === 401) {
         await response.body?.cancel();
         if (rejected) {
-          await this.vault.reject(ownerKey, id, access.token);
+          await this.vault.reject(userId, id, access.token);
           return reconnect(access.account, body);
         }
         rejected = access.token;

@@ -31,7 +31,7 @@ export interface McpCredentialProvider {
    * `invalidate`, and retries the request once on the same MCP session. The replacement must
    * exist and have the same `principal`.
    */
-  credentialsFor(request: McpCredentialRequest): McpCredential | undefined | Promise<McpCredential | undefined>;
+  getCredentials(request: McpCredentialRequest): McpCredential | undefined | Promise<McpCredential | undefined>;
   /**
    * Refresh or discard a cached credential before the next lookup. Requests rejected together
    * on one connection share this call and the lookup that follows.

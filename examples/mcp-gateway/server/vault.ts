@@ -6,12 +6,12 @@ import { z } from "zod";
 
 export const schema = `
 CREATE TABLE IF NOT EXISTS mail_connections (
-  id text PRIMARY KEY, owner_key text NOT NULL, service text NOT NULL, account text NOT NULL,
+  id text PRIMARY KEY, user_id text NOT NULL, service text NOT NULL, account text NOT NULL,
   status text NOT NULL DEFAULT 'disconnected', sealed bytea,
-  UNIQUE (owner_key, service, account)
+  UNIQUE (user_id, service, account)
 );
 CREATE TABLE IF NOT EXISTS mail_authorizations (
-  state text PRIMARY KEY, owner_key text NOT NULL, browser_hash text NOT NULL,
+  state text PRIMARY KEY, user_id text NOT NULL, browser_hash text NOT NULL,
   verifier text NOT NULL, connection_id text REFERENCES mail_connections(id),
   expires_at timestamptz NOT NULL DEFAULT now() + interval '10 minutes'
 );`;
@@ -49,16 +49,16 @@ const tokenResponse = z.object({
 type Tokens = { access: string; refresh: string; account: string; refreshAt: number };
 type Access = { account: string; token?: string };
 
-function aad(owner: string, id: string) {
-  return Buffer.from(JSON.stringify([owner, id]));
+function aad(userId: string, id: string) {
+  return Buffer.from(JSON.stringify([userId, id]));
 }
 
 export class Vault {
   constructor(readonly pool: PgPool, private readonly key: Uint8Array, readonly mailOrigin: string) {}
 
-  async list(owner: string) {
+  async list(userId: string) {
     const { rows } = await this.pool.query(
-      "SELECT id,account,status FROM mail_connections WHERE owner_key=$1 AND service='mail' ORDER BY account", [owner]);
+      "SELECT id,account,status FROM mail_connections WHERE user_id=$1 AND service='mail' ORDER BY account", [userId]);
     return rows as Connection[];
   }
 
@@ -75,27 +75,27 @@ export class Vault {
     } finally { client.release(); }
   }
 
-  private async save(client: PgClient, owner: string, id: string, tokens: Tokens) {
+  private async save(client: PgClient, userId: string, id: string, tokens: Tokens) {
     const iv = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", this.key, iv);
-    cipher.setAAD(aad(owner, id));
+    cipher.setAAD(aad(userId, id));
     const encrypted = cipher.update(JSON.stringify(tokens));
     const sealed = Buffer.concat([iv, encrypted, cipher.final(), cipher.getAuthTag()]);
-    await client.query("UPDATE mail_connections SET sealed=$3, status='connected' WHERE owner_key=$1 AND id=$2",
-      [owner, id, sealed]);
+    await client.query("UPDATE mail_connections SET sealed=$3, status='connected' WHERE user_id=$1 AND id=$2",
+      [userId, id, sealed]);
   }
 
-  private async lock(client: PgClient, owner: string, id: string) {
+  private async lock(client: PgClient, userId: string, id: string) {
     const { rows } = await client.query(
-      "SELECT account, status, sealed FROM mail_connections WHERE owner_key=$1 AND id=$2 AND service='mail' FOR UPDATE",
-      [owner, id]);
+      "SELECT account, status, sealed FROM mail_connections WHERE user_id=$1 AND id=$2 AND service='mail' FOR UPDATE",
+      [userId, id]);
     const row = rows[0];
     if (!row || row.status === "disconnected") return;
     const account = String(row.account);
     if (row.status === "reconnect") return { account };
     const sealed = row.sealed as Uint8Array;
     const cipher = createDecipheriv("aes-256-gcm", this.key, sealed.subarray(0, 12));
-    cipher.setAAD(aad(owner, id));
+    cipher.setAAD(aad(userId, id));
     cipher.setAuthTag(sealed.subarray(-16));
     const text = Buffer.concat([cipher.update(sealed.subarray(12, -16)), cipher.final()]);
     const tokens: Tokens = JSON.parse(text.toString());
@@ -117,13 +117,13 @@ export class Vault {
     return { access: access_token, refresh: refresh_token, account, refreshAt: Date.now() + ttl - Math.min(15_000, ttl / 10) };
   }
 
-  async authorize(owner: string, code: string, verifier: string, redirect: string, target: string | null) {
+  async authorize(userId: string, code: string, verifier: string, redirect: string, target: string | null) {
     const tokens = await this.exchange({
       grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: redirect,
     });
     if (!tokens) return "The authorization code is invalid or expired. Try connecting again.";
     if (target) {
-      const current = (await this.list(owner)).find(c => c.id === target);
+      const current = (await this.list(userId)).find(c => c.id === target);
       if (!current || current.account !== tokens.account) {
         await this.revoke(tokens.refresh);
         return "That is a different mailbox. Reconnect with the original account.";
@@ -131,24 +131,24 @@ export class Vault {
     }
     const previous = await this.transaction(async client => {
       // A duplicate grant must use the original ID when sealing the new tokens.
-      const { rows } = await client.query(`INSERT INTO mail_connections (id,owner_key,service,account)
-        VALUES ($1,$2,'mail',$3) ON CONFLICT (owner_key,service,account)
-        DO UPDATE SET account=excluded.account RETURNING id`, [randomUUID(), owner, tokens.account]);
+      const { rows } = await client.query(`INSERT INTO mail_connections (id,user_id,service,account)
+        VALUES ($1,$2,'mail',$3) ON CONFLICT (user_id,service,account)
+        DO UPDATE SET account=excluded.account RETURNING id`, [randomUUID(), userId, tokens.account]);
       const id = String(rows[0]!.id);
-      const current = await this.lock(client, owner, id);
-      await this.save(client, owner, id, tokens);
+      const current = await this.lock(client, userId, id);
+      await this.save(client, userId, id, tokens);
       return current?.tokens?.refresh;
     });
     if (previous && previous !== tokens.refresh) await this.revoke(previous);
   }
 
-  private async expired(client: PgClient, owner: string, id: string) {
-    await client.query("UPDATE mail_connections SET sealed=NULL, status='reconnect' WHERE owner_key=$1 AND id=$2", [owner, id]);
+  private async expired(client: PgClient, userId: string, id: string) {
+    await client.query("UPDATE mail_connections SET sealed=NULL, status='reconnect' WHERE user_id=$1 AND id=$2", [userId, id]);
   }
 
-  async access(owner: string, id: string, rejectedToken?: string): Promise<Access | undefined> {
+  async access(userId: string, id: string, rejectedToken?: string): Promise<Access | undefined> {
     return this.transaction(async client => {
-      const row = await this.lock(client, owner, id);
+      const row = await this.lock(client, userId, id);
       if (!row) return;
       const { account, tokens } = row;
       if (!tokens) return { account };
@@ -156,19 +156,19 @@ export class Vault {
       if (tokens.refreshAt > Date.now() && tokens.access !== rejectedToken) return { account, token: tokens.access };
       const next = await this.exchange({ grant_type: "refresh_token", refresh_token: tokens.refresh });
       if (!next || next.account !== account) {
-        await this.expired(client, owner, id);
+        await this.expired(client, userId, id);
         return { account };
       }
-      await this.save(client, owner, id, next);
+      await this.save(client, userId, id, next);
       return { account, token: next.access };
     });
   }
 
-  async reject(owner: string, id: string, token: string) {
+  async reject(userId: string, id: string, token: string) {
     const refresh = await this.transaction(async client => {
-      const row = await this.lock(client, owner, id);
+      const row = await this.lock(client, userId, id);
       if (row?.tokens?.access !== token) return;
-      await this.expired(client, owner, id);
+      await this.expired(client, userId, id);
       return row.tokens.refresh;
     });
     if (refresh) await this.revoke(refresh);
@@ -183,11 +183,11 @@ export class Vault {
     } catch { /* Disconnection does not depend on the mail service being reachable. */ }
   }
 
-  async disconnect(owner: string, id: string) {
+  async disconnect(userId: string, id: string) {
     const row = await this.transaction(async client => {
-      const current = await this.lock(client, owner, id);
+      const current = await this.lock(client, userId, id);
       if (current) await client.query(
-        "UPDATE mail_connections SET sealed=NULL, status='disconnected' WHERE owner_key=$1 AND id=$2", [owner, id]);
+        "UPDATE mail_connections SET sealed=NULL, status='disconnected' WHERE user_id=$1 AND id=$2", [userId, id]);
       return current;
     });
     if (row?.tokens) await this.revoke(row.tokens.refresh);

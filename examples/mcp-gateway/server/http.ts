@@ -48,8 +48,8 @@ async function chat(sessions: SessionService, id: string) {
   return { messages, approval, busy: session.status === "running" || session.status === "rescheduling", error };
 }
 
-export async function http(gateway: Gateway, sessions: SessionService, owners: ReadonlyMap<string, string>) {
-  const app = new Hono<{ Variables: { owner: string } }>();
+export async function http(gateway: Gateway, sessions: SessionService, userIdsByToken: ReadonlyMap<string, string>) {
+  const app = new Hono<{ Variables: { userId: string } }>();
   const web = new URL("../web/", import.meta.url);
   const bundle = await build({ entryPoints: [new URL("app.ts", web).pathname], write: false, bundle: true, format: "esm" });
   app.get("/", async c => c.html(await readFile(new URL("index.html", web), "utf8")));
@@ -64,32 +64,32 @@ export async function http(gateway: Gateway, sessions: SessionService, owners: R
   app.use("/api/*", bodyLimit({ maxSize: 128 * 1024 }));
   app.use("/api/*", async (c, next) => {
     const token = c.req.header("authorization")?.match(/^Bearer (.+)$/)?.[1];
-    const owner = token && owners.get(token);
-    if (!owner) return c.json({ error: "Enter a valid sign-in token." }, 401);
-    c.set("owner", owner);
+    const userId = token && userIdsByToken.get(token);
+    if (!userId) return c.json({ error: "Enter a valid sign-in token." }, 401);
+    c.set("userId", userId);
     c.header("Cache-Control", "no-store");
     await next();
   });
   const vault = gateway.vault;
   app.route("/", oauth(vault, gateway.origin));
   app.get("/api/home", async c => {
-    const accounts = await vault.list(c.var.owner);
-    const { data } = await sessions.for(c.var.owner).list({ limit: 100 });
+    const accounts = await vault.list(c.var.userId);
+    const { data } = await sessions.asUser(c.var.userId).list({ limit: 100 });
     const chats = data.map(({ id, title }) => ({ id, title: title ?? "New chat" }));
     return c.json({ accounts, chats, mailOrigin: vault.mailOrigin });
   });
   app.post("/api/chats", async c => {
     z.strictObject({}).parse(await c.req.json());
-    const accounts = await vault.list(c.var.owner);
+    const accounts = await vault.list(c.var.userId);
     const connections = accounts.filter(a => a.status === "connected").map(a => a.id);
     if (!connections.length) return c.json({ error: "Connect a mailbox first." }, 409);
-    const { id } = await sessions.for(c.var.owner).create({ agent: "mail", environment_id: "mail", metadata: { connections } });
+    const { id } = await sessions.asUser(c.var.userId).create({ agent: "mail", environment_id: "mail", metadata: { connections } });
     return c.json({ id });
   });
-  app.get("/api/chats/:id", async c => c.json(await chat(sessions.for(c.var.owner), c.req.param("id"))));
+  app.get("/api/chats/:id", async c => c.json(await chat(sessions.asUser(c.var.userId), c.req.param("id"))));
   app.post("/api/chats/:id/message", async c => {
     const { text } = message.parse(await c.req.json());
-    const account = sessions.for(c.var.owner);
+    const account = sessions.asUser(c.var.userId);
     const id = c.req.param("id");
     if (!(await account.retrieve(id)).title) await account.update(id, { title: text.slice(0, 64) });
     await account.sendEvents(id, { events: [{ type: "user.message", content: [{ type: "text", text }] }] });
@@ -97,7 +97,7 @@ export async function http(gateway: Gateway, sessions: SessionService, owners: R
   });
   app.post("/api/chats/:id/respond", async c => {
     const { id, result } = decision.parse(await c.req.json());
-    const account = sessions.for(c.var.owner);
+    const account = sessions.asUser(c.var.userId);
     const session = c.req.param("id");
     if ((await chat(account, session)).approval?.id !== id) return c.json({ error: "No pending request." }, 409);
     await account.sendEvents(session, { events: [{ type: "user.tool_confirmation", tool_use_id: id, result }] });

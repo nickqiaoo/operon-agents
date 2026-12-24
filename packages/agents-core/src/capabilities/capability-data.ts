@@ -54,7 +54,7 @@ export class CapabilityData {
     this.append = options.append;
   }
 
-  stateFor(owner: string): CapabilityState {
+  createState(owner: string): CapabilityState {
     const prefix = `${PREFIX}${owner}:`;
     const store = this.store;
     return {
@@ -75,14 +75,14 @@ export class CapabilityData {
     };
   }
 
-  recordsFor(owner: string): () => Promise<readonly CapabilityRecord[]> {
+  createRecordReader(owner: string): () => Promise<readonly CapabilityRecord[]> {
     return async () => {
       const earlier = (await this.earlier()).get(owner) ?? [];
       return [...earlier, ...(this.writes.get(owner) ?? [])];
     };
   }
 
-  recorderFor(owner: string): (name: string, data?: unknown) => void {
+  createRecordWriter(owner: string): (name: string, data?: unknown) => void {
     return (name, data) => {
       this.append({ type: "custom", name: `${PREFIX}${owner}:${name}`, data });
       const bucket = this.writes.get(owner) ?? [];

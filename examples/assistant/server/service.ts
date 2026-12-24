@@ -10,7 +10,7 @@ import { Bots } from "./bots.ts";
 import { demoModel } from "./demo.ts";
 import { http } from "./http.ts";
 
-export async function service(pool: PgPool, owners: ReadonlyMap<string, string>, runtime = demoModel()) {
+export async function service(pool: PgPool, userIdsByToken: ReadonlyMap<string, string>, runtime = demoModel()) {
   const broadcaster = new MemoryEventBroadcaster();
   const metadataStore = new PgManagedSessionStore({ pool });
   const work = new PgSessionWork({ pool, ownerId: randomUUID() });
@@ -37,7 +37,7 @@ export async function service(pool: PgPool, owners: ReadonlyMap<string, string>,
     claimIntervalMs: 100, inputPollIntervalMs: 100,
     onError: (error, id) => console.error("Worker error", id, error instanceof Error ? error.name : "Error"),
   });
-  const app = await http(bots, broadcaster, owners);
+  const app = await http(bots, broadcaster, userIdsByToken);
   await worker.start();
   return {
     app, bots, harness,

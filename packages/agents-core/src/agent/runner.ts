@@ -48,7 +48,7 @@ import {
   appendHookContext,
   emitRunEvent,
   historyChangeEmitter,
-  runCtxFor,
+  createRunContext,
 } from "./run-support.ts";
 
 /**
@@ -72,7 +72,7 @@ export interface RunnerConfig<TContext = unknown> {
   readonly subagentProvider?: SubagentProvider<TContext>;
   /**
    * Cap on concurrent subagents spawned from the ROOT frame of one session (nested spawns are
-   * deliberately exempt — see `spawnLimiterFor`). Defaults to the same shape the Workflow tool
+   * deliberately exempt — see `getSpawnLimiter`). Defaults to the same shape the Workflow tool
    * uses; `0` or less disables queuing.
    */
   readonly maxConcurrentSubagents?: number;
@@ -311,7 +311,7 @@ export interface SubagentSpawner<TContext> {
     resumeFrom?: AssistantMessage,
   ): Promise<RunResult>;
   /** Build a run context (sessionId/address/signal/context) for a child frame, e.g. for guardrails. */
-  ctxFor(state: RunState<TContext>): AgentRunContext<TContext>;
+  createRunContext(state: RunState<TContext>): AgentRunContext<TContext>;
 }
 
 /**
@@ -648,7 +648,7 @@ export class Runner<TContext = unknown> {
       await runInputGuardrails(agent.guardrails.input ?? [], {
         agent,
         input: messages,
-        context: runCtxFor(state),
+        context: createRunContext(state),
       });
       // Append + journal the new user input as the next turn of history, surfacing each via
       // `message.appended` so consumers can rebuild the transcript uniformly (prompts get a
@@ -758,7 +758,7 @@ export class Runner<TContext = unknown> {
       environments: session.environments,
       store: session.store,
       responder: session.responder,
-      ...executionFor(session, opts?.subagentExecutor),
+      ...buildExecution(session, opts?.subagentExecutor),
       subagentProvider: opts?.subagentProvider === null ? undefined : opts?.subagentProvider ?? this.config.subagentProvider,
       maxConcurrentSubagents: opts?.maxConcurrentSubagents ?? this.config.maxConcurrentSubagents,
       workflowTool: opts?.workflowTool ?? this.config.workflowTool,
@@ -841,7 +841,7 @@ async function readWholeShard(store: SessionStore, address: string): Promise<Age
 
 /** Bind the callable spawner and its model-facing capabilities together. A
  * delegated worker has no scheduler of its own for detached commands. */
-function executionFor(session: Session, executor: SubagentExecutor | false | undefined): Pick<RunShared<unknown>, "execution" | "background" | "subagentExecutor"> {
+function buildExecution(session: Session, executor: SubagentExecutor | false | undefined): Pick<RunShared<unknown>, "execution" | "background" | "subagentExecutor"> {
   const manager = session.background;
   const child = !!(executor && executor.route?.length);
   const localTasks = !!manager && !manager.remoteOnly;

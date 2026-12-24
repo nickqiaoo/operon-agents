@@ -8,7 +8,7 @@ import { testRunner, openTestSession } from "./faux.ts";
  * sub-agent's action against the OTHER sub-agent's conversation.
  *
  * Now each frame binds its own providers into a per-turn authorizer closure
- * (`PermissionManager.authorizerFor`), so concurrent frames can't interfere.
+ * (`PermissionManager.createAuthorizer`), so concurrent frames can't interfere.
  *
  * The test forces real overlap: both children's FIRST model calls block on a shared
  * barrier, so both frames are mid-turn before either child's Bash call reaches the

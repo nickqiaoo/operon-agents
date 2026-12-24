@@ -24,14 +24,14 @@ class ManagedRuntime implements PeerRuntime<ManagedTeammate> {
     this.host = host;
   }
 
-  for(ownerKey: string): ManagedRuntime {
-    const view = new ManagedRuntime(this.service.for(ownerKey), true);
+  asUser(userId: string): ManagedRuntime {
+    const view = new ManagedRuntime(this.service.asUser(userId), true);
     view.attach(this.host);
     return view;
   }
 
   private get sessions(): SessionService {
-    if (!this.scoped) throw new Error("Peers requires owner scope");
+    if (!this.scoped) throw new Error("Peers requires a user scope");
     return this.service;
   }
 

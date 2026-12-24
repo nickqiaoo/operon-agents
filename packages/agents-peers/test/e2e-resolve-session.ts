@@ -29,13 +29,13 @@ const restoredTool = defineTool({ name: REOPENED_MARK, description: "Supplied on
 async function main(): Promise<void> {
   const faux = registerFauxProvider();
   /** Every recipient `host restoration` was asked about, in order. */
-  const resolvedFor: string[] = [];
+  const resolvedSessionIds: string[] = [];
   let failResolve = false;
   const harness = createHarness({
     ...faux.harnessModel(),
     resolveBindings: ({ operation, session }) => {
       if (operation !== "restore") return;
-      resolvedFor.push(session.id);
+      resolvedSessionIds.push(session.id);
       if (failResolve) throw new Error("NO_ASSEMBLY_FOR_SESSION");
       return { extraTools: [restoredTool] };
     },
@@ -74,7 +74,7 @@ async function main(): Promise<void> {
 
   // ── An open recipient is handed the message as it stands ──
   await send("WHILE_OPEN");
-  check("open: host restoration is not asked", resolvedFor.length === 0);
+  check("open: host restoration is not asked", resolvedSessionIds.length === 0);
   check("open: the recipient keeps what it was created with", requests.every((request) => !request.includes(REOPENED_MARK)));
 
   // ── A closed one is reopened with what the host resolves ──
@@ -82,7 +82,7 @@ async function main(): Promise<void> {
   check("closed: the recipient is no longer open", harness.sessions.get(bob.id) === undefined);
   const woken = await send("WAKE_UP");
   check("closed: the send is delivered", woken.includes("delivered"));
-  check("closed: host restoration is asked once, for that recipient", resolvedFor.length === 1 && resolvedFor[0] === bob.id);
+  check("closed: host restoration is asked once, for that recipient", resolvedSessionIds.length === 1 && resolvedSessionIds[0] === bob.id);
   const reopened = harness.sessions.get(bob.id);
   check("closed: delivery reopened it", reopened !== undefined && reopened !== bob);
   const withMark = requests.filter((request) => request.includes(REOPENED_MARK));
@@ -91,7 +91,7 @@ async function main(): Promise<void> {
 
   // ── Open again: not asked a second time, not rebuilt ──
   await send("STILL_OPEN");
-  check("reopened: host restoration is not asked again", resolvedFor.length === 1);
+  check("reopened: host restoration is not asked again", resolvedSessionIds.length === 1);
   check("reopened: the same instance takes the message", harness.sessions.get(bob.id) === reopened);
 
   // ── A resolve that fails does not fall back to the harness's defaults ──
@@ -119,7 +119,7 @@ async function main(): Promise<void> {
   if (failed.length > 0) process.exit(1);
 }
 
-/** A teammate is created from its lead: same directory and owner, and never outside the lead's sandbox. */
+/** A teammate is created from its lead: same directory and user ID, and never outside the lead's sandbox. */
 async function spawnedOnBehalfOfTheLead(): Promise<void> {
   const faux = registerFauxProvider();
   const spawn = (name: string) => [
@@ -156,13 +156,13 @@ async function spawnedOnBehalfOfTheLead(): Promise<void> {
     },
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
-  const lead = await hosted.sessions.create({ workDir: dir, ownerKey: "tenant-a" });
+  const lead = await hosted.sessions.create({ workDir: dir, userId: "tenant-a" });
   faux.setResponses(spawn("two"));
   await lead.prompt("spawn a helper");
   await settle();
   const teammate = [...hosted.sessions.loaded.values()].find((session) => session.id !== lead.id);
   check("spawn: the host is asked for the teammate, with its lead as the source", sources.length === 1 && sources[0] === lead.id);
-  check("spawn: the teammate takes its lead's directory and owner", teammate?.workDir === lead.workDir && teammate?.ownerKey === "tenant-a");
+  check("spawn: the teammate takes its lead's directory and user ID", teammate?.workDir === lead.workDir && teammate?.userId === "tenant-a");
   check("spawn: and runs in an environment of its own", teammate?.requires.includes("environment") === true && teammate.environment !== lead.environment);
   await hosted.close();
   faux.unregister();

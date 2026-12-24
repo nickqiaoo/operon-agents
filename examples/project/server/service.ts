@@ -14,7 +14,7 @@ import { recover } from "./maintenance.ts";
 import { http } from "./http.ts";
 
 export const usersSchema = z.array(z.strictObject({
-  owner: z.string().trim().min(1), token: z.string().trim().min(1),
+  userId: z.string().trim().min(1), token: z.string().trim().min(1),
 })).min(1);
 
 const allowed = [
@@ -28,15 +28,15 @@ export async function service(pool: PgPool, users: z.infer<typeof usersSchema>,
   const work = new PgSessionWork({ pool, ownerId: randomUUID() });
   const sessions = new SessionService({ work, metadataStore, broadcaster });
   const byToken = new Map<string, Account>();
-  const byOwner = new Map<string, Account>();
-  for (const { token, owner } of users) {
-    if (byToken.has(token) || byOwner.has(owner)) throw new Error("Use unique project accounts and tokens");
-    const account = new Account(owner, pool, sessions);
+  const byUserId = new Map<string, Account>();
+  for (const { token, userId } of users) {
+    if (byToken.has(token) || byUserId.has(userId)) throw new Error("Use unique project accounts and tokens");
+    const account = new Account(userId, pool, sessions);
     byToken.set(token, account);
-    byOwner.set(owner, account);
+    byUserId.set(userId, account);
   }
   const demo = typeof model !== "string";
-  const agents = new Agents(byOwner, demo ? model.model : model);
+  const agents = new Agents(byUserId, demo ? model.model : model);
   const harness = await createServerHarness({
     modelManager: demo ? model.modelManager : undefined,
     sessionCapabilities: ctx => defaultCapabilities(ctx).filter(c => c.name === "compaction"),
@@ -57,7 +57,7 @@ export async function service(pool: PgPool, users: z.infer<typeof usersSchema>,
     onError: (error, sessionId) => console.error("Worker error", sessionId, error instanceof Error ? error.name : "unknown"),
   });
   const app = await http(byToken, broadcaster, demo);
-  for (const account of byOwner.values()) await recover(account);
+  for (const account of byUserId.values()) await recover(account);
   await worker.start();
-  return { app, byOwner, close: () => worker.stop() };
+  return { app, byUserId, close: () => worker.stop() };
 }

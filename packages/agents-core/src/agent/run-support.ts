@@ -115,7 +115,7 @@ export function resolveModelParams(
 }
 
 /** The run context handed to agent-facing callbacks (instructions/guardrails/onHandoff). */
-export function runCtxFor<TContext>(state: RunState<TContext>): AgentRunContext<TContext> {
+export function createRunContext<TContext>(state: RunState<TContext>): AgentRunContext<TContext> {
   return {
     sessionId: state.run.sessionId,
     address: state.address,
@@ -164,7 +164,7 @@ export function deriveChild<TContext>(
 /**
  * The environments this frame can address, including the home of a single-environment session.
  */
-export function frameEnvironmentsFor<TContext>(state: RunState<TContext>): FrameEnvironments | undefined {
+export function buildFrameEnvironments<TContext>(state: RunState<TContext>): FrameEnvironments | undefined {
   const table = state.run.environments;
   if (table === undefined) return undefined;
   return frameEnvironmentsOf(table, state.homeEnvironment ?? table.rootName, state.environment, state.reachableEnvironments);

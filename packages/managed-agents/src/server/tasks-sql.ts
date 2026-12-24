@@ -18,14 +18,14 @@ export function tasksDDL(work: string, mysql: boolean): string[] {
     pending: "sent, repair_at, created_at", expiry: "busy, deadline",
   };
   const body = `task_id ${key} PRIMARY KEY, parent_id ${key} NOT NULL, child_id ${key} NOT NULL,
-    root_id ${key} NOT NULL, owner_key ${mysql ? "VARBINARY(1024)" : "TEXT"} NOT NULL,
+    root_id ${key} NOT NULL, user_id ${mysql ? "VARBINARY(1024)" : "TEXT"} NOT NULL,
     agent_id ${key} NOT NULL, agent_type TEXT NOT NULL, run_id TEXT NOT NULL, tool_call_id TEXT NOT NULL,
     depth INT NOT NULL, route ${json} NOT NULL, prompt ${mysql ? "LONGTEXT" : "TEXT"} NOT NULL, background BOOLEAN NOT NULL,
     created_at BIGINT NOT NULL, deadline BIGINT NOT NULL, completed_at BIGINT, status VARCHAR(24) NOT NULL,
     cancelled BOOLEAN NOT NULL DEFAULT FALSE, sent BOOLEAN NOT NULL DEFAULT FALSE, result ${json},
     repair_at BIGINT NOT NULL DEFAULT 0, title TEXT, remaining_ms BIGINT,
-    busy INT, root_slot INT, owner_slot INT,
-    UNIQUE (child_id, busy), UNIQUE (root_id, root_slot), UNIQUE (owner_key, owner_slot)`;
+    busy INT, root_slot INT, user_slot INT,
+    UNIQUE (child_id, busy), UNIQUE (root_id, root_slot), UNIQUE (user_id, user_slot)`;
   if (mysql) return [`CREATE TABLE IF NOT EXISTS ${table} (${body},
     ${Object.entries(indexes).map(([name, fields]) => `INDEX idx_${name} (${fields})`).join(", ")}
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`];
@@ -37,7 +37,7 @@ export function tasksDDL(work: string, mysql: boolean): string[] {
 function decode(row: SqlRow): ManagedTask {
   return {
     taskId: String(row.task_id), parentId: String(row.parent_id), childId: String(row.child_id),
-    rootId: String(row.root_id), ownerKey: String(row.owner_key), agentId: String(row.agent_id),
+    rootId: String(row.root_id), userId: String(row.user_id), agentId: String(row.agent_id),
     type: String(row.agent_type), runId: String(row.run_id), toolCallId: String(row.tool_call_id),
     route: decodeJson(row.route), prompt: String(row.prompt), background: !!row.background,
     ...(row.title == null ? {} : { title: String(row.title) }),
@@ -66,7 +66,9 @@ export class SqlTasks implements ManagedTaskStore {
       AND fence = ? AND lease_until > ${now}`;
   }
   private async find(filter: string, ...params: unknown[]) {
-    return (await this.query(`SELECT * FROM ${this.table} WHERE ${filter}`, params)).map(decode);
+    const rows = await this.query(`SELECT * FROM ${this.table} WHERE ${filter}`, params);
+    // A missing column must not turn into the literal user ID "undefined".
+    return rows.filter(row => row.user_id != null).map(decode);
   }
   async page(parent: string, limit: number, before?: { createdAt: number; taskId: string }, background?: "active" | "all") {
     const filter = background ? "AND background" + (background === "active" ? " AND busy = 1" : "") : "";
@@ -86,24 +88,24 @@ export class SqlTasks implements ManagedTaskStore {
   }
   async insert(t: ManagedTask, fence: number, limits: ManagedTaskLimits) {
     // Slot uniqueness is the cross-worker arbiter. An optimistic collision retries with fresh slots.
-    const slot = async (key: "root" | "owner", value: string, limit: number) => {
+    const slot = async (key: "root" | "user", value: string, limit: number) => {
       const rows = await this.query(`SELECT ${key}_slot AS n FROM ${this.table}
-        WHERE ${key === "root" ? "root_id" : "owner_key"} = ? AND ${key}_slot IS NOT NULL`, [value]);
+        WHERE ${key}_id = ? AND ${key}_slot IS NOT NULL`, [value]);
       const used = new Set(rows.map(r => Number(r.n)));
       for (let i = 0; i < limit; i++) if (!used.has(i)) return i;
       throw new Error("Subagent quota reached");
     };
     for (let i = 0; ; i++) {
       const root = await slot("root", t.rootId, limits.perRoot ?? 32);
-      const owner = await slot("owner", t.ownerKey, limits.perOwner ?? 128);
+      const userSlot = await slot("user", t.userId, limits.perUser ?? 128);
       try {
         await this.query(`INSERT INTO ${this.table}
-          (task_id, parent_id, child_id, root_id, owner_key, agent_id, agent_type, run_id, tool_call_id,
-           depth, route, prompt, background, created_at, deadline, status, busy, root_slot, owner_slot, repair_at, title)
+          (task_id, parent_id, child_id, root_id, user_id, agent_id, agent_type, run_id, tool_call_id,
+           depth, route, prompt, background, created_at, deadline, status, busy, root_slot, user_slot, repair_at, title)
           SELECT ?, session_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?, ${this.now}, ?
           FROM (${this.holder} FOR UPDATE) AS holder`,
-        [t.taskId, t.childId, t.rootId, t.ownerKey, t.agentId, t.type, t.runId, t.toolCallId, t.route.length,
-          JSON.stringify(t.route), t.prompt, t.background, t.createdAt, t.deadline, root, owner, t.title ?? null, t.parentId, this.owner, fence]);
+        [t.taskId, t.childId, t.rootId, t.userId, t.agentId, t.type, t.runId, t.toolCallId, t.route.length,
+          JSON.stringify(t.route), t.prompt, t.background, t.createdAt, t.deadline, root, userSlot, t.title ?? null, t.parentId, this.owner, fence]);
         if (!await this.get(t.taskId)) throw new WorkLeaseLostError(t.parentId);
         return;
       } catch (error) {
@@ -122,7 +124,7 @@ export class SqlTasks implements ManagedTaskStore {
   async finish(t: ManagedTask, result: SubagentCompletion, fence: number, ifQuiet = false) {
     const holder = this.holder + (ifQuiet ? " AND NOT woken FOR UPDATE" : " FOR UPDATE");
     await this.query(`UPDATE ${this.table} SET status = ?, result = ?, completed_at = ?,
-      sent = FALSE, busy = NULL, owner_slot = NULL, root_slot = NULL, repair_at = ${this.now}
+      sent = FALSE, busy = NULL, user_slot = NULL, root_slot = NULL, repair_at = ${this.now}
       WHERE task_id = ? AND busy = 1 AND EXISTS (${holder})`,
     [result.status, JSON.stringify(result), Date.now(), t.taskId, t.childId, this.owner, fence]);
     if (!(await this.get(t.taskId))?.result && (!ifQuiet || !(await this.query(this.holder, [t.childId, this.owner, fence])).length)) {

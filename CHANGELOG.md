@@ -14,7 +14,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Managed user and external messages accept `mode: "steer" | "follow_up"`. A busy worker reads
   steer messages between steps and leaves follow-ups in the inbox for the next turn. An idle
   worker queues one page of up to 64 messages together.
-- The owner-scoped host can `create(request, { reportTo, operationId })`, `delegate`,
+- The user-scoped host can `create(request, { reportTo, operationId })`, `delegate`,
   read `latestReport` and drain a session with
   `archive(id, { discardPending: true })`. Thread reports use the same durable inbox as other
   messages. These operations and the delegation origin are reserved for trusted host code.
@@ -68,6 +68,78 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   builds a tool context or a request by hand has to add it, usually a test.
 - **Breaking** `SteerBus.discardUserMessages` is renamed `discardInstructions` and drops queued
   delegated tasks as well.
+
+### Breaking changes to user identity and method names
+
+Update clients, extensions, workers and stores together. There are no aliases or automatic
+data migrations. The host supplies a stable, opaque `userId`. The framework only compares
+IDs for equality. Use a team ID to isolate by team. Bind each authenticated request with
+`service.asUser(userId)`. A scoped caller cannot access a record with a missing user ID.
+Unscoped repository access remains a trusted host operation.
+
+| Previous | Replacement |
+| --- | --- |
+| `harness.sessions.for(id)`, `SessionService.for(id)` | `harness.sessions.asUser(userId)`, `service.asUser(userId)` |
+| `ownerKey`, including the HTTP `authorize` result and session metadata | `userId` |
+| `sourceOwnerKey`, `requireOwnerKey`, `SessionOwnerFilter`, `perOwner` | `sourceUserId`, `requireUserId`, `SessionUserFilter`, `perUser` |
+| `McpCredentialProvider.credentialsFor` | `getCredentials` |
+| `SessionContext.inboxFor`, `Session.inboxFor`, `SessionContext.dataFor` | `getInbox`, `getInbox`, `getCapabilityData` |
+| `PermissionManager.authorizerFor`, `subagentAccessFor`, `ConfigStore.pathFor` | `createAuthorizer`, `getSubagentAccess`, `getPath` |
+
+Stop workers and back up the data first. Run only the statements for tables present in
+each store, using its actual table, constraint and index names. The examples below use
+the previous default schema. Keep ID values unchanged.
+Lease fields such as `ownerId` and `lease_owner` keep their names.
+
+#### PostgreSQL and PGlite
+
+```sql
+-- Core
+ALTER TABLE session_meta RENAME COLUMN owner_key TO user_id;
+ALTER INDEX session_meta_owner RENAME TO session_meta_user;
+UPDATE session_state
+SET value = (value - 'ownerKey') || jsonb_build_object('userId', value->'ownerKey')
+WHERE value ? 'ownerKey'
+  AND (key = 'meta' OR (key LIKE 'bg:task:%' AND value->>'kind' = 'mcp'));
+
+-- Managed
+ALTER TABLE managed_sessions RENAME COLUMN owner_key TO user_id;
+ALTER INDEX managed_sessions_owner_list RENAME TO managed_sessions_user_list;
+ALTER TABLE managed_tasks RENAME COLUMN owner_key TO user_id;
+ALTER TABLE managed_tasks RENAME COLUMN owner_slot TO user_slot;
+ALTER TABLE managed_tasks RENAME CONSTRAINT managed_tasks_owner_key_owner_slot_key
+  TO managed_tasks_user_id_user_slot_key;
+```
+
+Renaming a unique constraint also renames its index. Other indexes follow column renames
+automatically. PostgreSQL 18 and some PGlite versions can also name `NOT NULL` constraints.
+If present, use `ALTER TABLE ... RENAME CONSTRAINT` to update the old column name in those
+labels.
+
+#### MySQL 8
+
+```sql
+ALTER TABLE managed_sessions
+  RENAME COLUMN owner_key TO user_id,
+  RENAME INDEX idx_owner_list TO idx_user_list;
+ALTER TABLE managed_tasks
+  RENAME COLUMN owner_key TO user_id,
+  RENAME COLUMN owner_slot TO user_slot,
+  RENAME INDEX owner_key TO user_id;
+```
+
+#### Redis and disk
+
+- In Redis, rename the hash field `owner_key` to `user_id` in each
+  `<prefix>:s:<id>:meta`. Move each index set from `<prefix>:ok:<hash>` to
+  `<prefix>:user:<hash>`, retaining the hash and members. Rename the top-level
+  `ownerKey` to `userId` in the JSON values for `meta` and MCP `bg:task:<taskId>`
+  in each `<prefix>:s:<id>:state` hash.
+- On disk, make the same JSON change in the corresponding entries in `state.json`,
+  in each `entry` in `session_catalog.jsonl` and in each Managed session metadata
+  file `<sessionId>.json`. Leave application data and capability names alone.
+  Until migrated, old records are invisible through user-scoped views and saved MCP
+  tasks may fail to resume. SQL stores with the old columns will fail queries.
 
 ### Fixed
 

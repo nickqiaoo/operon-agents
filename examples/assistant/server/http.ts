@@ -12,8 +12,8 @@ import type { Bot, Bots } from "./bots.ts";
 const text = z.string().trim().min(1).max(16_000);
 const key = z.string().uuid();
 
-export async function http(bots: Bots, broadcaster: EventBroadcaster, owners: ReadonlyMap<string, string>) {
-  const app = new Hono<{ Variables: { owner: string; bot: Bot } }>();
+export async function http(bots: Bots, broadcaster: EventBroadcaster, userIdsByToken: ReadonlyMap<string, string>) {
+  const app = new Hono<{ Variables: { userId: string; bot: Bot } }>();
   const web = new URL("../web/", import.meta.url);
   const bundle = await build({ entryPoints: [new URL("app.ts", web).pathname], write: false, bundle: true, format: "esm" });
   app.get("/", async c => c.html(await readFile(new URL("index.html", web), "utf8")));
@@ -28,24 +28,24 @@ export async function http(bots: Bots, broadcaster: EventBroadcaster, owners: Re
   app.use("/api/*", bodyLimit({ maxSize: 128 * 1024 }));
   app.use("/api/*", async (c, next) => {
     const token = c.req.header("authorization")?.match(/^Bearer (.+)$/)?.[1];
-    const owner = token && owners.get(token);
-    if (!owner) return c.json({ error: "Enter a valid assistant token." }, 401);
-    c.set("owner", owner);
+    const userId = token && userIdsByToken.get(token);
+    if (!userId) return c.json({ error: "Enter a valid assistant token." }, 401);
+    c.set("userId", userId);
     c.header("Cache-Control", "no-store");
     await next();
   });
   app.get("/api/bots", async c => c.json((await bots.db.query(
-    "SELECT id,name FROM assistants WHERE owner_key=$1 ORDER BY created_at", [c.var.owner])).rows));
-  app.post("/api/bots", async c => c.json({ id: await bots.create(c.var.owner, profile.parse(await c.req.json())) }));
-  const scope = new Hono<{ Variables: { owner: string; bot: Bot } }>();
+    "SELECT id,name FROM assistants WHERE user_id=$1 ORDER BY created_at", [c.var.userId])).rows));
+  app.post("/api/bots", async c => c.json({ id: await bots.create(c.var.userId, profile.parse(await c.req.json())) }));
+  const scope = new Hono<{ Variables: { userId: string; bot: Bot } }>();
   scope.use("*", async (c, next) => {
-    const bot = await bots.find(c.var.owner, c.req.param("id")!);
+    const bot = await bots.find(c.var.userId, c.req.param("id")!);
     if (!bot) return c.json({ error: "Assistant not found." }, 404);
     c.set("bot", bot);
     await next();
     if (c.req.method === "POST") bots.changes.emit(bot.id);
   });
-  scope.get("/", async c => c.json(await bots.snapshot(c.var.owner, c.var.bot)));
+  scope.get("/", async c => c.json(await bots.snapshot(c.var.userId, c.var.bot)));
   scope.get("/stream", c => streamSSE(c, async stream => {
     const id = c.var.bot.id;
     const changed = () => { void stream.writeSSE({ data: "changed" }).catch(() => stream.abort()); };
@@ -67,26 +67,26 @@ export async function http(bots: Bots, broadcaster: EventBroadcaster, owners: Re
   }));
   scope.post("/message", async c => {
     const body = z.strictObject({ text, key, mode: z.enum(["steer", "follow_up"]).optional() }).parse(await c.req.json());
-    const result = await bots.service.for(c.var.owner).sendEvents(c.var.bot.id,
+    const result = await bots.service.asUser(c.var.userId).sendEvents(c.var.bot.id,
       { events: [{ type: "user.message", mode: body.mode, content: [{ type: "text", text: body.text }] }] }, body.key);
     console.info("User input", c.var.bot.id, result.data[0]!.id);
     return c.json({ id: result.data[0]!.id });
   });
   scope.post("/stop", async c => {
-    await bots.service.for(c.var.owner).sendEvents(c.var.bot.id, { events: [{ type: "user.interrupt" }] });
+    await bots.service.asUser(c.var.userId).sendEvents(c.var.bot.id, { events: [{ type: "user.interrupt" }] });
     return c.json({ ok: true });
   });
   scope.post("/tasks/:task/stop", async c => c.json({
-    ok: await bots.service.for(c.var.owner).stopTask(c.var.bot.id, c.req.param("task")),
+    ok: await bots.service.asUser(c.var.userId).stopTask(c.var.bot.id, c.req.param("task")),
   }));
   scope.post("/respond", async c => {
     const input = z.strictObject({ target: text, answer: text, key }).parse(await c.req.json());
-    const request = (await bots.snapshot(c.var.owner, c.var.bot)).approvals.find(a => a.id === input.target);
+    const request = (await bots.snapshot(c.var.userId, c.var.bot)).approvals.find(a => a.id === input.target);
     if (!request) return c.json({ error: "No pending request." }, 409);
     const event = request.questions
       ? { type: "user.custom_tool_result" as const, custom_tool_use_id: input.target, content: [{ type: "text" as const, text: input.answer }] }
       : { type: "user.tool_confirmation" as const, tool_use_id: input.target, result: z.enum(["allow", "deny"]).parse(input.answer) };
-    await bots.service.for(c.var.owner).sendEvents(c.var.bot.id, { events: [event] }, input.key);
+    await bots.service.asUser(c.var.userId).sendEvents(c.var.bot.id, { events: [event] }, input.key);
     return c.json({ ok: true });
   });
   app.route("/api/bots/:id", scope);

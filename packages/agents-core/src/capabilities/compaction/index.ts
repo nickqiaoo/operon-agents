@@ -82,7 +82,7 @@ export function compactionCapability(options: CompactionOptions = {}): Capabilit
     ctx.model.contextWindow > 0 ? ctx.model.contextWindow : FALLBACK_CONTEXT_WINDOW,
     frameOf(ctx).observedWindow,
   );
-  const strategyFor = (ctx: FrameContext): CompactionStrategy => {
+  const createStrategy = (ctx: FrameContext): CompactionStrategy => {
     const window = windowOf(ctx);
     const strategy = new CompactionStrategy(() => window, () => ctx.model.maxOutputTokens, mergedConfig);
     if (ctx.context.address === DEFAULT_ADDRESS) reportedReserve = strategy.reservedTokens;
@@ -132,7 +132,7 @@ export function compactionCapability(options: CompactionOptions = {}): Capabilit
         model: ctx.model,
         system: ctx.system,
         signal: ctx.signal,
-        strategy: strategyFor(ctx),
+        strategy: createStrategy(ctx),
         customInstruction: request?.instruction ?? options.customInstruction,
         trigger: isManual ? "manual" : "auto",
         sessionId,
@@ -189,13 +189,13 @@ export function compactionCapability(options: CompactionOptions = {}): Capabilit
             ctx.context.replaceHistory(trimmed);
           }
         }
-        if (strategyFor(ctx).shouldBlock(usedTokens(ctx))) {
+        if (createStrategy(ctx).shouldBlock(usedTokens(ctx))) {
           await compact(ctx);
         }
         return undefined;
       },
       afterStep: async (ctx) => {
-        const strategy = strategyFor(ctx);
+        const strategy = createStrategy(ctx);
         if (strategy.checkAfterStep && strategy.shouldCompact(usedTokens(ctx))) {
           await compact(ctx);
         }

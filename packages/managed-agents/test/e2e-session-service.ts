@@ -22,7 +22,7 @@ const root = mkdtempSync(join(tmpdir(), "session-service-"));
 const metadataStore = new DiskManagedSessionStore(join(root, "managed"));
 const work = new MemorySessionWork();
 const broadcaster = new MemoryEventBroadcaster();
-const service = new SessionService({ work, metadataStore, broadcaster, ownerKey: "tenant-a" });
+const service = new SessionService({ work, metadataStore, broadcaster, userId: "tenant-a" });
 
 /** Which sessions are in line for a worker? Claims them to find out, and gives them back woken. */
 async function woken(): Promise<readonly string[]> {
@@ -145,7 +145,7 @@ async function main(): Promise<void> {
   check("validate: and nothing was recorded", refused.startsWith("sesn_") && (await metadataStore.get(refused)) === undefined);
 
   // ── tenancy ───────────────────────────────────────────────────────────────────
-  const other = new SessionService({ work, metadataStore, ownerKey: "tenant-b" });
+  const other = new SessionService({ work, metadataStore, userId: "tenant-b" });
   await other.create({ agent: "default", environment_id: "default", title: "theirs" });
   await strict.create({ agent: "default", environment_id: "default", title: "untenanted" }).then((s) => strict.delete(s.id));
   check("tenancy: a tenant's list holds only its own sessions", (await service.list()).data.length === 2);

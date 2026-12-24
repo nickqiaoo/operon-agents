@@ -27,7 +27,7 @@ async function fixture() {
   const repo = new MemorySessionRepository();
   const work = new MemorySessionWork();
   const metadataStore = new MemoryManagedSessionStore();
-  const service = new SessionService({ work, metadataStore }).for("alice");
+  const service = new SessionService({ work, metadataStore }).asUser("alice");
   const faux = registerFauxProvider();
   const req = { agent: "default", environment_id: "default" };
   const main = (await service.create(req)).id;

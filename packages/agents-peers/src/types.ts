@@ -100,7 +100,7 @@ export type CreateMember<T> = {
 
 export interface PeerRuntime<T extends { description?: string } = TeammateSessionOptions> {
   attach(host: ExtensionHostContext, store: PeerStore): void;
-  for?(ownerKey: string): PeerRuntime<T>;
+  asUser?(userId: string): PeerRuntime<T>;
   root(sessionId: string): Promise<string | undefined>;
   withIdleSession?<R>(sessionId: string, action: () => Promise<R>): Promise<R>;
   createMember(request: CreateMember<T>): Promise<string>;
@@ -114,7 +114,7 @@ export interface PeerRuntime<T extends { description?: string } = TeammateSessio
 }
 
 export interface PeerStore {
-  for?(ownerKey: string): PeerStore;
+  asUser?(userId: string): PeerStore;
   readonly directory?: string;
   createTeam(team: PeerTeam): Promise<PeerTeam>;
   teams(): Promise<PeerTeam[]>;

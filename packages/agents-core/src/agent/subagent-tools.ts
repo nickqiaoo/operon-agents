@@ -1,6 +1,6 @@
 /**
  * The subagent-spawning tools. All three (`agent_<name>`, the unified `Agent`, and `Workflow`)
- * share the same seam: the `SubagentSpawner` (resolve/derive/run/ctxFor) + the parent `RunState`.
+ * share the same seam: the `SubagentSpawner` (resolve/derive/run/createRunContext) + the parent `RunState`.
  *
  * They run a sub-agent by forking a child frame (`spawner.derive`) and calling `spawner.run`
  * (which starts an `AgentRun`). Only TYPES are imported from `./runner.ts`, so there is no value-level
@@ -26,7 +26,7 @@ import { toFunctionToolName } from "./handoff.ts";
 import { SUBAGENT_META, invalidAgentName, newAgentId, readSubagentMeta } from "./subagent.ts";
 import type { AgentSpawnDetails, SubagentMeta, SubagentStatus } from "./subagent.ts";
 import type { RunResult, RunState, RunStatus, SubagentSpawner } from "./runner.ts";
-import { spawnLimiterFor } from "./concurrency.ts";
+import { getSpawnLimiter } from "./concurrency.ts";
 
 /**
  * The `agent_<name>` tool for a STATIC sub-agent on the active agent's graph. A thin
@@ -555,8 +555,8 @@ async function runChild<TContext>(
     return runChildFrame(spawner, sub, context, state);
   };
   // Root-frame fan-out queues behind a session-wide limiter; a nested spawn does not (holding a
-  // permit while waiting for a child that needs one is a deadlock). See `spawnLimiterFor`.
-  const limiter = spawnLimiterFor(parent, parent.run.maxConcurrentSubagents);
+  // permit while waiting for a child that needs one is a deadlock). See `getSpawnLimiter`.
+  const limiter = getSpawnLimiter(parent, parent.run.maxConcurrentSubagents);
   return limiter === undefined ? run() : limiter.run(run);
 }
 
@@ -621,7 +621,7 @@ interface ChildPlacement {
 
 /** The placement on `name`, with that environment's subagent access applied. */
 function placementOn<TContext>(parent: RunState<TContext>, name: string, environment: Environment): ChildPlacement {
-  const homeOnly = parent.run.environments?.subagentAccessFor(name) === "home-only";
+  const homeOnly = parent.run.environments?.getSubagentAccess(name) === "home-only";
   return { homeEnvironment: name, environment, ...(homeOnly ? { reachableEnvironments: [name] } : {}) };
 }
 
@@ -674,7 +674,7 @@ export async function guardSubagentInput<TContext>(
     await runInputGuardrails(agent.guardrails.input ?? [], {
       agent,
       input,
-      context: spawner.ctxFor(state),
+      context: spawner.createRunContext(state),
     });
   } catch (error) {
     if (!isGuardrailTripwireError(error)) throw error;

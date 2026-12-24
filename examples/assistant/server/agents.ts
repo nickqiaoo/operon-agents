@@ -26,15 +26,15 @@ export class Agents {
   constructor(private readonly bots: Bots, private readonly model: string) { }
 
   async resolve(context: ManagedSessionContext) {
-    const owner = context.ownerKey!;
+    const userId = context.userId!;
     const id = context.subagent?.rootSessionId ?? context.sessionId;
-    const bot = await this.bots.find(owner, id);
+    const bot = await this.bots.find(userId, id);
     if (!bot) throw new ManagedInvalidRequestError("Assistant unavailable");
     const speech = defineTool({
       name: "send_to_user", description: "Send the user a concise chat message. All other output is private.",
       parameters: z.object({ text: z.string().trim().min(1).max(8000) }),
       execute: async ({ text }, ctx) => {
-        await this.bots.say(owner, id, ctx.invocationId, text);
+        await this.bots.say(userId, id, ctx.invocationId, text);
         return "Message saved.";
       },
     });

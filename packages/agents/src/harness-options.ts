@@ -129,7 +129,9 @@ export type SessionOrigin = { readonly kind: "host" } | { readonly kind: "extens
 export interface SessionIdentity {
   readonly id: string;
   readonly workDir: string;
-  readonly ownerKey?: string;
+  /** Stable, opaque ID supplied by the host. The framework only compares IDs for equality.
+   * Pass a team ID to isolate sessions by team. */
+  readonly userId?: string;
   readonly title?: string;
 }
 
@@ -146,7 +148,7 @@ export interface SessionOpenInfo {
   readonly operation: SessionOperation;
   readonly origin: SessionOrigin;
   /** The source of a fork or the session an extension is creating this one from. */
-  readonly source?: { readonly id: string; readonly workDir: string; readonly ownerKey?: string };
+  readonly source?: { readonly id: string; readonly workDir: string; readonly userId?: string };
 }
 
 export type SessionOpenedListener<TContext = unknown> = (
@@ -305,7 +307,7 @@ export interface HarnessOptions<TContext = unknown> {
 export interface SessionCapabilityContext {
   readonly sessionId: string;
   readonly workDir: string;
-  readonly ownerKey?: string;
+  readonly userId?: string;
   /** The configuration this session runs on: its own over the harness defaults. MCP, skills and
    *  hooks are built from this — `config.mcp.servers` is the complete set the session sees. */
   readonly config: DeepReadonly<SessionConfig>;
@@ -336,8 +338,8 @@ interface OpenSessionOptionsBase<TContext = unknown> {
 export interface CreateSessionOptions<TContext = unknown> extends OpenSessionOptionsBase<TContext> {
   readonly id?: string;
   readonly workDir?: string;
-  /** Partition this session under an owner — see {@link CreateSessionInput.ownerKey}. */
-  readonly ownerKey?: string;
+  /** Partition this session by user ID — see {@link CreateSessionInput.userId}. */
+  readonly userId?: string;
   readonly title?: string;
 }
 
@@ -348,8 +350,8 @@ export interface ResumeSessionOptions<TContext = unknown> extends Omit<OpenSessi
 
 export interface ForkSessionOptions<TContext = unknown> extends OpenSessionOptionsBase<TContext> {
   readonly id?: string;
-  /** Defaults to the source session's key. */
-  readonly ownerKey?: string;
+  /** Defaults to the source session's user ID. */
+  readonly userId?: string;
   readonly title?: string;
 }
 

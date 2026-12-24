@@ -363,12 +363,12 @@ function assistantCall(name: string, args: Record<string, unknown>, id: string):
   return fauxAssistantMessage(fauxToolCall(name, args, { id }), { stopReason: "toolUse" }) as Message;
 }
 
-function snapshotFor(tools: readonly Tool[]) {
+function buildSnapshot(tools: readonly Tool[]) {
   return { tools, deferredToolNames: new Set(tools.map((t) => t.schema.name)), deferEnabled: true };
 }
 
 /** The request `AgentStep` would send for `ctx`, as pi's transcript. */
-function requestFor(ctx: ConversationContext, prepared: PreparedToolCatalog): TranscriptContext {
+function buildRequest(ctx: ConversationContext, prepared: PreparedToolCatalog): TranscriptContext {
   const tools = prepared.requestTools.map((schema) => ({ name: schema.name, description: schema.description, parameters: schema.parameters as never }));
   return normalizeContext({ systemPrompt: "x", tools, messages: withToolLoads(ctx, new Set(tools.map((t) => t.name))) });
 }
@@ -377,14 +377,14 @@ async function testCompactionSemantics(): Promise<void> {
   {
     const ctx = new ConversationContext();
     const renamed = mcpTool(SLACK_SEND, "Post to a channel.", "sent");
-    prepareToolCatalog(ctx, snapshotFor([slackSend]));
-    const next = prepareToolCatalog(ctx, snapshotFor([renamed]));
+    prepareToolCatalog(ctx, buildSnapshot([slackSend]));
+    const next = prepareToolCatalog(ctx, buildSnapshot([renamed]));
     check("unloaded MCP description refresh stays silent and is searchable", ctx.messages.length === 1 && next.catalog.get(SLACK_SEND)?.description === renamed.schema.description);
     ctx.appendMessage(summaryMessage("loaded"), { kind: "compaction_summary", loadedTools: [{ sourceName: SLACK_SEND, schema: slackSend.schema }] });
-    const pinned = prepareToolCatalog(ctx, snapshotFor([renamed]));
+    const pinned = prepareToolCatalog(ctx, buildSnapshot([renamed]));
     check("loaded MCP description refresh keeps its wire bytes and name", ctx.messages.length === 2 && pinned.catalog.get(SLACK_SEND)?.description === slackSend.schema.description && pinned.tools.some((tool) => tool.schema.name === SLACK_SEND));
     for (const change of [{ outputSchema: { type: "string" } }, { executionVersion: "2" }]) {
-      const updated = prepareToolCatalog(ctx, snapshotFor([{ ...renamed, schema: { ...renamed.schema, ...change } }]), { announce: false });
+      const updated = prepareToolCatalog(ctx, buildSnapshot([{ ...renamed, schema: { ...renamed.schema, ...change } }]), { announce: false });
       check("MCP contract change retires the old executor", !updated.tools.some((tool) => tool.schema.name === SLACK_SEND) && [...updated.catalog.keys()].some((name) => name.startsWith(SLACK_SEND + "__v_")));
     }
   }
@@ -394,8 +394,8 @@ async function testCompactionSemantics(): Promise<void> {
   {
     const ctx = new ConversationContext();
     ctx.appendMessage(summaryMessage("used slack"), { kind: "compaction_summary" });
-    const prepared = prepareToolCatalog(ctx, snapshotFor([slackSend]));
-    check("compact/a: unloaded tool is not sent", !prepared.schemas.some((s) => s.name === SLACK_SEND) && !prepared.tools.some((t) => t.schema.name === SLACK_SEND) && !toolNames(requestFor(ctx, prepared)).includes(SLACK_SEND));
+    const prepared = prepareToolCatalog(ctx, buildSnapshot([slackSend]));
+    check("compact/a: unloaded tool is not sent", !prepared.schemas.some((s) => s.name === SLACK_SEND) && !prepared.tools.some((t) => t.schema.name === SLACK_SEND) && !toolNames(buildRequest(ctx, prepared)).includes(SLACK_SEND));
     check("compact/a: full catalog re-announced after the summary", (lastReminder(ctx.messages) ?? "").includes(SLACK_SEND));
     check("compact/a: direct call gets load guidance", (describeUnknownTool(prepared, SLACK_SEND) ?? "").includes(`select:${SLACK_SEND}`));
     check("compact/a: unrelated names get no guidance", describeUnknownTool(prepared, "Nope") === undefined);
@@ -415,17 +415,17 @@ async function testCompactionSemantics(): Promise<void> {
     ctx.applyCompaction({ summary: "used slack", compactedCount: 3, tokensBefore: 10, tokensAfter: 5 });
     const boundary = ctx.originOf(ctx.messages[0]!);
     check("compact/b: summary origin carries only the definition the kept tail calls", boundary?.kind === "compaction_summary" && boundary.loadedTools?.map((t) => t.schema.name).join() === SLACK_SEND);
-    const prepared = prepareToolCatalog(ctx, snapshotFor([slackSend]));
+    const prepared = prepareToolCatalog(ctx, buildSnapshot([slackSend]));
     check("compact/b: surviving call keeps the tool executable", prepared.tools.some((t) => t.schema.name === SLACK_SEND));
     check("compact/b: definition restored from the summary origin", prepared.loaded.get(SLACK_SEND)?.schema.description === slackSend.schema.description);
     check("compact/b: no assistant message carries a per-call snapshot", ctx.messages.every((m) => m.role !== "assistant" || ctx.originOf(m) === undefined));
-    const request = requestFor(ctx, prepared);
+    const request = buildRequest(ctx, prepared);
     check("compact/b: the summary is the load point", request.messages[1]?.role === "user" && request.messages[2]?.role === "system" && getCurrentTools(request.messages).some((t) => t.name === SLACK_SEND));
     const payload = await capturePayload(request);
     check("compact/b: the carried definition stays deferred, out of the prefix", additionOf(payload, SLACK_SEND) && !topLevel(payload, SLACK_SEND));
 
     // Same shape, but the server is gone: the definition is wire-only and cannot execute.
-    const gone = prepareToolCatalog(ctx, snapshotFor([github]), { announce: false });
+    const gone = prepareToolCatalog(ctx, buildSnapshot([github]), { announce: false });
     check("compact/b: retired definition is declared but not executable", gone.schemas.some((s) => s.name === SLACK_SEND) && !gone.tools.some((t) => t.schema.name === SLACK_SEND));
     check("compact/b: retired call is explained", (describeUnknownTool(gone, SLACK_SEND) ?? "").includes("no longer available"));
   }
@@ -457,8 +457,8 @@ async function testAnnouncementWire(): Promise<void> {
   ctx.appendMessage(assistantCall(SEARCH_TOOL_NAME, { query: "slack" }, "s1"));
   ctx.appendMessage({ role: "toolResult", toolCallId: "s1", toolName: SEARCH_TOOL_NAME, content: [{ type: "text", text: "found" }], details: { deferredToolSchemas: [{ sourceName: SLACK_SEND, schema: slackSend.schema }] }, isError: false, timestamp: 3 });
   ctx.appendMessage({ role: "user", content: [{ type: "text", text: "<system-reminder>\ncatalog changed\n</system-reminder>" }], timestamp: 4 });
-  const prepared = prepareToolCatalog(ctx, snapshotFor([slackSend]), { announce: false });
-  const request = requestFor(ctx, prepared);
+  const prepared = prepareToolCatalog(ctx, buildSnapshot([slackSend]), { announce: false });
+  const request = buildRequest(ctx, prepared);
   check("wire: projection declares the load right after the tool-result batch", request.messages.map((m) => m.role).join(",") === "system,user,assistant,toolResult,system,user");
   const payload = await capturePayload(request);
   const roles = payload.messages.map((m) => m.role);

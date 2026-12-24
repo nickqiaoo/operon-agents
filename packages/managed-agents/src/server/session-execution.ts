@@ -130,15 +130,15 @@ export class SessionExecution<TContext> {
       }
       return;
     }
-    if (task && task.ownerKey !== (metadata.ownerKey ?? "")) throw new Error("Session not found");
-    if (host.multiTenant && !metadata.ownerKey?.trim()) throw new Error("server profile: missing ownerKey");
+    if (task && task.userId !== (metadata.userId ?? "")) throw new Error("Session not found");
+    if (host.multiTenant && !metadata.userId?.trim()) throw new Error("server profile: missing userId");
     return { metadata, task };
   }
 
-  /** The runtime sessions this owner may reach. */
-  private sessions(ownerKey: string | undefined) {
+  /** The runtime sessions this user may reach. */
+  private sessions(userId: string | undefined) {
     const { sessions } = this.host.harness;
-    return ownerKey === undefined ? sessions : sessions.for(ownerKey);
+    return userId === undefined ? sessions : sessions.asUser(userId);
   }
 
   /** A completion or refresh already in transit may still wake an archived root.
@@ -146,17 +146,17 @@ export class SessionExecution<TContext> {
   private async retire({ metadata, task }: Subject): Promise<undefined> {
     const { host: { work, metadata: store }, lease } = this;
     const { sessionId } = lease;
-    const { ownerKey } = metadata;
-    if (metadata.archivedAt === undefined && metadata.deletedAt === undefined) await store.archive(sessionId, { ownerKey });
+    const { userId } = metadata;
+    if (metadata.archivedAt === undefined && metadata.deletedAt === undefined) await store.archive(sessionId, { userId });
     await work.refreshes?.schedule(sessionId, null, lease.fence);
     if (task) await retireChild(work, task, lease);
     else await work.tasks?.cancelRoot(sessionId, lease.fence);
     await discardInbox(work, lease);
-    if (metadata.deletedAt !== undefined && !task) await this.softDelete(lease, ownerKey);
+    if (metadata.deletedAt !== undefined && !task) await this.softDelete(lease, userId);
   }
 
   /** Delete the runtime session, children first. */
-  private async softDelete(parent: WorkLease, ownerKey: string | undefined): Promise<void> {
+  private async softDelete(parent: WorkLease, userId: string | undefined): Promise<void> {
     const { work } = this.host;
     const store = work.tasks;
     for (const child of await store?.childIds(parent.sessionId) ?? []) {
@@ -166,10 +166,10 @@ export class SessionExecution<TContext> {
         const task = await store!.active(child);
         if (task) await retireChild(work, task, lease);
         await discardInbox(work, lease);
-        await this.softDelete(lease, ownerKey);
+        await this.softDelete(lease, userId);
       } finally { await lease.release(); }
     }
-    const sessions = this.sessions(ownerKey);
+    const sessions = this.sessions(userId);
     const summary = await sessions.summary(parent.sessionId);
     if (summary && summary.deletedAt === undefined) await sessions.delete(parent.sessionId, { lease: parent });
   }
@@ -179,7 +179,7 @@ export class SessionExecution<TContext> {
     if (!task || (!task.cancelled && task.deadline > Date.now())) return false;
     const { host: { work }, lease } = this;
     const { sessionId } = lease;
-    if (await this.sessions(metadata.ownerKey).summary(sessionId)) return false;
+    if (await this.sessions(metadata.userId).summary(sessionId)) return false;
     const stale = initial.filter(entry => entry.event.id === spawnId(task.taskId));
     if (stale.length) await work.settleInputs(sessionId, stale.map(entry => entry.event.id), "discarded", lease.fence);
     await finishChild(work, task, lease, "aborted", task.cancelled ? "Cancelled" : "Deadline exceeded");
@@ -190,7 +190,7 @@ export class SessionExecution<TContext> {
   private async nothingToRun({ metadata, task }: Subject, initial: readonly InboxEntry[]): Promise<boolean> {
     const { host: { work }, lease } = this;
     if (initial.length > 0 || task || lease.retry) return false;
-    if (lease.abandoned && (lease.cursor || await this.sessions(metadata.ownerKey).summary(lease.sessionId))) return false;
+    if (lease.abandoned && (lease.cursor || await this.sessions(metadata.userId).summary(lease.sessionId))) return false;
     return !(await work.tasks?.prepared(lease.sessionId))?.length;
   }
 

@@ -126,7 +126,7 @@ async function testRemoteTask(): Promise<void> {
   const url = `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`;
   let issued = 0;
   const servers = createMcpServers({ jobs: { transport: "http", protocol: "2026-07-28", url } }, {
-    credentials: { credentialsFor: () => ({ headers: { Authorization: `Bearer ${++issued}` } }) },
+    credentials: { getCredentials: () => ({ headers: { Authorization: `Bearer ${++issued}` } }) },
   });
   try {
     await servers.connect({ sessionId: "tasks" });
@@ -149,7 +149,7 @@ async function main(): Promise<void> {
     {
       const requests: McpCredentialRequest[] = [];
       const provider: McpCredentialProvider = {
-        credentialsFor: (request) => {
+        getCredentials: (request) => {
           requests.push(request);
           return { headers: { Authorization: "Bearer fresh" } };
         },
@@ -167,7 +167,7 @@ async function main(): Promise<void> {
       let current = "stale";
       let invalidations = 0;
       const provider: McpCredentialProvider = {
-        credentialsFor: () => ({ headers: { Authorization: `Bearer ${current}` } }),
+        getCredentials: () => ({ headers: { Authorization: `Bearer ${current}` } }),
         invalidate: () => {
           invalidations += 1;
           current = "fresh";
@@ -185,7 +185,7 @@ async function main(): Promise<void> {
       let calls = 0;
       let invalidations = 0;
       const provider: McpCredentialProvider = {
-        credentialsFor: () => {
+        getCredentials: () => {
           calls += 1;
           return { headers: { Authorization: "Bearer revoked" } };
         },
@@ -201,7 +201,7 @@ async function main(): Promise<void> {
     // ── a provider that signs on demand needs no invalidate hook ──
     {
       let issued = 0;
-      const provider: McpCredentialProvider = { credentialsFor: () => ({ headers: { Authorization: ++issued === 1 ? "Bearer stale" : "Bearer fresh" } }) };
+      const provider: McpCredentialProvider = { getCredentials: () => ({ headers: { Authorization: ++issued === 1 ? "Bearer stale" : "Bearer fresh" } }) };
       const servers = createMcpServers({ vaulted: { transport: "http", url: server.url } }, { credentials: provider });
       await servers.connect({ sessionId: "sess-4" });
       check("no invalidate: handshake asks again after 401", servers.list()[0]?.status === "connected" && issued === 2);
@@ -212,7 +212,7 @@ async function main(): Promise<void> {
     {
       let asked = false;
       const provider: McpCredentialProvider = {
-        credentialsFor: () => {
+        getCredentials: () => {
           asked = true;
           return { headers: { Authorization: "Bearer stale" } };
         },
@@ -234,7 +234,7 @@ async function main(): Promise<void> {
 
     // ── a provider that returns nothing leaves the server unauthenticated ──
     {
-      const provider: McpCredentialProvider = { credentialsFor: () => undefined };
+      const provider: McpCredentialProvider = { getCredentials: () => undefined };
       const before = server.seen.length;
       const servers = createMcpServers({ vaulted: { transport: "http", url: server.url } }, { credentials: provider });
       await servers.connect({ sessionId: "sess-6" });
@@ -257,7 +257,7 @@ async function main(): Promise<void> {
       const warnings: string[] = [];
       events.subscribe(e => { if (e.type === "warning") warnings.push(e.message); });
       const credentials: McpCredentialProvider = {
-        credentialsFor() {
+        getCredentials() {
           issued++;
           return { headers: { Authorization: `Bearer ${token}` } };
         },
@@ -295,7 +295,7 @@ async function main(): Promise<void> {
       accepted.token = "first";
       let issued = 0;
       const servers = createMcpServers({ vaulted: { transport: "http", url: server.url } }, {
-        credentials: { credentialsFor() {
+        credentials: { getCredentials() {
           if (++issued === 1) return { principal: "alice", headers: { Authorization: "Bearer first" } };
           if (scenario === "different principal") return { principal: "bob", headers: { Authorization: "Bearer second" } };
         } },
@@ -314,7 +314,7 @@ async function main(): Promise<void> {
       const release = Promise.withResolvers<void>();
       let issued = 0;
       const servers = createMcpServers({ vaulted: { transport: "http", url: server.url } }, {
-        credentials: { async credentialsFor() {
+        credentials: { async getCredentials() {
           if (++issued > 1) {
             started.resolve();
             await release.promise;

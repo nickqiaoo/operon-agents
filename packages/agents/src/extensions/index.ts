@@ -110,7 +110,7 @@ export class ExtensionCapability implements Capability {
   get contributions(): readonly RunContributions[] { return this.runtimes.map(contributions); }
 
   async openSession(ctx: SessionContext): Promise<void> {
-    if (!ctx.controls || !ctx.dataFor) throw new Error("Extensions require session controls and scoped data.");
+    if (!ctx.controls || !ctx.getCapabilityData) throw new Error("Extensions require session controls and scoped data.");
     this.ctx = ctx;
     for (const definition of this.definitions) {
       if (this.options.params?.[definition.id] === false) continue;
@@ -130,7 +130,7 @@ export class ExtensionCapability implements Capability {
   private async mount(definition: ExtensionDefinition, attaching: boolean): Promise<void> {
     const { id } = definition;
     const ctx = this.ctx;
-    if (!ctx?.controls || !ctx.dataFor) throw new Error("Extension host is closed.");
+    if (!ctx?.controls || !ctx.getCapabilityData) throw new Error("Extension host is closed.");
     if (this.mounted.has(id)) throw new Error("Extension already attached: " + id);
     const params = this.options.params?.[id];
     if (params === false) throw new Error("Extension opted out for this session: " + id);
@@ -140,7 +140,7 @@ export class ExtensionCapability implements Capability {
     await runtime.open({
       environment: ctx.environment, events: ctx.events, steer: ctx.steer, controls: ctx.controls,
       readLog: () => readSessionLog(ctx), store: ctx.store,
-    }, { ...ctx, ...ctx.dataFor(id) });
+    }, { ...ctx, ...ctx.getCapabilityData(id) });
     if (this.ctx !== ctx) {
       await runtime.close();
       throw new Error("Extension host closed during setup.");

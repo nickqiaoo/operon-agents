@@ -67,7 +67,7 @@ export async function fixture(managed: boolean, options: Pick<PeerOptions, "limi
   const metadataStore = pool && new PgManagedSessionStore({ pool });
   const work = pool && new PgSessionWork({ pool, ownerId: crypto.randomUUID() });
   const service = metadataStore && work && new SessionService({ metadataStore, work });
-  const sessions = service?.for("alice");
+  const sessions = service?.asUser("alice");
   const dir = await mkdtemp(join(tmpdir(), "peers-contract-"));
   const faux = registerFauxProvider();
   const calls: Context[] = [];
@@ -91,7 +91,7 @@ export async function fixture(managed: boolean, options: Pick<PeerOptions, "limi
     if (service && pool && work && metadataStore) {
       const runtime = managedRuntime(service);
       const dbStore = pgStore(pool);
-      store = dbStore.for("alice");
+      store = dbStore.asUser("alice");
       harness = await createServerHarness({
         ...model, config, infrastructure,
         extensions: [peers({ ...options, runtime, store: dbStore, teammates: { broken, developer: { agent: "default", environment_id: "default" } } })],
@@ -107,7 +107,7 @@ export async function fixture(managed: boolean, options: Pick<PeerOptions, "limi
         }) },
         concurrency: 1, inputPollIntervalMs: 10, claimIntervalMs: 20, onError: e => errors.push(e),
       });
-      net = harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE).for("alice");
+      net = harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE).asUser("alice");
       await worker.start();
       workers.push(worker);
     } else {

@@ -271,7 +271,7 @@ function credentialFetch(provider: McpCredentialProvider, request: McpCredential
   const pending = new Map<number, AbortController>();
   async function refresh(): Promise<void> {
     await provider.invalidate?.(request);
-    const next = await provider.credentialsFor(request);
+    const next = await provider.getCredentials(request);
     if (!next || next.principal !== principal) throw new Error(`No replacement credential for the same MCP principal on "${request.serverName}".`);
     current = new Headers(next.headers);
   }
@@ -418,7 +418,7 @@ class McpServerController {
     let server: TransportMCPServer | undefined;
     const request = this.credentialRequest();
     try {
-      const credential = request && await this.credentials!.credentialsFor(request);
+      const credential = request && await this.credentials!.getCredentials(request);
       if (this.disposed) return this._status;
       server = configuredServer(this.name, this.config, {
         ...(this.oauthService !== undefined ? { oauthService: this.oauthService } : {}),
@@ -684,7 +684,7 @@ class McpServerController {
 
 export interface McpServersCapabilityOptions extends McpToolCallOptions {
   readonly sessionOptions?: McpRuntimeOptions;
-  readonly ownerKey?: string;
+  readonly userId?: string;
   readonly oauthService?: McpOAuthService;
   /** Credentials the host hands out per connect. See {@link McpCredentialProvider}. */
   readonly credentials?: McpCredentialProvider;
@@ -1004,7 +1004,7 @@ export function mcpServersCapability(
     if (own !== undefined) for (const name of ownNames) servedBy.set(name, own);
     if (shared !== undefined) for (const { name } of shared.list()) if (!servedBy.has(name)) servedBy.set(name, shared);
     const view = { ...composeMcpServers(servedBy), toolProviders: () => providers };
-    runtime = new McpSessionRuntime(ctx, view, options.sessionOptions, options.ownerKey);
+    runtime = new McpSessionRuntime(ctx, view, options.sessionOptions, options.userId);
     // Retain the capability-level controller API for hosts. A borrowed view can
     // release its own listeners and overlay only, never the pool it is viewing.
     handle = { ...view, ...runtime.service, shutdown: dispose };

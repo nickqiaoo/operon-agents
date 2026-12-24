@@ -362,7 +362,7 @@ export function buildSteerMessage(
   options: { readonly id?: string; readonly now?: NowFn } = {},
 ): SteerMessage {
   const id = options.id ?? newSteerId();
-  const channel = steerChannelFor(origin);
+  const channel = selectSteerChannel(origin);
   const parts = normalizeContent(content);
   const bodyText = parts
     .filter((p): p is TextContent => p.type === "text")
@@ -389,7 +389,7 @@ export function buildSteerMessage(
  * without it. It is appended after the tool results, never between a call and its result, so
  * the request prefix stays as it was.
  */
-function steerChannelFor(origin: SteerOrigin): SteerChannel {
+function selectSteerChannel(origin: SteerOrigin): SteerChannel {
   switch (origin.kind) {
     case "delegation":
       return origin.channel ?? "steering";
