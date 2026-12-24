@@ -69,6 +69,7 @@ export class TransportMCPServer implements MCPServerWithResources {
   private unwatch?: () => void;
   get clientView(): McpClient | undefined { return this.transport.clientView; }
   private isConnected = false;
+  private dropped = false;
   private readonly closeListeners = new Set<UnexpectedCloseListener>();
   private transportWatchInstalled = false;
 
@@ -101,11 +102,13 @@ export class TransportMCPServer implements MCPServerWithResources {
       void this.transport.close().catch(() => undefined);
     });
     this.isConnected = true;
+    this.dropped = false;
     this.unwatch = this.transport.onToolsChanged?.(() => { if (this.isConnected) this.catalog.changed(); });
   }
 
   private onTransportDrop(reason: UnexpectedCloseReason): void {
     this.isConnected = false;
+    this.dropped = true;
     this.unwatch?.();
     this.catalog.reset();
     for (const listener of this.closeListeners) {
@@ -126,8 +129,10 @@ export class TransportMCPServer implements MCPServerWithResources {
   }
 
   async close(): Promise<void> {
-    if (!this.isConnected) return;
+    // An http transport reports a drop without closing itself.
+    if (!this.isConnected && !this.dropped) return;
     this.isConnected = false;
+    this.dropped = false;
     this.unwatch?.();
     this.catalog.reset();
     await this.transport.close();

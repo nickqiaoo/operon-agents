@@ -138,7 +138,10 @@ and later requests repeat them:
 - A compaction, or another system prompt, starts over with the tools as they are.
 
 Models that can take tools in the middle of a conversation do not need this for MCP tools, which
-`SearchTool` loads there.
+`SearchTool` loads there. A message tells them when tools are away for now, removed or back.
+
+An http MCP server that drops is retried 5 times over about half a minute. After that, and for an
+stdio server, call `session.mcp.reconnect(name)`.
 
 A `ToolProvider` of your own gets the same treatment by implementing `whyMissing(name)`.
 

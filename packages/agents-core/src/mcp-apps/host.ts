@@ -1,9 +1,9 @@
-import { SdkHttpError, StreamableHTTPClientTransport, type Client, type OAuthClientProvider,
+import { type Client, type OAuthClientProvider,
   type CallToolResult, type Implementation, type Resource, type ServerCapabilities, type Tool } from "@modelcontextprotocol/client";
 import { CallToolResultSchema } from "@modelcontextprotocol/core";
 import type { McpServerConfig } from "../config/schema.ts";
 import { connectMcpClient } from "../mcp/host-client.ts";
-import { isTerminalTransportError } from "../mcp/sdk-transport.ts";
+import { isLostHttpSession, isTerminalTransportError } from "../mcp/sdk-transport.ts";
 import { callToolWithInput, handleServerElicitation, type McpElicitResult } from "./forms.ts";
 import {
   MCP_APP_SESSION_META,
@@ -426,13 +426,8 @@ export class McpAppsHost {
       try {
         return await fn(client);
       } catch (error) {
-        // A Streamable HTTP session the server expired: reconnect once.
-        const expired =
-          client.transport instanceof StreamableHTTPClientTransport &&
-          client.transport.sessionId !== undefined &&
-          error instanceof SdkHttpError &&
-          error.status === 404;
-        if (!expired) throw error;
+        // Reconnect once.
+        if (!isLostHttpSession(client, error)) throw error;
         if (this.pool.get(key) === entry) this.invalidate(server.key);
         if (!retryExpired) throw error;
         return this.withClient(server, fn, false, session);

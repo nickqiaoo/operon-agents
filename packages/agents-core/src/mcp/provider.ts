@@ -33,21 +33,35 @@ export interface McpToolCallOptions {
    * in that can still share one connection.
    */
   readonly callMeta?: Readonly<Record<string, unknown>>;
+  /** @internal The connection that replaced this one, if there is one. `now`: the server is known to
+   *  be there, so bring a scheduled reconnect forward. */
+  readonly renew?: (signal: AbortSignal, now: boolean) => Promise<MCPServer | undefined>;
+}
+
+/** A title or description refresh is cosmetic. A change in advertised side effects retires the old
+ *  definition even if the server kept the same input schema. */
+function executionVersionOf(def: MCPTool): string | undefined {
+  const hints = isRecord(def.annotations) ? def.annotations : {};
+  const version = typeof def.version === "string" || typeof def.version === "number" ? def.version : undefined;
+  const effects = [hints.readOnlyHint, hints.destructiveHint, hints.idempotentHint, hints.openWorldHint];
+  const semantics = [version, ...effects.map((value) => typeof value === "boolean" ? value : undefined)];
+  return semantics.some((value) => value !== undefined) ? JSON.stringify(semantics) : undefined;
 }
 
 export function wrapMcpTool(server: MCPServer, def: MCPTool, options: McpToolCallOptions = {}): Tool {
   const qualifiedName = qualifyMcpToolName(server.name, def.name);
   const rawName = def.name;
-  // A title or description refresh is cosmetic. A change in advertised side effects
-  // retires the old definition even if the server kept the same input schema.
-  const hints = isRecord(def.annotations) ? def.annotations : {};
-  const version = typeof def.version === "string" || typeof def.version === "number" ? def.version : undefined;
-  const effects = [hints.readOnlyHint, hints.destructiveHint, hints.idempotentHint, hints.openWorldHint];
-  const semantics = [version, ...effects.map((value) => typeof value === "boolean" ? value : undefined)];
-  const executionVersion = semantics.some((value) => value !== undefined) ? JSON.stringify(semantics) : undefined;
+  const executionVersion = executionVersionOf(def);
   const ui = isRecord(def._meta) ? def._meta.ui : undefined;
   const hasAppResource = isRecord(ui) && typeof ui.resourceUri === "string" && ui.resourceUri.length > 0;
   const meta = options.callMeta !== undefined ? { ...options.callMeta } : undefined;
+  const { renew } = options;
+  // What was approved is this tool: the call is not repeated on one with other side effects.
+  const renewed = renew && (async (signal: AbortSignal, now: boolean): Promise<MCPServer | undefined> => {
+    const next = await renew(signal, now);
+    const offered = (await next?.listTools())?.find((tool) => tool.name === rawName);
+    return offered !== undefined && executionVersionOf(offered) === executionVersion ? next : undefined;
+  });
   return {
     schema: {
       name: qualifiedName,
@@ -65,10 +79,12 @@ export function wrapMcpTool(server: MCPServer, def: MCPTool, options: McpToolCal
         display: { kind: "mcp_call", title: qualifiedName, detail: def.description },
         run: async (ctx): Promise<ToolResult> => {
           try {
-            const result = await executeMcpTool(server, rawName, args, {
+            // An earlier call of the same step may have found the connection gone.
+            const live = server.connected ? server : await renewed?.(ctx.signal, false) ?? server;
+            const result = await executeMcpTool(live, rawName, args, {
               meta, onProgress: ({ progress, total, message }) =>
                 ctx.output.progress({ kind: "progress", text: message, ...(total && total > 0 ? { percent: Math.min(100, progress / total * 100) } : {}) }),
-            }, ctx, options.runtime?.());
+            }, ctx, options.runtime?.(), renewed && ((signal) => renewed(signal, true)));
             const { content, isError } = mcpResultToContent(result, qualifiedName);
             return {
               content, isError,

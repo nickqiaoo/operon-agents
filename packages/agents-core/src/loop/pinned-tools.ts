@@ -25,6 +25,20 @@ export async function heldTools(sent: readonly ToolSchema[], present: readonly T
 }
 
 /**
+ * The same for a model that defers these tools, whose requests do not declare them: why each tool of
+ * `known` that is not `present` cannot be called now.
+ */
+export async function awayTools(known: Iterable<string>, present: readonly Tool[], whyMissing: WhyMissing): Promise<Map<string, string>> {
+  const names = new Set(present.map((tool) => tool.schema.name));
+  const away = new Map<string, string>();
+  for (const name of new Set(known)) {
+    const reason = names.has(name) ? undefined : await whyMissing(name);
+    if (reason !== undefined) away.set(name, reason);
+  }
+  return away;
+}
+
+/**
  * The definitions to send: those sent before, unchanged and in their old order, then the new ones.
  * Returns `sent` itself when nothing was added or taken away.
  */

@@ -10,7 +10,7 @@ import type { TurnProgress } from "../conversation/turn.ts";
 import type { BatchResume, LoopHooks, TurnResult } from "../conversation/types.ts";
 import type { AutoApprovalUsage } from "../permission/types.ts";
 import type { AssistantMessage, Message, ToolCall, ToolSchema, Usage } from "../protocol/index.ts";
-import { describeUnknownTool, prepareToolCatalog, type PreparedToolCatalog } from "../tool/search/catalog.ts";
+import { describeUnknownTool, knownToolSources, prepareToolCatalog, type PreparedToolCatalog } from "../tool/search/catalog.ts";
 import type { Tool } from "../tool/types.ts";
 import type { Agent } from "../agent/agent.ts";
 import type { AgentRun } from "./agent-run.ts";
@@ -262,7 +262,8 @@ export class AgentTurn<TContext> {
 
   /** The agent's tools as they stand now: a connection completed mid-turn is seen at the next step. */
   readTools(): Promise<RunToolset> {
-    return buildRunTools(this.agent, this.state, this.run.runSubagent, this.model, this.snapshot?.tools);
+    const known = this.model.supportsDeferredTools ? knownToolSources(this.context).values() : [];
+    return buildRunTools(this.agent, this.state, this.run.runSubagent, this.model, this.snapshot?.tools, known);
   }
 
   /** The definitions to send for `live`: the ones already sent stay as they were. */
