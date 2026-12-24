@@ -46,7 +46,7 @@ const repository = new MemorySessionRepository();
 const metadataStore = new MemoryManagedSessionStore();
 const work = new MemorySessionWork();
 const service = new SessionService({ metadataStore, work });
-const alice = service.for("alice");
+const alice = service.asUser("alice");
 const session = await alice.create({ agent: "default", environment_id: "default" });
 const faux = registerFauxProvider();
 const errors: unknown[] = [];
@@ -132,7 +132,7 @@ try {
   assert.equal((ask.input as { sequence: number }).sequence, 3);
   assert(paused.some(e => e.type === "session.status_idle" && e.stop_reason.type === "requires_action" && e.stop_reason.event_ids.includes(ask.id)));
   const allow = { type: "user.tool_confirmation" as const, tool_use_id: ask.id, result: "allow" as const };
-  await assert.rejects(service.for("bob").sendEvents(session.id, { events: [allow] }));
+  await assert.rejects(service.asUser("bob").sendEvents(session.id, { events: [allow] }));
   await worker.stop();
   worker = await startWorker();
   await alice.sendEvents(session.id, { events: [allow] });

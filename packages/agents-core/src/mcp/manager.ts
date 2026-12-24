@@ -1,5 +1,5 @@
 import { TransportMCPServer } from "./server.ts";
-import { mcpStdioTransport, mcpStreamableHttpTransport } from "./sdk-transport.ts";
+import { httpTransport, mcpStdioTransport } from "./sdk-transport.ts";
 import { hiddenByFilter, mcpToolProvider, type McpToolCallOptions } from "./provider.ts";
 import { isMcpToolOf, qualifyMcpToolName } from "../tool/mcp-naming.ts";
 import { createMcpAuthTool } from "./auth-tool.ts";
@@ -9,7 +9,7 @@ import type { MCPServer } from "./server.ts";
 import type { MCPTool, MCPTransport } from "./types.ts";
 import type { MCPToolFilterStatic } from "./filter.ts";
 import type { McpOAuthClientSettings, McpOAuthService } from "./oauth/index.ts";
-import type { OAuthClientProvider } from "@modelcontextprotocol/client";
+import type { FetchLike, OAuthClientProvider } from "@modelcontextprotocol/client";
 import type { Capability, SessionContext, RunContext, Tool, ToolProvider } from "../index.ts";
 import type { EventSink } from "../events/index.ts";
 import { McpServerConfigSchema, type McpServerConfig } from "../config/schema.ts";
@@ -155,7 +155,11 @@ function normalizeServerConfig(name: string, raw: unknown): { readonly config: M
 export function serverFromConfig(name: string, rawConfig: McpServerConfig, opts: ServerFromConfigOptions = {}): TransportMCPServer {
   const { config, error } = normalizeServerConfig(name, rawConfig);
   if (error !== undefined) throw new Error(error);
-  const transport = opts.transport ?? transportFromConfig(name, config, opts.oauthService, opts.credential, opts.roots);
+  return configuredServer(name, config, opts);
+}
+
+function configuredServer(name: string, config: McpServerConfig, opts: ServerFromConfigOptions, request?: FetchLike): TransportMCPServer {
+  const transport = opts.transport ?? transportFromConfig(name, config, opts, request);
   const filter = staticFilterFromConfig(config);
   return new TransportMCPServer({
     name,
@@ -183,9 +187,8 @@ function staticFilterFromConfig(config: McpServerConfig): MCPToolFilterStatic | 
 function transportFromConfig(
   name: string,
   config: McpServerConfig,
-  oauthService?: McpOAuthService,
-  credential?: McpCredential,
-  roots?: readonly string[],
+  { oauthService, credential, roots }: ServerFromConfigOptions,
+  request?: FetchLike,
 ): MCPTransport {
   if (config.transport === "stdio") {
     if (config.command === undefined) throw new Error(`MCP server "${name}": stdio transport requires "command".`);
@@ -206,8 +209,8 @@ function transportFromConfig(
   }
   if (config.url === undefined) throw new Error(`MCP server "${name}": http transport requires "url".`);
   const oauthProvider = credential === undefined ? resolveOAuthProvider(name, config, oauthService) : undefined;
-  const headers = config.headers ?? (credential !== undefined ? { ...credential.headers } : undefined);
-  return mcpStreamableHttpTransport({
+  const headers = config.headers ?? (request ? undefined : credential?.headers);
+  return httpTransport({
     protocol: config.protocol,
     name,
     url: config.url,
@@ -216,7 +219,7 @@ function transportFromConfig(
     ...(config.toolTimeoutMs !== undefined ? { toolTimeoutMs: config.toolTimeoutMs } : {}),
     ...(oauthProvider !== undefined ? { oauthProvider } : {}),
     ...(roots !== undefined ? { roots } : {}),
-  });
+  }, request);
 }
 
 function resolveOAuthProvider(name: string, config: McpServerConfig, oauthService?: McpOAuthService): OAuthClientProvider | undefined {
@@ -258,6 +261,50 @@ async function untilAborted(work: Promise<void> | undefined, signal: AbortSignal
   } finally {
     signal.removeEventListener("abort", stop);
   }
+}
+
+/** One set of headers per connection. The SDK supplies a replayable JSON string for POSTs. */
+function credentialFetch(provider: McpCredentialProvider, request: McpCredentialRequest, initial: McpCredential): FetchLike {
+  const { principal } = initial;
+  let current = new Headers(initial.headers);
+  let refreshing: Promise<void> | undefined;
+  const pending = new Map<number, AbortController>();
+  async function refresh(): Promise<void> {
+    await provider.invalidate?.(request);
+    const next = await provider.getCredentials(request);
+    if (!next || next.principal !== principal) throw new Error(`No replacement credential for the same MCP principal on "${request.serverName}".`);
+    current = new Headers(next.headers);
+  }
+  return async (url, init) => {
+    const send = () => {
+      const headers = new Headers(init?.headers);
+      current.forEach((value, key) => headers.set(key, value));
+      return fetch(url, { ...init, headers });
+    };
+    // Legacy MCP sends a cancellation notification instead of aborting the POST.
+    const message = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    if (message?.method === "notifications/cancelled") pending.get(message.params.requestId)?.abort();
+    const stop = message?.method && message.id !== undefined ? new AbortController() : undefined;
+    if (stop) pending.set(message.id, stop);
+    try {
+      const sent = current;
+      const response = await send();
+      if (response.status !== 401) return response;
+      await response.body?.cancel().catch(() => {});
+      const signal = stop && init?.signal ? AbortSignal.any([stop.signal, init.signal]) : stop?.signal ?? init?.signal;
+      signal?.throwIfAborted();
+      // A late 401 may belong to headers another request already replaced.
+      if (sent === current) {
+        refreshing ??= refresh().finally(() => { refreshing = undefined; });
+        if (signal) await untilAborted(refreshing, signal);
+        else await refreshing;
+      }
+      signal?.throwIfAborted();
+      return send();
+    } finally {
+      if (stop) pending.delete(message.id);
+    }
+  };
 }
 
 interface ControllerOptions {
@@ -357,7 +404,7 @@ class McpServerController {
     return { serverName: this.name, url: this.config.url, sessionId: this.session?.sessionId ?? "" };
   }
 
-  private async attempt(retriedAuth = false): Promise<McpServerStatus> {
+  private async attempt(): Promise<McpServerStatus> {
     if (this.configError !== undefined) {
       this.setStatus("failed", this.configError);
       this.emitWarning(this.configError);
@@ -370,17 +417,16 @@ class McpServerController {
     // connection (and a stale connect() success would leak an orphaned server/child process).
     let server: TransportMCPServer | undefined;
     const request = this.credentialRequest();
-    let credential: McpCredential | undefined;
     try {
-      if (request !== undefined) credential = await this.credentials!.credentialsFor(request);
+      const credential = request && await this.credentials!.getCredentials(request);
       if (this.disposed) return this._status;
-      server = serverFromConfig(this.name, this.config, {
+      server = configuredServer(this.name, this.config, {
         ...(this.oauthService !== undefined ? { oauthService: this.oauthService } : {}),
         cacheToolsList: this.cacheToolsList,
         ...(credential !== undefined ? { credential } : {}),
         ...(this.roots !== undefined ? { roots: this.roots } : {}),
         ...(this.transportFactory !== undefined ? { transport: this.transportFactory(this.name, this.config, credential) } : {}),
-      });
+      }, request && credential && !this.transportFactory ? credentialFetch(this.credentials!, request, credential) : undefined);
       const mine = server;
       this.server = mine;
       // Guard the drop callback by identity (mirrors runKeepAlivePing): a stale close from
@@ -401,14 +447,6 @@ class McpServerController {
     } catch (error) {
       // React only if we're still the current attempt; a superseding attempt owns the state.
       const current = !this.disposed && (this.server === server || this.server === undefined);
-      // The provider's credential was refused: let it refresh, then try once more with whatever
-      // it hands out next. Once only — a credential that is still refused is a failure.
-      if (current && !retriedAuth && credential !== undefined && this.credentials?.invalidate !== undefined && isUnauthorizedLikeError(error)) {
-        await server?.close().catch(() => undefined);
-        if (this.server === server) this.server = undefined;
-        await Promise.resolve(this.credentials.invalidate(request!)).catch(() => undefined);
-        return this.attempt(true);
-      }
       if (current) {
         this.cancelKeepAlive();
         if (this.shouldMarkNeedsAuth(error)) {
@@ -646,7 +684,7 @@ class McpServerController {
 
 export interface McpServersCapabilityOptions extends McpToolCallOptions {
   readonly sessionOptions?: McpRuntimeOptions;
-  readonly ownerKey?: string;
+  readonly userId?: string;
   readonly oauthService?: McpOAuthService;
   /** Credentials the host hands out per connect. See {@link McpCredentialProvider}. */
   readonly credentials?: McpCredentialProvider;
@@ -966,7 +1004,7 @@ export function mcpServersCapability(
     if (own !== undefined) for (const name of ownNames) servedBy.set(name, own);
     if (shared !== undefined) for (const { name } of shared.list()) if (!servedBy.has(name)) servedBy.set(name, shared);
     const view = { ...composeMcpServers(servedBy), toolProviders: () => providers };
-    runtime = new McpSessionRuntime(ctx, view, options.sessionOptions, options.ownerKey);
+    runtime = new McpSessionRuntime(ctx, view, options.sessionOptions, options.userId);
     // Retain the capability-level controller API for hosts. A borrowed view can
     // release its own listeners and overlay only, never the pool it is viewing.
     handle = { ...view, ...runtime.service, shutdown: dispose };

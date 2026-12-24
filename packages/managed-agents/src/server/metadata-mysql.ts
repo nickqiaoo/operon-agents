@@ -10,7 +10,7 @@ export function mysqlManagedSessionsDDL(table = "managed_sessions"): string {
   identifier(table);
   return `CREATE TABLE IF NOT EXISTS ${table} (
     id VARBINARY(128) PRIMARY KEY,
-    owner_key VARBINARY(512),
+    user_id VARBINARY(512),
     agent_id VARCHAR(255) NOT NULL,
     agent_version VARCHAR(128),
     environment_id VARCHAR(255) NOT NULL,
@@ -20,7 +20,7 @@ export function mysqlManagedSessionsDDL(table = "managed_sessions"): string {
     updated_at BIGINT NOT NULL,
     archived_at BIGINT,
     deleted_at BIGINT,
-    INDEX idx_owner_list (owner_key, deleted_at, created_at DESC, id DESC),
+    INDEX idx_user_list (user_id, deleted_at, created_at DESC, id DESC),
     INDEX idx_list (deleted_at, created_at DESC, id DESC)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`;
 }

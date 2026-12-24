@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Assistant · Operon</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <radialGradient id="fur" cx="45%" cy="35%" r="67%">
+        <stop stop-color="#ffebba"/><stop offset=".68" stop-color="#ffb077"/><stop offset="1" stop-color="#e57350"/>
+      </radialGradient>
+      <linearGradient id="sky" x2="0.2" y2="1">
+        <stop stop-color="#fff7e9"/><stop offset="1" stop-color="#ffe1cf"/>
+      </linearGradient>
+      <symbol id="avatar" viewBox="0 0 100 100">
+        <circle cx="50" cy="50" r="50" fill="url(#sky)"/>
+        <ellipse cx="50" cy="86" rx="30" ry="25" fill="url(#fur)"/>
+        <ellipse cx="50" cy="95" rx="18" ry="16" fill="#fff4d9"/>
+        <path fill="url(#fur)" d="M14 48Q10 7 21 12Q34 15 40 23Q51 21 61 23Q84 1 86 20Q88 34 86 47Q98 80 50 81Q4 81 14 48"/>
+        <path fill="#ed8568" d="M20 37Q17 19 21 20Q28 21 32 28Q24 31 20 37M80 37Q83 19 79 20Q72 21 68 28Q76 31 80 37"/>
+        <path stroke="#da754f" stroke-width="4" fill="none" stroke-linecap="round" opacity=".5" d="M42 26l2 5M50 25v8M58 26l-2 5"/>
+        <ellipse cx="50" cy="65" rx="25" ry="14" fill="#fff1d8"/>
+        <g fill="#f27968" opacity=".5"><ellipse cx="25" cy="59" rx="6" ry="4"/><ellipse cx="75" cy="59" rx="6" ry="4"/></g>
+        <g fill="#3d252b"><ellipse cx="32" cy="50" rx="4" ry="5"/><ellipse cx="68" cy="50" rx="4" ry="5"/><path d="M46 57Q50 55 54 57Q54 60 50 61Q46 60 46 57"/></g>
+        <g fill="#fff"><circle cx="33" cy="48" r="1.4"/><circle cx="69" cy="48" r="1.4"/></g>
+        <path d="M44 62Q46 66 50 61Q54 66 56 62" stroke="#513034" stroke-width="2" fill="none" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+      <symbol id="x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+      <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+      <symbol id="exit" viewBox="0 0 24 24"><path d="M10 3H4v18h6m-2-9h13m-5-5 5 5-5 5"/></symbol>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+      <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="square" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="mail" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="m3 7 9 6 9-6"/></symbol>
+      <symbol id="check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+      <symbol id="pending" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v.2"/></symbol>
+      <symbol id="working" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9"/></symbol>
+    </defs>
+  </svg>
+
+  <section id="login" class="welcome">
+    <form id="auth">
+      <svg class="portrait" aria-hidden="true"><use href="#avatar"/></svg>
+      <h1>Welcome back</h1>
+      <p>Enter your assistant’s sign-in token.</p>
+      <label>Token<input name="token" type="password" autocomplete="current-password" required autofocus></label>
+      <button class="primary">Sign in</button>
+    </form>
+  </section>
+
+  <dialog id="create" aria-labelledby="create-title">
+    <form id="new-bot">
+      <h1 id="create-title">New assistant</h1>
+      <label>Name<input name="name" maxlength="60" value="Alex" required autofocus></label>
+      <label>Role<textarea name="role" rows="3" maxlength="2000">Help with travel and correspondence.</textarea></label>
+      <p id="form-error" role="alert" hidden></p>
+      <div class="actions">
+        <button id="cancel" type="button">Cancel</button>
+        <button class="primary">Create assistant</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="home" hidden>
+    <aside id="sidebar" aria-label="Chats" hidden>
+      <div class="heading">
+        <h2>Chats</h2>
+        <button id="close-chats" class="icon" aria-label="Close chats"><svg><use href="#x"/></svg></button>
+      </div>
+      <button id="add"><svg aria-hidden="true"><use href="#plus"/></svg>New assistant</button>
+      <nav id="bots" aria-label="Assistants"></nav>
+      <button id="logout"><svg aria-hidden="true"><use href="#exit"/></svg>Sign out</button>
+    </aside>
+    <main id="chat">
+      <header>
+        <button id="toggle-chats" aria-controls="sidebar" aria-expanded="false"><svg aria-hidden="true"><use href="#menu"/></svg>Chats</button>
+        <button id="profile" aria-label="Assistant details and background tasks" aria-controls="panel" aria-expanded="false">
+          <svg class="portrait" aria-hidden="true"><use href="#avatar"/></svg>
+          <span id="name"></span>
+        </button>
+        <div id="status" class="status" role="status"></div>
+      </header>
+      <div id="conversation" tabindex="0" aria-label="Conversation">
+        <div id="feed">
+          <section id="greeting" hidden>
+            <h1 id="hello"></h1>
+            <p>What can I help you with today?</p>
+            <button id="example">Find Friday flights to Shanghai and draft a leave email<svg aria-hidden="true"><use href="#arrow"/></svg></button>
+          </section>
+          <div id="messages" role="log"></div>
+          <div id="approvals"></div>
+          <div id="errors" role="alert"></div>
+        </div>
+      </div>
+      <footer>
+        <button id="jump" hidden><span></span><svg aria-hidden="true"><use href="#down"/></svg></button>
+        <form id="compose">
+          <textarea name="text" rows="1" maxlength="16000" aria-label="Message" placeholder="Message"></textarea>
+          <select name="mode" aria-label="Message timing" hidden>
+            <option value="steer">Send now</option>
+            <option value="follow_up">After this turn</option>
+          </select>
+          <button id="send" aria-label="Send" disabled><svg aria-hidden="true"><use href="#arrow"/></svg></button>
+        </form>
+      </footer>
+    </main>
+    <aside id="panel" aria-label="Assistant details" hidden>
+      <button id="close-panel" class="icon" aria-label="Close assistant details"><svg><use href="#x"/></svg></button>
+      <svg class="portrait" aria-hidden="true"><use href="#avatar"/></svg>
+      <h2 id="full-name"></h2>
+      <p id="role"></p>
+      <div id="panel-status" class="status"></div>
+      <h3>Background tasks</h3>
+      <div id="jobs"></div>
+    </aside>
+    <div id="shade" hidden></div>
+  </div>
+  <div role="alert" id="notice" hidden></div>
+</body>
+</html>

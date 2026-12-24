@@ -55,6 +55,7 @@ export type {
   PromptOrigin,
   UserPromptOrigin,
   UserFollowUpPromptOrigin,
+  DelegationPromptOrigin,
   InjectionOrigin,
   BackgroundTaskOrigin,
   CronJobOrigin,
@@ -83,7 +84,7 @@ export type {
   ForkSessionInput,
   ListSessionsFilter,
   OpenSessionOptions,
-  SessionOwnerFilter,
+  SessionUserFilter,
   DeleteSessionOptions,
 } from "./repository.ts";
 export type { DurableSessionState } from "./catalog-store.ts";

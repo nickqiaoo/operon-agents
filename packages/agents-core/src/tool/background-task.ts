@@ -50,7 +50,7 @@ export interface McpTaskInfo extends BackgroundTaskInfoBase {
   readonly sessionId: string;
   readonly serverName: string;
   readonly serverFingerprint: string;
-  readonly ownerKey?: string;
+  readonly userId?: string;
   readonly toolName: string;
   readonly remoteTaskId?: string;
   readonly remoteStatus?: string;

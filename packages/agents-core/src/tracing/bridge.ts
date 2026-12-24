@@ -119,7 +119,7 @@ export function eventSinkTracingBridge(sink: EventSink, processor: TracingProces
     st.turnByAddress.get(address) ?? st.agentByAddress.get(address) ?? null;
 
   /** The trace that owns `address`: the one with an open agent span there, else the current run. */
-  const traceFor = (sessionId: string, address: string): TraceState | undefined => {
+  const selectTrace = (sessionId: string, address: string): TraceState | undefined => {
     const traces = sessions.get(sessionId);
     if (traces === undefined) return undefined;
     const owner = traces.find((t) => t.agentByAddress.has(address));
@@ -181,14 +181,14 @@ export function eventSinkTracingBridge(sink: EventSink, processor: TracingProces
       }
       // A sub-agent nests under whoever owns its parent address — the lingering trace of a
       // finished run when it is that run's background agent spawning its own child.
-      const st = traceFor(sessionId, parentAddress(address));
+      const st = selectTrace(sessionId, parentAddress(address));
       if (st === undefined) return;
       const parent = st.agentByAddress.get(parentAddress(address)) ?? currentParent(st, parentAddress(address));
       st.agentByAddress.set(address, start(st, parent, { type: "agent", name: event.agent }));
       return;
     }
 
-    const st = traceFor(sessionId, address);
+    const st = selectTrace(sessionId, address);
     if (st === undefined) {
       if (withContent && event.type === "message.appended" && event.message.role === "user" && isRoot(address)) {
         const pending = promptsBeforeRun.get(sessionId) ?? [];

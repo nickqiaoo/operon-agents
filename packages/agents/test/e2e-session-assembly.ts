@@ -39,8 +39,8 @@ const harness = await createServerHarness({
   resolveBindings: () => ({ subagentProvider: { list: () => { lists++; return []; }, get: () => undefined } }),
 });
 try {
-  const a = harness.sessions.for("a");
-  const b = harness.sessions.for("b");
+  const a = harness.sessions.asUser("a");
+  const b = harness.sessions.asUser("b");
   const first = await a.create({ config: { model: "faux/main", thinking: "medium", permission: { mode: "manual" }, limits: { maxTurns: 3 } } });
   const other = await b.create();
   const id = first.id;

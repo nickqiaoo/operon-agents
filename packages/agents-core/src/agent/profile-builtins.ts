@@ -1,4 +1,5 @@
-import { loadAgentProfilesFromSources, markBuiltinProfiles, type ResolvedAgentProfile } from "./profiles.ts";
+import { loadAgentProfilesFromSources, markBuiltinProfiles } from "./profiles.ts";
+import type { ResolvedAgentProfile } from "./profiles.ts";
 
 // Builtin agent profiles shipped with the framework: a default `agent` plus `coder` / `explore` /
 // `plan` subagents. YAML + an original system-prompt template are inlined as strings (no bundler /
@@ -47,6 +48,7 @@ tools:
   - WebSearch
   - WebFetch
   - Agent
+  - AgentSend
   - AskUserQuestion
   - EnterPlanMode
   - ExitPlanMode
@@ -54,6 +56,7 @@ tools:
   - GetGoal
   - SetGoalBudget
   - UpdateGoal
+  - BackgroundList
   - BackgroundStop
   - BackgroundOutput
   - TaskCreate

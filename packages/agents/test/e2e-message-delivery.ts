@@ -10,11 +10,8 @@ import {
   SessionClosedError,
   SessionInterruptedError,
   SteerTargetNotFoundError,
-  type AgentEvent,
-  type ExtensionDefinition,
-  type HarnessSession,
-  type Tool,
 } from "../src/index.ts";
+import type { AgentEvent, ExtensionDefinition, HarnessSession, Tool } from "../src/index.ts";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -159,29 +156,88 @@ async function guardrailsCoverQueuedMessages(): Promise<void> {
   const running = session.prompt("allowed");
   await gate.entered;
   session.steer("forbidden words");
+  session.steerTo("main", "forbidden task", { kind: "delegation" });
   gate.release();
   const result = await running;
   check("guardrail: a refused steer does not stop the run", result.status === "completed" && result.output === "kept going");
   check("guardrail: the model never saw it", !said("user").some((text) => text.includes("forbidden")));
   check("guardrail: the refusal is reported", events.some((event) => event.type === "guardrail.blocked"));
-  check("guardrail: the queued message is closed", events.some((event) => event.type === "steer.discarded" && event.reason === "guardrail"));
+  check("guardrail: the queued messages are closed", events.filter((event) => event.type === "steer.discarded" && event.reason === "guardrail").length === 2);
   await finish();
 }
 
-async function cancelDropsWhatTheUserQueued(): Promise<void> {
+async function cancelDropsQueuedInstructions(): Promise<void> {
   const { session, events, hold, said, finish } = await holdableSession(["never finished", "must not run"]);
   const gate = hold();
   const running = session.prompt("A");
   await gate.entered;
   session.followUp("queued follow-up");
   session.steer("queued steer");
+  session.steerTo("main", "queued task", { kind: "delegation" });
   session.cancel();
   gate.release();
   const result = await running;
   await new Promise((resolve) => setTimeout(resolve, 50));
   check("cancel: the run aborts", result.status === "aborted");
-  check("cancel: both queued messages are dropped", events.filter((event) => event.type === "steer.discarded" && event.reason === "cancelled").length === 2);
+  check("cancel: the queued messages are dropped", events.filter((event) => event.type === "steer.discarded" && event.reason === "cancelled").length === 3);
   check("cancel: nothing queued runs afterwards", events.filter((event) => event.type === "agent.started").length === 1 && !said("user").some((text) => text.includes("queued")));
+  await finish();
+}
+
+/** A message the user did not write runs after the cancel, unless the caller names it. */
+async function cancelDropsNamedMessages(): Promise<void> {
+  const { session, events, hold, said, finish } = await holdableSession(["took the build result"]);
+  const gate = hold();
+  const running = session.prompt("A");
+  await gate.entered;
+  const relay = { kind: "external", source: "ci", channel: "steering" } as const;
+  const dropped = [
+    session.steerTo("main", "dropped steer", relay),
+    session.steerTo("main", "dropped follow-up", { ...relay, channel: "follow_up" }),
+  ].map((receipt) => receipt.steerId);
+  session.steerTo("main", "build finished", relay);
+  session.cancel({ discard: new Set(dropped) });
+  gate.release();
+  await running;
+  await until(() => said("assistant").includes("took the build result"));
+  const users = said("user").join("\n");
+  check("cancel: a named message is dropped and closed", !users.includes("dropped") &&
+    dropped.every((id) => events.some((event) => event.type === "steer.discarded" && event.steerId === id && event.reason === "cancelled")));
+  check("cancel: the others start a run of their own", users.includes("build finished") && said("assistant").includes("took the build result"));
+  await finish();
+}
+
+/** Both messages are off the queue while the first one is checked. */
+async function cancelDuringAGuardrailKeepsTheRest(): Promise<void> {
+  const checking = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<never>();
+  stopped.promise.catch(() => undefined);
+  const slow = {
+    name: "slow",
+    execute: async ({ input }: { input: unknown }) => {
+      if (JSON.stringify(input).includes("slow words")) {
+        checking.resolve();
+        await stopped.promise;
+      }
+      return { tripwireTriggered: false };
+    },
+  };
+  const { session, hold, said, finish } = await holdableSession(["first answer", "took the build result"], (model) =>
+    defineAgent({ name: "guarded", model, instructions: "x", guardrails: { input: [slow] } }) as never,
+  );
+  const gate = hold();
+  const running = session.prompt("A");
+  await gate.entered;
+  session.steer("slow words");
+  session.steerTo("main", "build finished", { kind: "external", source: "ci", channel: "steering" });
+  gate.release();
+  await checking.promise;
+  session.cancel();
+  stopped.reject(new Error("check stopped"));
+  await running.catch(() => undefined);
+  await until(() => said("assistant").includes("took the build result"));
+  check("cancel: a message beside the one being checked is kept", said("user").filter((text) => text.includes("build finished")).length === 1);
+  check("cancel: the one being checked is not", !said("user").some((text) => text.includes("slow words")));
   await finish();
 }
 
@@ -261,7 +317,9 @@ await followUpKeepsTheRunsAnswer();
 await arrivalOrderHolds();
 await refusalsAreTyped();
 await guardrailsCoverQueuedMessages();
-await cancelDropsWhatTheUserQueued();
+await cancelDropsQueuedInstructions();
+await cancelDropsNamedMessages();
+await cancelDuringAGuardrailKeepsTheRest();
 await withdrawTakesBackOneMessage();
 await withdrawLeavesAWakeRunItsInput();
 await harnessDefaultsAndConflicts();

@@ -54,7 +54,7 @@ async function request<T>(id: string, fn: (runner: Runner, workDir: string) => P
 }
 
 async function newSession(): Promise<string> {
-  const created = await repository.create({ workDir: work, ownerKey: "t" });
+  const created = await repository.create({ workDir: work, userId: "t" });
   await created.store.close?.();
   return created.id;
 }

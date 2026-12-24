@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { ImageContent, Message, TextContent } from "../protocol/index.ts";
 import type { PersistedLifecycleEvent } from "../events/events.ts";
+import { isInstructionOrigin } from "../store/origin.ts";
 import type { ExternalOriginMetadataValue, PromptOrigin } from "../store/origin.ts";
 import type { AgentRecord } from "../store/store.ts";
 
@@ -12,6 +13,8 @@ export type SteerOrigin =
   // app-server client, a managed API caller. Rendered bare: these ARE the user.
   | { readonly kind: "user" }
   | { readonly kind: "user_follow_up" }
+  // The task another agent gave this one. Rendered bare too: it is what the agent is here to do.
+  | { readonly kind: "delegation"; readonly channel?: SteerChannel }
   // Generic extension-sourced message (a cron fire, a quota warning, …). `metadata` is flat
   // attributes rendered onto the framing tag — what the model should know about WHY this
   // message arrived. Extension ids are colon-free slugs, so record/state scoping stays parseable.
@@ -41,6 +44,7 @@ export type SteerOrigin =
       readonly kind: "external";
       readonly source: string;
       readonly actor?: string;
+      readonly replyTo?: string;
       readonly metadata?: Readonly<Record<string, ExternalOriginMetadataValue>>;
       readonly channel: SteerChannel;
     };
@@ -291,6 +295,14 @@ export class SteerBus {
     return [...this.steeringQueue, ...this.followUpQueue.filter((item): item is SteerMessage => item !== FOLLOW_UP_FENCE)];
   }
 
+  /** Return unconsumed items to their producer's durable inbox without reporting a discard. */
+  removeQueued(ids: ReadonlySet<string>): void {
+    for (let i = this.steeringQueue.length - 1; i >= 0; i--) {
+      if (ids.has(this.steeringQueue[i]!.id)) this.steeringQueue.splice(i, 1);
+    }
+    this.followUpQueue = this.followUpQueue.filter(item => item === FOLLOW_UP_FENCE || !ids.has(item.id));
+  }
+
   /** Report a message taken off the bus that the model will never see. */
   discard(item: SteerMessage, reason: SteerDiscardReason): void {
     this.onDiscard?.(item, reason);
@@ -314,18 +326,17 @@ export class SteerBus {
     return true;
   }
 
-  /** Drop everything users have queued. Cron fires and background results stay. */
-  discardUserMessages(reason: SteerDiscardReason): void {
-    const steering = this.steeringQueue.splice(0, this.steeringQueue.length);
+  /**
+   * Drop everything users and delegating agents have queued, and the messages named in `also`.
+   * Cron fires and background results stay.
+   */
+  discardInstructions(reason: SteerDiscardReason, also?: ReadonlySet<string>): void {
     const kept: SteerMessage[] = [];
-    for (const item of steering) {
-      if (item.origin.kind === "user") this.discard(item, reason);
-      else kept.push(item);
-    }
-    this.steeringQueue.push(...kept);
-    const queued = this.followUpQueue.filter((item): item is SteerMessage => item !== FOLLOW_UP_FENCE);
-    this.followUpQueue = queued.filter((item) => !isUserFollowUp(item));
-    for (const item of queued) if (isUserFollowUp(item)) this.discard(item, reason);
+    const dropped: SteerMessage[] = [];
+    for (const item of this.queued()) (isInstructionOrigin(item.origin) || also?.has(item.id) ? dropped : kept).push(item);
+    this.steeringQueue.splice(0, this.steeringQueue.length, ...kept.filter((item) => item.channel === "steering"));
+    this.followUpQueue = kept.filter((item) => item.channel === "follow_up");
+    for (const item of dropped) this.discard(item, reason);
   }
 
   private enqueue(item: SteerMessage, journaled: Promise<void>): SteerReceipt {
@@ -351,7 +362,7 @@ export function buildSteerMessage(
   options: { readonly id?: string; readonly now?: NowFn } = {},
 ): SteerMessage {
   const id = options.id ?? newSteerId();
-  const channel = steerChannelFor(origin);
+  const channel = selectSteerChannel(origin);
   const parts = normalizeContent(content);
   const bodyText = parts
     .filter((p): p is TextContent => p.type === "text")
@@ -378,8 +389,10 @@ export function buildSteerMessage(
  * without it. It is appended after the tool results, never between a call and its result, so
  * the request prefix stays as it was.
  */
-function steerChannelFor(origin: SteerOrigin): SteerChannel {
+function selectSteerChannel(origin: SteerOrigin): SteerChannel {
   switch (origin.kind) {
+    case "delegation":
+      return origin.channel ?? "steering";
     case "user":
     case "background_done":
       return "steering";
@@ -448,6 +461,7 @@ export function renderSteerText(origin: SteerOrigin, body: string, steerId: stri
   switch (origin.kind) {
     case "user":
     case "user_follow_up":
+    case "delegation":
       return body;
     case "extension": {
       // No NOT_FROM_THE_USER stamp: the body's provenance varies (a cron prompt IS the user's
@@ -472,14 +486,17 @@ export function renderSteerText(origin: SteerOrigin, body: string, steerId: stri
         "</background-task-done>",
       ].join("\n");
     }
-    case "external":
+    case "external": {
+      const actor = origin.actor ? ` actor="${attr(origin.actor)}"` : "";
+      const reply = origin.replyTo ? ` replyTo="${attr(origin.replyTo)}"` : "";
       // The body here is ANOTHER party's text, verbatim — the strongest case for the stamp.
       return [
-        `<external-message source="${attr(origin.source)}" id="${attr(steerId)}"${origin.actor ? ` actor="${attr(origin.actor)}"` : ""}>`,
+        `<external-message source="${attr(origin.source)}" id="${attr(steerId)}"${actor}${reply}>`,
         NOT_FROM_THE_USER,
         body,
         "</external-message>",
       ].join("\n");
+    }
   }
 }
 
@@ -501,6 +518,8 @@ export function steerOriginToPromptOrigin(origin: SteerOrigin, steerId: string):
       return { kind: "user", steerId };
     case "user_follow_up":
       return { kind: "user_follow_up", steerId };
+    case "delegation":
+      return { kind: "delegation", steerId };
     case "extension":
       return {
         kind: "extension",
@@ -515,6 +534,7 @@ export function steerOriginToPromptOrigin(origin: SteerOrigin, steerId: string):
         kind: "external",
         source: origin.source,
         actor: origin.actor,
+        ...(origin.replyTo !== undefined && { replyTo: origin.replyTo }),
         metadata: origin.metadata,
         steerId,
       };

@@ -17,7 +17,7 @@ import type { AgentRun } from "./agent-run.ts";
 import { AgentStep, type StepResult } from "./agent-step.ts";
 import { buildRunHooks } from "../agent/compose-hooks.ts";
 import { ContextReporter } from "../agent/context-report.ts";
-import { emitRunEvent, frameEnvironmentsFor, injectAtTurnBoundary, resolveModelParams } from "../agent/run-support.ts";
+import { emitRunEvent, buildFrameEnvironments, injectAtTurnBoundary, resolveModelParams } from "../agent/run-support.ts";
 import type { PromptSnapshot } from "../agent/prompt-snapshot.ts";
 import { compactedAt, INSTRUCTIONS_INJECTOR, resolveSystemPrompt } from "../agent/system-prompt.ts";
 import type { RunState } from "../agent/runner.ts";
@@ -82,7 +82,7 @@ export class AgentTurn<TContext> {
       signal: state.signal,
       model,
       environment: state.environment,
-      environments: frameEnvironmentsFor(state),
+      environments: buildFrameEnvironments(state),
       background: state.run.background,
       responder: state.run.responder,
       hostContext: state.run.context,

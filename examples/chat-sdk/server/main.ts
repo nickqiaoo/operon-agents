@@ -72,7 +72,7 @@ const managed = createManagedServer({
   environments,
   work: new MemorySessionWork(),
   defaultAgentId: AGENT_ID,
-  ownerKey: "chat-sdk",
+  userId: "chat-sdk",
   authorize:
     API_KEY === undefined
       ? allowAllRequests

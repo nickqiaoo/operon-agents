@@ -1,26 +1,29 @@
 import { createHash } from "node:crypto";
-import { SUBAGENT_WAIT, type PendingRunInterrupt, type SubagentCompletion, type SubagentExecutor,
-  type SubagentRequest, type SubagentRoute, type SubagentTicket } from "operon-agents";
+import { SUBAGENT_WAIT } from "operon-agents";
+import type { PendingRunInterrupt, SubagentCompletion, SubagentExecutor, SubagentRequest, SubagentRoute, SubagentTicket } from "operon-agents";
 import { childSessionId, doneId, spawnId } from "./internal-events.ts";
 import type { SessionWork, WorkLease } from "./work.ts";
 
 export interface ManagedTaskLimits {
   /** Total outstanding children, including queued and suspended calls. */
   readonly perRoot?: number;
-  readonly perOwner?: number;
+  readonly perUser?: number;
   readonly maxDepth?: number;
   readonly timeoutMs?: number;
 }
 
 export interface ManagedTask extends SubagentTicket {
   readonly rootId: string;
-  readonly ownerKey: string;
+  readonly userId: string;
   readonly parentId: string;
   readonly childId: string;
   readonly runId: string;
   readonly toolCallId: string;
   readonly route: readonly SubagentRoute[];
   readonly prompt: string;
+  readonly title?: string;
+  /** Saved active budget while the absolute deadline tracks the user wait. */
+  readonly remainingMs?: number;
   readonly background: boolean;
   readonly createdAt: number;
   readonly deadline: number;
@@ -32,28 +35,43 @@ export interface ManagedTask extends SubagentTicket {
 export interface ManagedTaskSummary extends SubagentTicket {
   readonly createdAt: number;
   readonly background: boolean;
-  readonly status: "queued" | "running" | "completed" | "aborted" | "error";
+  readonly title: string;
+  readonly summary?: string;
+  readonly status: "queued" | "running" | "waiting_user" | "completed" | "aborted" | "error";
 }
 
 export interface ManagedTaskStore {
-  page(parent: string, limit: number, before?: { createdAt: number; taskId: string }): Promise<readonly ManagedTaskSummary[]>;
+  page(parent: string, limit: number, before?: { createdAt: number; taskId: string }, background?: "active" | "all"): Promise<readonly ManagedTaskSummary[]>;
   get(taskId: string): Promise<ManagedTask | undefined>;
   active(childId: string): Promise<ManagedTask | undefined>;
   previous(parentId: string, agentId: string): Promise<ManagedTask | undefined>;
   insert(task: ManagedTask, fence: number, limits: ManagedTaskLimits): Promise<void>;
-  finish(task: ManagedTask, result: SubagentCompletion, fence: number): Promise<void>;
+  updateClock(task: ManagedTask, fence: number): Promise<void>;
+  /** An input racing the last read keeps the task live under the next claim. */
+  finish(task: ManagedTask, result: SubagentCompletion, fence: number, ifQuiet?: boolean): Promise<void>;
   sent(task: ManagedTask): Promise<void>;
   outbox(): Promise<readonly ManagedTask[]>;
+  hasPendingResult(parentId: string): Promise<boolean>;
   expired(now: number): Promise<readonly string[]>;
   /** Defer only the observed operation. A late failure must not defer a new result or invocation. */
   deferDelivery(task: ManagedTask, until: number): Promise<void>;
   deferExpiry(childId: string, observedAt: number, until: number): Promise<void>;
   prepared(parentId: string): Promise<readonly ManagedTask[]>;
   cancelled(id: string): Promise<boolean>;
-  cancel(parentId: string, id: string, fence: number): Promise<void>;
+  cancel(parentId: string, id: string, fence?: number): Promise<void>;
   cancelRoot(rootId: string, fence: number): Promise<void>;
   childIds(parentId: string): Promise<readonly string[]>;
   purge(parentId: string): Promise<void>;
+}
+
+const WAIT_LIMIT = 7 * 24 * 60 * 60 * 1000;
+
+/** The wait deadline is fixed across reopenings, partial answers and repeated questions. */
+export function taskClock(task: ManagedTask, waiting: boolean, now: number): ManagedTask {
+  if (waiting === (task.remainingMs !== undefined) || task.deadline <= now) return task;
+  const limit = task.createdAt + WAIT_LIMIT;
+  if (waiting) return { ...task, remainingMs: task.deadline - now, deadline: Math.max(task.deadline, limit) };
+  return { ...task, remainingMs: undefined, deadline: Math.min(now + task.remainingMs!, task.deadline) };
 }
 
 export function waitId(item: PendingRunInterrupt): string | undefined {
@@ -88,7 +106,7 @@ export async function dispatch(work: SessionWork, task: ManagedTask): Promise<vo
   await work.tasks!.sent(task);
 }
 
-export function executorFor(work: SessionWork, lease: WorkLease, ownerKey: string,
+export function createTaskExecutor(work: SessionWork, lease: WorkLease, userId: string,
   current: ManagedTask | undefined, limits: ManagedTaskLimits): SubagentExecutor | false {
   const store = work.tasks;
   if (!store) return false;
@@ -96,6 +114,24 @@ export function executorFor(work: SessionWork, lease: WorkLease, ownerKey: strin
   const route = current?.route ?? [];
   return {
     route,
+    async send(parent, to, message, mode, invocationId) {
+      lease.assertCurrent();
+      const task = await store.previous(parentId, to);
+      if (!task?.background || task.userId !== userId || task.route.at(-1)?.parent !== parent
+        || task.result || task.cancelled || !task.sent) return false;
+      const id = spawnId(task.taskId) + "_" + key(invocationId);
+      await work.append(task.childId, [{ acceptedAt: Date.now(), event: {
+        id, type: "user.message", processed_at: null, mode, content: [{ type: "text", text: message }],
+      } }], "existing");
+      // A completed invocation cannot consume an amendment, even if resumed later.
+      const current = await store.get(task.taskId);
+      if (current && !current.result && !current.cancelled) return true;
+      const processed = await work.processedInput(task.childId, id);
+      return !!processed && "disposition" in processed.event && processed.event.disposition === "consumed";
+    },
+    list(activeOnly, limit) {
+      return store.page(parentId, limit, undefined, activeOnly ? "active" : "all");
+    },
     async cancel(taskId) {
       const task = await store.get(taskId);
       if (!task || task.parentId !== parentId || !task.background || task.result) return false;
@@ -107,21 +143,21 @@ export function executorFor(work: SessionWork, lease: WorkLease, ownerKey: strin
       if (request.background && current) throw new Error("A child session can only delegate foreground work");
       if (lease.signal.aborted) throw new Error("Session lease lost");
       if (route.length >= (limits.maxDepth ?? 6)) throw new Error("Subagent depth limit reached");
-      const taskId = "task_" + key(parentId, request.runId, request.toolCallId);
+      const taskId = "task_" + key(parentId, request.runId, request.invocationId);
       const existing = await store.get(taskId);
       if (existing) return taskTicket(existing);
       const agentId = request.resume ?? request.name ?? "agent_" + taskId.slice(5, 21);
       const prior = await store.previous(parentId, agentId);
       if (request.resume && !prior) throw new Error("Unknown subagent " + agentId);
       if (prior && !request.resume) throw new Error("Agent name already in use: " + agentId);
-      if (prior && (!prior.result || prior.ownerKey !== ownerKey || prior.route.at(-1)?.parent !== request.parent)) {
+      if (prior && (!prior.result || prior.userId !== userId || prior.route.at(-1)?.parent !== request.parent)) {
         throw new Error("Cannot resume this subagent here");
       }
       const type = prior?.type ?? request.type!;
       const createdAt = Date.now();
       const task: ManagedTask = {
-        taskId, parentId, ownerKey, agentId, type, createdAt, rootId: current?.rootId ?? parentId,
-        runId: request.runId, toolCallId: request.toolCallId, prompt: request.prompt, background: request.background,
+        taskId, parentId, userId, agentId, type, createdAt, rootId: current?.rootId ?? parentId,
+        runId: request.runId, toolCallId: request.toolCallId, title: request.description, prompt: request.prompt, background: request.background,
         deadline: createdAt + (limits.timeoutMs ?? 1_800_000),
         childId: prior?.childId ?? childSessionId(key(parentId, agentId)),
         route: [...route, { parent: request.parent, type }], sent: false,
@@ -152,14 +188,20 @@ export function duePage<T>(rows: Iterable<T>, now: number, due: (row: T) => numb
 /** MemorySessionWork keeps the same fenced transitions as the SQL backends. */
 export class MemoryTasks implements ManagedTaskStore {
   private readonly rows = new Map<string, ManagedTask & { repairAt?: number }>();
-  private readonly check: (id: string, fence: number) => void;
-  constructor(check: (id: string, fence: number) => void) { this.check = check; }
-  async page(parent: string, limit: number, before?: { createdAt: number; taskId: string }): Promise<ManagedTaskSummary[]> {
-    return [...this.rows.values()].filter(t => t.parentId === parent && (!before ||
+  private readonly check: (id: string, fence: number) => { woken: boolean };
+  private readonly work: SessionWork;
+  constructor(check: (id: string, fence: number) => { woken: boolean }, work: SessionWork) {
+    this.check = check;
+    this.work = work;
+  }
+  async page(parent: string, limit: number, before?: { createdAt: number; taskId: string }, background?: "active" | "all"): Promise<ManagedTaskSummary[]> {
+    return [...this.rows.values()].filter(t => t.parentId === parent &&
+      (!background || t.background && (background === "all" || !t.result)) && (!before ||
       t.createdAt < before.createdAt || t.createdAt === before.createdAt && t.taskId < before.taskId))
       .sort((a, b) => b.createdAt - a.createdAt || b.taskId.localeCompare(a.taskId)).slice(0, limit)
       .map(t => ({ ...taskTicket(t), background: t.background, createdAt: t.createdAt,
-        status: t.result?.status ?? (t.sent ? "running" : "queued") }));
+        title: t.title ?? t.agentId, summary: t.result?.output.slice(0, 500),
+        status: t.result?.status ?? (t.remainingMs !== undefined ? "waiting_user" : t.sent ? "running" : "queued") }));
   }
   async get(id: string) { return this.rows.get(id); }
   async active(id: string) {
@@ -174,11 +216,16 @@ export class MemoryTasks implements ManagedTaskStore {
     const live = [...this.rows.values()].filter(r => !r.result);
     if (live.some(r => r.childId === t.childId)) throw new Error("Agent is busy");
     if (live.filter(r => r.rootId === t.rootId).length >= (limits.perRoot ?? 32) ||
-        live.filter(r => r.ownerKey === t.ownerKey).length >= (limits.perOwner ?? 128)) throw new Error("Subagent quota reached");
+        live.filter(r => r.userId === t.userId).length >= (limits.perUser ?? 128)) throw new Error("Subagent quota reached");
     this.rows.set(t.taskId, t);
   }
-  async finish(t: ManagedTask, result: SubagentCompletion, fence: number) {
+  async updateClock(t: ManagedTask, fence: number) {
     this.check(t.childId, fence);
+    const row = this.rows.get(t.taskId);
+    if (row && !row.result && !row.cancelled) this.rows.set(t.taskId, { ...row, deadline: t.deadline, remainingMs: t.remainingMs });
+  }
+  async finish(t: ManagedTask, result: SubagentCompletion, fence: number, ifQuiet = false) {
+    if (this.check(t.childId, fence).woken && ifQuiet) return;
     if (!this.rows.get(t.taskId)?.result) this.rows.set(t.taskId, { ...t, result, sent: false, repairAt: Date.now() });
   }
   async sent(t: ManagedTask) {
@@ -188,6 +235,15 @@ export class MemoryTasks implements ManagedTaskStore {
   async expired(now: number) {
     return duePage(this.rows.values(), now, t => t.result ? undefined : Math.max(t.deadline, t.repairAt ?? 0))
       .map(t => t.childId);
+  }
+  async hasPendingResult(parentId: string) {
+    for (const task of this.rows.values()) {
+      if (task.parentId !== parentId || !task.background) continue;
+      if (!task.result) return true;
+      // The parent's durable receipt can precede the sender's outbox ACK.
+      if (!task.sent && !await this.work.processedInput(parentId, doneId(task.taskId))) return true;
+    }
+    return false;
   }
   async outbox() {
     const now = Date.now();
@@ -211,10 +267,10 @@ export class MemoryTasks implements ManagedTaskStore {
     return [...this.rows.values()].filter(t => t.parentId === parent && !t.sent && !t.background && !t.result);
   }
   async cancelled(id: string) { return this.rows.get(id)?.cancelled === true; }
-  async cancel(parent: string, id: string, fence: number) {
-    this.check(parent, fence);
+  async cancel(parent: string, id: string, fence?: number) {
+    if (fence !== undefined) this.check(parent, fence);
     const row = this.rows.get(id);
-    if (row?.parentId === parent && !row.result) this.rows.set(id, { ...row, cancelled: true });
+    if (row?.parentId === parent && !row.result) this.rows.set(id, { ...row, cancelled: true, deadline: 0, repairAt: 0 });
   }
   async cancelRoot(root: string, fence: number) {
     this.check(root, fence);

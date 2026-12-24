@@ -403,7 +403,7 @@ export function createRunCodeTool(options: RunCodeToolOptions): Tool {
       : "";
     if (result.error !== undefined) {
       const where = result.error.line !== undefined ? ` at line ${String(result.error.line)}` : "";
-      const hint = hintFor(result.error);
+      const hint = getHint(result.error);
       const captured = result.logs.length > 0 ? `\n\nLogs:\n${result.logs.join("\n")}` : "";
       return {
         kind: "result",
@@ -527,7 +527,7 @@ function structuredValueOf(result: ToolResult, text: string): unknown {
 }
 
 /** A pointer for failures that usually mean the program guessed a shape instead of reading it. */
-function hintFor(error: CodeRunFailure): string {
+function getHint(error: CodeRunFailure): string {
   if (error.kind !== "exception" || !/cannot read propert/i.test(error.message)) return "";
   return "\n\nHint: a value the program read a property from was undefined or null. Use the field names the declarations (or a searchTools result) give, rather than guessing them; console.log the value first if its shape is unclear.";
 }

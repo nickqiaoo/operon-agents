@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Mail · MCP Gateway</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="sky" x2=".4" y2="1">
+        <stop stop-color="#67b5ff"/><stop offset="1" stop-color="#1766da"/>
+      </linearGradient>
+      <symbol id="envelope" viewBox="0 0 72 72" stroke="none">
+        <rect width="72" height="72" rx="21" fill="url(#sky)"/>
+        <rect x="13" y="20" width="46" height="33" rx="6" fill="#d0e7ff"/>
+        <path d="M14 50l19-15q3-2 6 0l19 15q-2 3-6 3H20q-4 0-6-3" fill="#f1f7ff"/>
+        <path d="M13 24l20 16q3 2 6 0l20-16q-2-4-6-4H19q-4 0-6 4" fill="white"/>
+      </symbol>
+      <symbol id="menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+      <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+      <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+      <symbol id="exit" viewBox="0 0 24 24"><path d="M10 3H4v18h6m-2-9h13m-5-5 5 5-5 5"/></symbol>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+      <symbol id="external" viewBox="0 0 24 24"><path d="M13 4h7v7m0-7L9 15M9 5H4v15h15v-5"/></symbol>
+      <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+      <symbol id="reply" viewBox="0 0 24 24"><path d="M21 19q0-10-12-10V4l-7 7 7 7v-5q8-1 12 6"/></symbol>
+    </defs>
+  </svg>
+
+  <section id="login">
+    <form id="auth">
+      <svg class="logo" aria-hidden="true"><use href="#envelope"/></svg>
+      <h1>MCP Gateway</h1>
+      <p>Sign in to connect your mailboxes.</p>
+      <label>Token<input id="token" type="password" autocomplete="current-password" required autofocus></label>
+      <button class="primary">Sign in</button>
+    </form>
+  </section>
+
+  <div id="home" hidden>
+    <div id="shade" hidden></div>
+    <aside id="sidebar">
+      <div class="brand">
+        <svg class="logo" aria-hidden="true"><use href="#envelope"/></svg>
+        MCP Gateway
+        <button id="close-sidebar" class="icon" aria-label="Close sidebar"><svg><use href="#close"/></svg></button>
+      </div>
+      <h2>Accounts</h2>
+      <div id="accounts"></div>
+      <button id="connect"><svg aria-hidden="true"><use href="#plus"/></svg>Connect account</button>
+      <p>Start a new chat to use newly connected accounts.</p>
+      <h2>Chats</h2>
+      <button id="new-chat"><svg aria-hidden="true"><use href="#plus"/></svg>New chat</button>
+      <nav id="chats" aria-label="Chats"></nav>
+      <footer>
+        <a id="sent" target="_blank" rel="noopener noreferrer"><svg aria-hidden="true"><use href="#external"/></svg>View sent mail</a>
+        <button id="logout"><svg aria-hidden="true"><use href="#exit"/></svg>Sign out</button>
+      </footer>
+    </aside>
+
+    <main>
+      <header>
+        <button id="open-sidebar" class="icon" aria-label="Accounts and chats" aria-controls="sidebar"><svg><use href="#menu"/></svg></button>
+        <h2>Mail assistant</h2>
+        <span id="status" role="status"></span>
+      </header>
+      <section id="scroll" aria-label="Conversation">
+        <div id="welcome">
+          <svg class="logo" aria-hidden="true"><use href="#envelope"/></svg>
+          <h1 id="greeting"></h1>
+          <p id="intro">Connect a mailbox to search, read and reply here.</p>
+          <button id="first" class="primary">Connect account</button>
+          <button id="search-mail" class="suggestion"><svg aria-hidden="true"><use href="#search"/></svg>Search both mailboxes for Atlas</button>
+        </div>
+        <div id="messages"></div>
+        <article id="approval" hidden>
+          <h2>Allow this email to be sent?</h2>
+          <dl>
+            <dt>From</dt><dd id="from"></dd>
+            <dt>To</dt><dd id="to"></dd>
+            <dt>Subject</dt><dd id="subject"></dd>
+          </dl>
+          <p id="body"></p>
+          <div>
+            <button id="deny">Deny</button>
+            <button id="allow" class="primary">Allow</button>
+          </div>
+        </article>
+        <p id="error" role="alert"></p>
+        <button id="reply-mail" class="suggestion" hidden><svg aria-hidden="true"><use href="#reply"/></svg>Reply from my work mailbox</button>
+      </section>
+      <form id="compose">
+        <textarea aria-label="Message" rows="1" placeholder="Ask about your mail…"></textarea>
+        <button class="icon primary" aria-label="Send"><svg><use href="#arrow"/></svg></button>
+      </form>
+    </main>
+  </div>
+  <div id="notice" role="alert" hidden></div>
+</body>
+</html>

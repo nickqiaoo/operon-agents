@@ -89,7 +89,7 @@ function capture(): Captured & { sink: ListenerSink } {
   return { sink, events, contexts: [] };
 }
 
-function runnerFor(options: SessionOpenOptions): Runner {
+function createRunner(options: SessionOpenOptions): Runner {
   return new Runner({ session: () => options });
 }
 
@@ -124,7 +124,7 @@ function startedEvents(events: readonly AgentEvent[]): Array<Extract<AgentEvent,
       return fauxAssistantMessage("done", { stopReason: "stop" });
     },
   ]);
-  const result = await runnerFor({ environment: new LocalEnvironment(dir), events: cap.sink, permissionOptions: { mode: "yolo" } }).run(agent, "go");
+  const result = await createRunner({ environment: new LocalEnvironment(dir), events: cap.sink, permissionOptions: { mode: "yolo" } }).run(agent, "go");
   check("A: run completes", result.status === "completed");
   const props = schemaOf(requests[0], "Write")?.["properties"] as Record<string, unknown> | undefined;
   check("A: Write schema has no target", props !== undefined && !("target" in props));
@@ -158,7 +158,7 @@ function startedEvents(events: readonly AgentEvent[]): Array<Extract<AgentEvent,
       return fauxAssistantMessage("done", { stopReason: "stop" });
     },
   ]);
-  const result = await runnerFor({
+  const result = await createRunner({
     environment: new LocalEnvironment(local),
     environmentName: "local",
     additionalEnvironments: [{ name: "build", environment: new LocalEnvironment(build), description: "the build machine" }],
@@ -199,7 +199,7 @@ function startedEvents(events: readonly AgentEvent[]): Array<Extract<AgentEvent,
       return fauxAssistantMessage("done", { stopReason: "stop" });
     },
   ]);
-  await runnerFor({
+  await createRunner({
     environment: new LocalEnvironment(local),
     additionalEnvironments: [{ name: "build", environment: new LocalEnvironment(build) }],
     events: cap.sink,
@@ -228,7 +228,7 @@ function startedEvents(events: readonly AgentEvent[]): Array<Extract<AgentEvent,
       ),
     () => fauxAssistantMessage("done", { stopReason: "stop" }),
   ]);
-  await runnerFor({
+  await createRunner({
     environment: new LocalEnvironment(local),
     additionalEnvironments: [
       { name: "build", environment: new LocalEnvironment(build) },
@@ -266,7 +266,7 @@ function startedEvents(events: readonly AgentEvent[]): Array<Extract<AgentEvent,
     () => fauxAssistantMessage(fauxToolCall("Bash", { command: "touch made-e" }, { id: "e3" }), { stopReason: "toolUse" }),
     () => fauxAssistantMessage("done", { stopReason: "stop" }),
   ]);
-  const result = await runnerFor({
+  const result = await createRunner({
     environment: new LocalEnvironment(local),
     additionalEnvironments: [{ name: "build", environment: new LocalEnvironment(build) }],
     responder,
@@ -318,7 +318,7 @@ function startedEvents(events: readonly AgentEvent[]): Array<Extract<AgentEvent,
     },
     () => fauxAssistantMessage("done", { stopReason: "stop" }),
   ]);
-  const result = await runnerFor({
+  const result = await createRunner({
     environment: new LocalEnvironment(local),
     additionalEnvironments: [{ name: "build", environment: new LocalEnvironment(build) }],
     permissionOptions: { mode: "yolo" },
@@ -348,7 +348,7 @@ function startedEvents(events: readonly AgentEvent[]): Array<Extract<AgentEvent,
       ),
     () => fauxAssistantMessage("done", { stopReason: "stop" }),
   ]);
-  await runnerFor({
+  await createRunner({
     environment: new LocalEnvironment(local),
     additionalEnvironments: [{ name: "build", environment: new LocalEnvironment(build) }],
     permissionOptions: { mode: "yolo" },
@@ -546,7 +546,7 @@ function messageText(request: LlmRequest | undefined): string {
     },
     () => fauxAssistantMessage("done", { stopReason: "stop" }),
   ]);
-  const result = await runnerFor({
+  const result = await createRunner({
     environment: new LocalEnvironment(local),
     additionalEnvironments: [{ name: "sandbox", environment: new LocalEnvironment(sandbox), subagentAccess: "home-only" }],
     permissionOptions: { mode: "yolo" },
@@ -583,7 +583,7 @@ function messageText(request: LlmRequest | undefined): string {
     () => fauxAssistantMessage(fauxToolCall("Bash", { command: "touch two" }, { id: "m2" }), { stopReason: "toolUse" }),
     () => fauxAssistantMessage("done", { stopReason: "stop" }),
   ]);
-  await runnerFor({
+  await createRunner({
     environment: new LocalEnvironment(local),
     additionalEnvironments: [{ name: "scratch", environment: new LocalEnvironment(scratch), description: "throwaway sandbox" }],
     permissionOptions: { mode: "auto", autoApprover: new LlmAutoApprover({ model: judgeModel, twoStageMode: "fast" }) },

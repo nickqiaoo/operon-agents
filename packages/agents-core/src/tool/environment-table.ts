@@ -205,7 +205,7 @@ export class EnvironmentTable {
   }
 
   /** What a subagent sent to `name` may reach. */
-  subagentAccessFor(name: string): SubagentEnvironmentAccess {
+  getSubagentAccess(name: string): SubagentEnvironmentAccess {
     return this.byName.get(name)?.subagentAccess ?? this.subagentAccess;
   }
 }

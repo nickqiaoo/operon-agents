@@ -1,12 +1,11 @@
-import {
-  findAnchoredAssistant, flattenPendingInterrupts, INTERRUPTION_STATE_KEY, parseInterruptionState,
-  type InterruptionState, type PendingRunInterrupt,
-} from "../conversation/interruption.ts";
+import { findAnchoredAssistant, flattenPendingInterrupts, INTERRUPTION_STATE_KEY, parseInterruptionState } from "../conversation/interruption.ts";
+import type { InterruptionState, PendingRunInterrupt } from "../conversation/interruption.ts";
 import { SandboxKeepalive } from './sandbox-keepalive.ts';
 import { EnvironmentNoticeInjector } from "./environment-notice-injector.ts";
 import type { InjectionManager } from "../capabilities/injection.ts";
 import { recoverOrphanedTurns } from "./lifecycle-recovery.ts";
-import { readSessionTails, type SessionProjection } from "../events/projection.ts";
+import { readSessionTails } from "../events/projection.ts";
+import type { SessionProjection } from "../events/projection.ts";
 import type { Environment } from "../tool/environment.ts";
 import type { ChatModel } from "../llm/define-model.ts";
 import type { ThinkingLevel } from "../llm/model.ts";
@@ -24,19 +23,16 @@ import {
   snapshotDrift,
   snapshotOf,
   unavailableEnvironment,
-  type EnvironmentDeclaration,
-  type EnvironmentMetadata,
-  type EnvironmentTableEntryInput,
-  type SubagentEnvironmentAccess,
 } from "../tool/environment-table.ts";
+import type { EnvironmentDeclaration, EnvironmentMetadata, EnvironmentTableEntryInput, SubagentEnvironmentAccess } from "../tool/environment-table.ts";
 import { WorkflowManager } from "./workflow/manager.ts";
 import type { WorkflowJournal } from "./workflow/journal.ts";
 import type { ContextBreakdown } from "./context-report.ts";
-import { joinAddress, type EventSink, ListenerSink, SessionEventPublisher } from "../events/index.ts";
-import { type Logger, envLogger, noopLogger } from "../logging/index.ts";
+import { joinAddress, ListenerSink, SessionEventPublisher } from "../events/index.ts";
+import type { EventSink } from "../events/index.ts";
+import { envLogger, noopLogger } from "../logging/index.ts";
+import type { Logger } from "../logging/index.ts";
 import {
-  type AgentRecord,
-  type AgentRecordBody,
   appendAudit,
   CheckpointingSessionStore,
   DEFAULT_ADDRESS,
@@ -48,19 +44,22 @@ import {
   SESSION_THINKING_KEY,
   SESSION_ENVIRONMENTS_KEY,
   SESSION_USAGE_KEY,
-  type SessionStore,
 } from "../store/index.ts";
+import type { AgentRecord, AgentRecordBody, SessionStore } from "../store/index.ts";
 import type { Usage } from "../protocol/index.ts";
 import { addUsage } from "../llm/usage.ts";
-import { eventSinkTracingBridge, type TracingProcessor } from "../tracing/index.ts";
+import { eventSinkTracingBridge } from "../tracing/index.ts";
+import type { TracingProcessor } from "../tracing/index.ts";
 import { subscribeTelemetryProjection } from "../telemetry/projection.ts";
 import { ConversationContext, readShardTail } from "../conversation/context.ts";
 import { readLog } from "../capabilities/capability-state.ts";
 import { CapabilityData } from "../capabilities/capability-data.ts";
 import { DurableStateWriter } from "./durable-state.ts";
-import { SteerBus, type SteerContent, type SteerOptions, type SteerOrigin, type SteerReceipt } from "../conversation/steer.ts";
+import { SteerBus } from "../conversation/steer.ts";
+import type { SteerContent, SteerOptions, SteerOrigin, SteerReceipt } from "../conversation/steer.ts";
 import type { Capability, CapabilityDiagnostic, SessionControls } from "../capabilities/capability.ts";
-import { type ProjectInstructions, type SessionPromptContext, SystemPromptContextCache } from "./instruction-context.ts";
+import { SystemPromptContextCache } from "./instruction-context.ts";
+import type { ProjectInstructions, SessionPromptContext } from "./instruction-context.ts";
 import type { InstructionUpdates } from "../config/schema.ts";
 import { PromptSnapshots } from "./prompt-snapshot.ts";
 import type { GoalStore } from "../capabilities/goal/goal-store.ts";
@@ -337,6 +336,7 @@ export interface RunSession {
   registerFrameBus(address: string, bus: SteerBus): () => void;
   /** Whether a subagent is at work on the conversation at `address`, or queued to be. */
   isAgentRunning(address: string): boolean;
+  steerTo(address: string, content: SteerContent, origin: SteerOrigin, options?: SteerOptions): SteerReceipt | undefined;
   /**
    * Rebuild a frame's conversation from its shard to resume it — read from the shard's newest
    * checkpoint, never its head — and restore the frame's own capability state (its todo list)
@@ -462,7 +462,7 @@ export class Session implements RunSession {
     this.environmentTable = environments;
     this.environment = environments.root.environment;
     this.sandboxTtlMs = opts.sandboxTtlMs ?? 600_000;
-    this.sandboxKeepalives = this.keepalivesFor(environments);
+    this.sandboxKeepalives = this.createKeepalives(environments);
     this.eventPublisher = publisher;
     // The publishing wrapper around the host's store: record-backed events surface on `events` when
     // the append commits, so everything in the session writes through THIS store. Beneath it, the
@@ -627,7 +627,7 @@ export class Session implements RunSession {
    * environment that is not connected has nothing to renew. The root keeps the message it always
    * had; another environment's failure names that environment.
    */
-  private keepalivesFor(table: EnvironmentTable): SandboxKeepalive[] {
+  private createKeepalives(table: EnvironmentTable): SandboxKeepalive[] {
     const seenSandboxes = new Set<string>();
     const out: SandboxKeepalive[] = [];
     for (const entry of table.entries) {
@@ -767,7 +767,7 @@ export class Session implements RunSession {
 
     for (const keepalive of this.sandboxKeepalives) keepalive.close();
     this.environmentTable = table;
-    this.sandboxKeepalives = this.keepalivesFor(table);
+    this.sandboxKeepalives = this.createKeepalives(table);
     this.background?.setEnvironments?.(table.entries.filter((e) => e.available).map((e) => e.environment));
 
     const lines: string[] = [];
@@ -837,14 +837,14 @@ export class Session implements RunSession {
       events: this.events,
       signal: this.signal,
       steer: this.steer,
-      inboxFor: (address: string) => this.inboxFor(address),
+      getInbox: (address: string) => this.getInbox(address),
       controls: this.controls(),
       logRecords,
       ...(this.store !== undefined ? { store: this.store } : {}),
       ...(this.logger !== undefined ? { logger: this.logger } : {}),
     };
-    const dataFor = (owner: string) => ({
-      state: data.stateFor(owner), records: data.recordsFor(owner), record: data.recorderFor(owner),
+    const getCapabilityData = (owner: string) => ({
+      state: data.createState(owner), records: data.createRecordReader(owner), record: data.createRecordWriter(owner),
     });
     const opened: Capability[] = [];
     const seen = new Set<string>();
@@ -856,7 +856,7 @@ export class Session implements RunSession {
         seen.add(cap.name);
         await this.restoreOwner(cap, DEFAULT_ADDRESS);
         await cap.openSession?.({
-          ...shared, ...dataFor(cap.name), dataFor, background: this.background,
+          ...shared, ...getCapabilityData(cap.name), getCapabilityData, background: this.background,
           persistState: (address = DEFAULT_ADDRESS) => this.persistOwnerState(cap.name, address),
         });
         opened.push(cap);
@@ -1345,7 +1345,7 @@ export class Session implements RunSession {
       if (this.frameBuses.get(address) === bus) this.frameBuses.delete(address);
       // A task can settle between the frame's last look at its inbox and this line. Its notice
       // belongs to whoever takes over the frame's work.
-      const heir = this.inboxFor(address).steer;
+      const heir = this.getInbox(address).steer;
       if (heir === bus) return;
       for (const item of bus.queued()) if (item.origin.kind === "background_task") heir.requeue(item);
     };
@@ -1361,7 +1361,7 @@ export class Session implements RunSession {
    * The inbox for news about work started at `address`: that frame's own while it runs, else its
    * nearest running ancestor's — the one its result went to — and finally the main conversation.
    */
-  inboxFor(address: string): { readonly address: string; readonly steer: SteerBus } {
+  getInbox(address: string): { readonly address: string; readonly steer: SteerBus } {
     for (let at = address; at !== ""; at = at.slice(0, Math.max(0, at.lastIndexOf("/")))) {
       const steer = this.frameBuses.get(at);
       if (steer !== undefined) return { address: at, steer };

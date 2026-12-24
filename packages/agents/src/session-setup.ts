@@ -24,7 +24,7 @@ const SESSION_BINDING_KEYS: readonly SessionBindingKey[] = ["environment", "mcpC
 export interface SessionSource {
   readonly id: string;
   readonly workDir: string;
-  readonly ownerKey?: string;
+  readonly userId?: string;
   readonly requires: readonly SessionBindingKey[];
 }
 
@@ -95,7 +95,7 @@ export async function withSessionBindings<TContext>(
 /** An option this harness does not know is an error, and one that only shapes the default agent
  *  is an error beside a complete agent — neither is a no-op. */
 function assertSessionOptions<TContext>(opts: CreateSessionOptions<TContext>, input: SessionConfig | undefined, restoring: boolean): void {
-  const allowed = new Set(restoring ? ["replaceConfig", "bindings", "origin"] : ["id", "workDir", "ownerKey", "title", "config", "bindings", "origin"]);
+  const allowed = new Set(restoring ? ["replaceConfig", "bindings", "origin"] : ["id", "workDir", "userId", "title", "config", "bindings", "origin"]);
   const unknown = Object.keys(opts).filter((key) => !allowed.has(key));
   if (unknown.length) throw new HarnessConfigError(`unknown session options: ${unknown.join(", ")}; use config and bindings`);
   // A request that contradicts itself is refused as such, whatever state the session is in.
@@ -121,7 +121,7 @@ export interface AssembleArgs<TContext> {
   readonly store: SessionStore;
   readonly request: OpenRequest<TContext>;
   readonly source?: SessionSource;
-  readonly ownerKey?: string;
+  readonly userId?: string;
   readonly title?: string;
 }
 
@@ -228,7 +228,7 @@ export async function prepareSession<C>(args: AssembleArgs<C>, host: {
     operation,
     origin: request.origin,
     ...(args.source !== undefined
-      ? { source: { id: args.source.id, workDir: args.source.workDir, ...(args.source.ownerKey !== undefined ? { ownerKey: args.source.ownerKey } : {}) } }
+      ? { source: { id: args.source.id, workDir: args.source.workDir, ...(args.source.userId !== undefined ? { userId: args.source.userId } : {}) } }
       : {}),
   };
   let bindings = request.bindings;
@@ -236,7 +236,7 @@ export async function prepareSession<C>(args: AssembleArgs<C>, host: {
   if (resolve !== undefined) {
     const resolved = await resolve({
       ...info,
-      session: { id, workDir, ...(args.ownerKey !== undefined ? { ownerKey: args.ownerKey } : {}), ...(args.title !== undefined ? { title: args.title } : {}) },
+      session: { id, workDir, ...(args.userId !== undefined ? { userId: args.userId } : {}), ...(args.title !== undefined ? { title: args.title } : {}) },
       config: effective,
       signal: host.signal,
     });

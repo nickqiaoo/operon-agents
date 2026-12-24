@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Projects</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <section id="login">
+    <form id="access" class="box">
+      <span data-icon="project" class="mark"></span>
+      <h1>Open your projects</h1>
+      <label>Access token<input type="password" name="token" autocomplete="current-password" required autofocus></label>
+      <button class="primary">Sign in</button>
+      <small>Using the local demo? Enter <strong>demo</strong> to sign in.</small>
+    </form>
+  </section>
+  <div id="workspace" hidden>
+    <aside id="sidebar" aria-label="Projects">
+      <div class="toolbar">
+        <button data-click="sidebar" data-icon="side" aria-label="Close project list"></button>
+      </div>
+      <button data-click="new" class="new"><span data-icon="plus"></span>New project</button>
+      <nav id="projects" aria-label="Project list"></nav>
+      <footer><span id="avatar"></span><span id="account"></span>
+        <button data-click="logout" data-icon="logout" aria-label="Sign out"></button>
+      </footer>
+    </aside>
+    <div id="shade" hidden></div>
+    <main>
+      <header class="toolbar">
+        <button data-click="sidebar" data-icon="side" aria-label="Open project list"></button>
+        <span data-icon="project" class="mark"></span>
+        <h1 id="name"></h1>
+        <span id="connection" role="status"></span>
+        <button id="toggle" data-click="overview" aria-controls="panel">
+          <span data-icon="overview"></span>Overview
+        </button>
+        <details id="menu">
+          <summary data-icon="more" aria-label="Project menu"></summary>
+          <div class="box">
+            <button data-click="brief"><span data-icon="project"></span>Goal and rules</button>
+            <button data-click="archive"><span data-icon="archive"></span>Archive project</button>
+          </div>
+        </details>
+      </header>
+      <div id="start" hidden>
+        <h2>Start a project</h2>
+        <button data-click="new" class="primary">New project</button>
+      </div>
+      <div id="main-chat" class="conversation"></div>
+    </main>
+    <aside id="panel" aria-label="Overview" hidden>
+      <div id="overview">
+        <div class="toolbar">
+          <h2><span data-icon="threads"></span>Threads <span id="waiting"></span></h2>
+          <button data-click="start" data-icon="plus" aria-label="New thread"></button>
+          <button data-click="close" data-icon="close" aria-label="Close overview"></button>
+        </div>
+        <div class="scroll">
+          <h3 id="welcome"></h3>
+          <p id="summary"></p>
+          <div id="groups"></div>
+          <div id="empty"><span data-icon="threads"></span>Your threads will appear here.</div>
+        </div>
+      </div>
+      <section id="detail" hidden>
+        <div class="toolbar">
+          <button data-click="back" data-icon="back" aria-label="Back to threads"></button>
+          <div class="thread-name"><h2></h2><small></small></div>
+          <button data-click="close" data-icon="close" aria-label="Close thread panel"></button>
+        </div>
+        <div id="thread-chat" class="conversation"></div>
+      </section>
+    </aside>
+  </div>
+  <template id="chat">
+    <div class="scroll" tabindex="0">
+      <div class="transcript" role="log" aria-live="polite"></div>
+    </div>
+    <form class="compose">
+      <textarea name="message" rows="1" maxlength="32000"></textarea>
+      <div class="controls">
+        <select name="mode" aria-label="Send timing" hidden>
+          <option value="steer">Send now</option>
+          <option value="follow_up">After this turn</option>
+        </select>
+        <button type="submit" aria-label="Send"></button>
+      </div>
+    </form>
+    <p class="locked" hidden>Project archived</p>
+  </template>
+  <dialog aria-labelledby="modal-title">
+    <form id="modal">
+      <div class="toolbar"><h2 id="modal-title"></h2>
+        <button type="button" data-click="cancel" data-icon="close" aria-label="Close dialog"></button>
+      </div>
+      <div id="fields"></div>
+      <p id="form-error" role="alert"></p>
+      <footer>
+        <button type="button" data-click="cancel">Cancel</button>
+        <button id="confirm" class="primary"></button>
+      </footer>
+    </form>
+  </dialog>
+  <div id="notice" class="box" role="alert" hidden></div>
+</body>
+</html>

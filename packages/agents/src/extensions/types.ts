@@ -112,12 +112,12 @@ export type ModelProvider = Parameters<ModelManager["models"]["setProvider"]>[0]
  * matching actions then warn and no-op rather than throwing.
  */
 export interface ExtensionHost {
-  readonly ownerKey?: string;
+  readonly userId?: string;
   /** The session this extension instance is bound to. */
   readonly sessionId: string;
   /**
    * Open a brand-new session on the same harness. It takes this session's working directory and
-   * owner, and goes through the same assembly as any other: the host's `resolveBindings` supplies
+   * user ID, and goes through the same assembly as any other: the host's `resolveBindings` supplies
    * its live objects, its open listeners wire it. `config` is the new session's setup, as data.
    */
   createSession(options?: ExtensionSessionOptions, extensionId?: string): Promise<HarnessSessionHandle>;
@@ -246,7 +246,7 @@ export interface ExtensionActions {
 
   // ── Harness reach. Without a host these warn and no-op (promises reject). ──
 
-  /** Open a new session on the same harness (this session's directory and owner) and return a
+  /** Open a new session on the same harness (this session's directory and user ID) and return a
    *  handle to drive it. */
   createSession(options?: ExtensionSessionOptions): Promise<HarnessSessionHandle>;
   /** Fork this session into a new one and open it. */
@@ -269,7 +269,7 @@ export interface ExtensionActions {
 // ============================================================================
 
 interface ExtensionContextBase {
-  readonly ownerKey?: string;
+  readonly userId?: string;
   readonly extensionId: string;
   readonly sessionId: string;
   readonly signal: AbortSignal;
@@ -584,7 +584,7 @@ export interface ExtensionToolSpec {
 }
 
 export interface ExtensionAPI {
-  readonly ownerKey?: string;
+  readonly userId?: string;
   readonly sessionId: string;
   /** Whether tools in this session can register in-process background tasks. */
   readonly canRunLocalTasks: boolean;
@@ -678,11 +678,11 @@ export interface ExtensionHostContext<
   readSessionMessages(id: string, options?: TranscriptPageOptions): Promise<TranscriptPage>;
   /**
    * Open a brand-new session on this harness — what a spawn factory calls. The options are
-   * `harness.sessions.create`'s own (`title`, `workDir`, `ownerKey`, `config`, …); a key the harness
+   * `harness.sessions.create`'s own (`title`, `workDir`, `userId`, `config`, …); a key the harness
    * does not know is an error. Per-extension parameters go in `config.extensions`.
    *
    * `from` is the id of the session this one is created on behalf of (the lead that asked for a
-   * teammate). The new session then takes that session's directory and owner unless told
+   * teammate). The new session then takes that session's directory and user ID unless told
    * otherwise, the host's `resolveBindings` is told its source, and — because it runs for the same
    * party — where that session runs in an environment of its own (a sandbox), the new one must be
    * given one too: it is refused rather than opened on the harness's own machine.
@@ -696,7 +696,7 @@ export interface ExtensionHostContext<
     options?: {
       readonly title?: string;
       readonly workDir?: string;
-      readonly ownerKey?: string;
+      readonly userId?: string;
       readonly config?: SessionConfig;
       readonly from?: string;
       readonly inherit?: readonly ExtensionInheritedSetting[];

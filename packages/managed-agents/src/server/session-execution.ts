@@ -1,13 +1,17 @@
-import { HarnessConfigError, SessionDependencyMissingError, SessionPolicyViolationError, type Harness, type HarnessSession } from "operon-agents";
+import { HarnessConfigError, SessionDependencyMissingError, SessionPolicyViolationError } from "operon-agents";
+import type { Harness, HarnessSession } from "operon-agents";
 import { finishChild, reportChild, retireChild } from "./child-sessions.ts";
 import { ManagedServerError } from "./errors.ts";
-import { INBOX_LIMIT, type InboxEntry } from "./inbox.ts";
+import { INBOX_LIMIT } from "./inbox.ts";
+import type { InboxEntry } from "./inbox.ts";
+import { settleInterrupt } from "./input-handler.ts";
 import { discardInbox } from "./inbox-reader.ts";
 import { isChildSession, spawnId } from "./internal-events.ts";
 import type { ManagedSessionMetadata, ManagedSessionStore } from "./metadata.ts";
+import { SessionReporter } from "./reports.ts";
 import { SessionDriver } from "./session-driver.ts";
 import type { SessionOpener } from "./session-opener.ts";
-import { dispatch, waitId, type ManagedTask } from "./tasks.ts";
+import type { ManagedTask } from "./tasks.ts";
 import { failedTurn } from "./wire-events.ts";
 import type { LeaseOutcome, OutputChannel } from "./worker-lease.ts";
 import type { SessionWork, WorkLease } from "./work.ts";
@@ -44,11 +48,13 @@ export class SessionExecution<TContext> {
   private readonly host: ExecutionHost<TContext>;
   private readonly lease: WorkLease;
   private readonly output: OutputChannel;
+  private readonly reporter: SessionReporter;
 
   constructor(host: ExecutionHost<TContext>, lease: WorkLease, output: OutputChannel) {
     this.host = host;
     this.lease = lease;
     this.output = output;
+    this.reporter = new SessionReporter(host.work, lease);
   }
 
   async run(): Promise<LeaseOutcome> {
@@ -58,20 +64,54 @@ export class SessionExecution<TContext> {
     if (!subject) return;
     const { metadata } = subject;
     if (metadata.archivedAt !== undefined || metadata.deletedAt !== undefined || lease.state === "terminated") return this.retire(subject);
-    const initial = await host.work.pending(lease.sessionId, { limit: INBOX_LIMIT });
+    await this.reporter.resume();
+    const initial = await host.work.pending(lease.sessionId, { limit: INBOX_LIMIT, kind: "ready" });
     if (await this.endedBeforeStart(subject, initial)) return;
-    if ((lease.failures ?? 0) >= host.maxAttempts) return this.giveUp(subject);
-    if (await this.nothingToRun(subject, initial)) return await this.closeAbandonedStatus() ?? (lease.state === "queued" ? "idle" : undefined);
+    if ((lease.failures ?? 0) >= host.maxAttempts) {
+      // Delivery can fail after a completed turn. Its idle is authoritative,
+      // even when the retry budget was exhausted by the outbox itself.
+      if (lease.report && !initial.length) {
+        const latest = await host.work.latestStatus(lease.sessionId);
+        if (latest?.type === "session.status_idle" && latest.stop_reason.type === "end_turn") {
+          await this.reporter.settle([], !!lease.stopped);
+          return latest.stop_reason.outcome === "failed" ? "failed" : "idle";
+        }
+      }
+      if (await this.stopBeforeFailure()) return "idle";
+      return this.giveUp(subject);
+    }
+    if (await this.nothingToRun(subject, initial)) {
+      const status = await this.closeAbandonedStatus();
+      await this.output.flush();
+      await this.reporter.settle([], !!lease.stopped);
+      return status ?? (lease.state === "queued" ? "idle" : undefined);
+    }
     if (host.stopping()) return "handoff";
     let opened: { readonly session: HarnessSession<TContext>; readonly restored: boolean };
     try {
       opened = await host.opener.open(metadata, lease, subject.task);
     } catch (error) {
       if (!isRejection(error)) throw error;
+      if (await this.stopBeforeFailure()) return "idle";
       await this.reject(error, initial, subject.task);
+      await this.output.flush();
+      await this.reporter.settle();
       return "failed";
     }
     return this.drive(opened.session, opened.restored, initial, subject.task);
+  }
+
+  private async stopBeforeFailure(): Promise<boolean> {
+    const { host, lease } = this;
+    const [stop] = await host.work.pending(lease.sessionId, { limit: 1, kind: "interrupt" });
+    if (!stop) return false;
+    await settleInterrupt(host.work, lease.sessionId, this.output, stop);
+    await this.reporter.settle([], true);
+    // A send after the stop may resolve a corrected configuration on the next claim.
+    if ((await host.work.pending(lease.sessionId, { limit: 1, kind: "ready" })).length) {
+      await host.work.wake(lease.sessionId);
+    }
+    return true;
   }
 
   private async identify(): Promise<Subject | undefined> {
@@ -90,15 +130,15 @@ export class SessionExecution<TContext> {
       }
       return;
     }
-    if (task && task.ownerKey !== (metadata.ownerKey ?? "")) throw new Error("Session not found");
-    if (host.multiTenant && !metadata.ownerKey?.trim()) throw new Error("server profile: missing ownerKey");
+    if (task && task.userId !== (metadata.userId ?? "")) throw new Error("Session not found");
+    if (host.multiTenant && !metadata.userId?.trim()) throw new Error("server profile: missing userId");
     return { metadata, task };
   }
 
-  /** The runtime sessions this owner may reach. */
-  private sessions(ownerKey: string | undefined) {
+  /** The runtime sessions this user may reach. */
+  private sessions(userId: string | undefined) {
     const { sessions } = this.host.harness;
-    return ownerKey === undefined ? sessions : sessions.for(ownerKey);
+    return userId === undefined ? sessions : sessions.asUser(userId);
   }
 
   /** A completion or refresh already in transit may still wake an archived root.
@@ -106,17 +146,17 @@ export class SessionExecution<TContext> {
   private async retire({ metadata, task }: Subject): Promise<undefined> {
     const { host: { work, metadata: store }, lease } = this;
     const { sessionId } = lease;
-    const { ownerKey } = metadata;
-    if (metadata.archivedAt === undefined && metadata.deletedAt === undefined) await store.archive(sessionId, { ownerKey });
+    const { userId } = metadata;
+    if (metadata.archivedAt === undefined && metadata.deletedAt === undefined) await store.archive(sessionId, { userId });
     await work.refreshes?.schedule(sessionId, null, lease.fence);
     if (task) await retireChild(work, task, lease);
     else await work.tasks?.cancelRoot(sessionId, lease.fence);
     await discardInbox(work, lease);
-    if (metadata.deletedAt !== undefined && !task) await this.softDelete(lease, ownerKey);
+    if (metadata.deletedAt !== undefined && !task) await this.softDelete(lease, userId);
   }
 
   /** Delete the runtime session, children first. */
-  private async softDelete(parent: WorkLease, ownerKey: string | undefined): Promise<void> {
+  private async softDelete(parent: WorkLease, userId: string | undefined): Promise<void> {
     const { work } = this.host;
     const store = work.tasks;
     for (const child of await store?.childIds(parent.sessionId) ?? []) {
@@ -126,10 +166,10 @@ export class SessionExecution<TContext> {
         const task = await store!.active(child);
         if (task) await retireChild(work, task, lease);
         await discardInbox(work, lease);
-        await this.softDelete(lease, ownerKey);
+        await this.softDelete(lease, userId);
       } finally { await lease.release(); }
     }
-    const sessions = this.sessions(ownerKey);
+    const sessions = this.sessions(userId);
     const summary = await sessions.summary(parent.sessionId);
     if (summary && summary.deletedAt === undefined) await sessions.delete(parent.sessionId, { lease: parent });
   }
@@ -139,7 +179,7 @@ export class SessionExecution<TContext> {
     if (!task || (!task.cancelled && task.deadline > Date.now())) return false;
     const { host: { work }, lease } = this;
     const { sessionId } = lease;
-    if (await this.sessions(metadata.ownerKey).summary(sessionId)) return false;
+    if (await this.sessions(metadata.userId).summary(sessionId)) return false;
     const stale = initial.filter(entry => entry.event.id === spawnId(task.taskId));
     if (stale.length) await work.settleInputs(sessionId, stale.map(entry => entry.event.id), "discarded", lease.fence);
     await finishChild(work, task, lease, "aborted", task.cancelled ? "Cancelled" : "Deadline exceeded");
@@ -150,7 +190,7 @@ export class SessionExecution<TContext> {
   private async nothingToRun({ metadata, task }: Subject, initial: readonly InboxEntry[]): Promise<boolean> {
     const { host: { work }, lease } = this;
     if (initial.length > 0 || task || lease.retry) return false;
-    if (lease.abandoned && (lease.cursor || await this.sessions(metadata.ownerKey).summary(lease.sessionId))) return false;
+    if (lease.abandoned && (lease.cursor || await this.sessions(metadata.userId).summary(lease.sessionId))) return false;
     return !(await work.tasks?.prepared(lease.sessionId))?.length;
   }
 
@@ -179,7 +219,7 @@ export class SessionExecution<TContext> {
     host.onError(new Error(message), sessionId);
     let after: string | undefined;
     for (;;) {
-      const page: readonly InboxEntry[] = await host.work.pending(sessionId, { limit: INBOX_LIMIT, after });
+      const page: readonly InboxEntry[] = await host.work.pending(sessionId, { limit: INBOX_LIMIT, after, kind: "ready" });
       if (page.length) await output.settle(page.map(e => e.event), "failed");
       after = page.at(-1)?.sequence;
       if (page.length < INBOX_LIMIT || !after) break;
@@ -187,6 +227,7 @@ export class SessionExecution<TContext> {
     output.emitBatch(failedTurn(`sevt_${crypto.randomUUID()}`, { type: "retries_exhausted", message }));
     await output.flush();
     if (task) await finishChild(host.work, task, lease, "error", message);
+    await this.reporter.settle();
     return "failed";
   }
 
@@ -210,28 +251,16 @@ export class SessionExecution<TContext> {
     lease.signal.addEventListener("abort", cancel, { once: true });
     try {
       const result = await new SessionDriver(session, lease, host.work, this.output, {
-        initial, task, recover: restored, pollIntervalMs: host.inputPollIntervalMs, stopping: host.stopping,
+        initial, task, reporter: this.reporter, recover: restored, pollIntervalMs: host.inputPollIntervalMs, stopping: host.stopping,
       }).drive();
       if (result === "handoff" || host.stopping() || lease.signal.aborted) return "handoff";
       // Once drained, finish routing under this lease even if stop() starts mid-commit.
-      await this.startChildren(session);
       if (!task && !lease.signal.aborted) await this.scheduleRefresh(session, initial);
       if (task && !lease.signal.aborted) await reportChild(host.work, task, lease, session, result);
       return result.state;
     } finally {
       lease.signal.removeEventListener("abort", cancel);
       await session.close();
-    }
-  }
-
-  /** Commit only calls represented in the saved pause. Reopening an abandoned lease
-   * repeats this check and reuses the same idempotent child input. */
-  private async startChildren(session: HarnessSession<TContext>): Promise<void> {
-    const { work } = this.host;
-    if (session.status.state !== "interrupted" || !work.tasks) return;
-    const waiting = new Set((await session.pendingInterruptions()).map(waitId));
-    for (const queued of await work.tasks.prepared(session.id)) {
-      if (waiting.has(queued.taskId)) await dispatch(work, queued);
     }
   }
 

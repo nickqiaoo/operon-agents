@@ -7,8 +7,10 @@
  * falling back to resuming the session.
  */
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "../../agents/test/faux.ts";
-import { createHarness, type TranscriptPage } from "operon-agents";
-import { PEERS_SERVICE, createPeerNetwork, peers, sharedLabelVisibility, type PeerNetworkHandle } from "../src/index.ts";
+import { createHarness } from "operon-agents";
+import type { TranscriptPage } from "operon-agents";
+import { PEERS_SERVICE, peers, localRuntime, memoryStore } from "../src/index.ts";
+import type { PeerNetworkHandle } from "../src/index.ts";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -22,8 +24,11 @@ async function settle(): Promise<void> {
 
 function texts(page: TranscriptPage): string {
   return page.items
-    .filter((item) => item.kind === "message" && item.origin?.kind !== "injection")
-    .map((item) => (item.kind === "message" ? item.message.content.map((part) => (part.type === "text" ? part.text : "")).join("") : ""))
+    .flatMap(item => {
+      if (item.kind !== "message" || item.origin?.kind === "injection") return [];
+      const { content } = item.message;
+      return typeof content === "string" ? content : content.map(part => part.type === "text" ? part.text : "").join("");
+    })
     .join("|");
 }
 
@@ -35,7 +40,7 @@ async function main(): Promise<void> {
   const faux = registerFauxProvider();
   const harness = createHarness({
     ...faux.harnessModel(),
-    extensions: [peers({ visibility: sharedLabelVisibility, teammates: { member: { title: "teammate" } } })],
+    extensions: [peers({ runtime: localRuntime(), store: memoryStore(), teammates: { member: { title: "teammate" } } })],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } },
   });
   const net = harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE);
@@ -59,7 +64,7 @@ async function main(): Promise<void> {
   await settle();
   check("setup: the teammate is parked and not loaded", (await net.getAgent(dba.agentId))?.status === "parked" && harness.sessions.get(dba.sessionId) === undefined);
 
-  const wakesBefore = (await net.stats()).totals.wakes;
+  const wakesBefore = (await net.stats(dba.labels[0]!)).totals.wakes;
   let opened = 0;
   harness.sessions.onOpened(() => {
     opened += 1;
@@ -71,7 +76,7 @@ async function main(): Promise<void> {
   await settle();
   check("member: reading did not resume it", opened === 0 && harness.sessions.get(dba.sessionId) === undefined);
   check("member: it is still parked", (await net.getAgent(dba.agentId))?.status === "parked");
-  check("member: no wake was counted", (await net.stats()).totals.wakes === wakesBefore);
+  check("member: no wake was counted", (await net.stats(dba.labels[0]!)).totals.wakes === wakesBefore);
 
   const page = await net.getMemberHistory(dba.agentId, { limit: 1 });
   check("member: pages newest first", page.items.length === 1 && texts(page) === "DBA_PLAN_READY" && page.next !== undefined);
@@ -81,9 +86,8 @@ async function main(): Promise<void> {
 
   check("unknown: an id off the roster is refused", await rejects(net.getMemberHistory("team:nobody:x/ghost")));
 
-  const bare = createPeerNetwork({ visibility: sharedLabelVisibility, resumeSession: () => Promise.reject(new Error("must not resume")) });
-  await bare.registerMemberSession({ name: "solo", team: "team:x:y" }, dba.sessionId);
-  check("unwired: without readSessionMessages it refuses instead of resuming", await rejects(bare.getMemberHistory("team:x:y/solo")));
+  await net.disbandTeam(dba.labels[0]!);
+  check("removed members cannot be inspected via the team", await rejects(net.getMemberHistory(dba.agentId)));
 
   await harness.close();
   faux.unregister();

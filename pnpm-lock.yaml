@@ -24,6 +24,43 @@ importers:
         specifier: workspace:*
         version: link:../../packages/agents
 
+  examples/assistant:
+    dependencies:
+      '@earendil-works/pi-ai':
+        specifier: 1.11.0
+        version: 1.11.0(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(@smithy/signature-v4@5.7.4)(google-auth-library@10.7.0)(undici@8.12.4)(ws@8.21.0)(zod@4.4.3)
+      '@electric-sql/pglite':
+        specifier: ^0.6.4
+        version: 0.6.4
+      '@hono/node-server':
+        specifier: ^1
+        version: 1.19.14(hono@4.13.0)
+      esbuild:
+        specifier: ^0.25
+        version: 0.25.12
+      hono:
+        specifier: ^4
+        version: 4.13.0
+      operon-agents:
+        specifier: workspace:*
+        version: link:../../packages/agents
+      operon-managed-agents:
+        specifier: workspace:*
+        version: link:../../packages/managed-agents
+      pg:
+        specifier: ^8.21.0
+        version: 8.21.0
+      tsx:
+        specifier: ^4
+        version: 4.23.12
+      zod:
+        specifier: ^4
+        version: 4.4.3
+    devDependencies:
+      '@types/pg':
+        specifier: ^8
+        version: 8.23.1
+
   examples/chat-sdk:
     dependencies:
       '@ai-sdk/react':
@@ -185,6 +222,49 @@ importers:
         specifier: workspace:*
         version: link:../../packages/sandbox
 
+  examples/mcp-gateway:
+    dependencies:
+      '@earendil-works/pi-ai':
+        specifier: 1.11.0
+        version: 1.11.0(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(@smithy/signature-v4@5.7.4)(google-auth-library@10.7.0)(undici@8.12.4)(ws@8.21.0)(zod@4.4.3)
+      '@electric-sql/pglite':
+        specifier: ^0.6.4
+        version: 0.6.4
+      '@hono/node-server':
+        specifier: ^1
+        version: 1.19.14(hono@4.13.0)
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.29.0
+        version: 1.29.0(zod@4.4.3)
+      esbuild:
+        specifier: ^0.25
+        version: 0.25.12
+      hono:
+        specifier: ^4
+        version: 4.13.0
+      jose:
+        specifier: 6.2.3
+        version: 6.2.3
+      operon-agents:
+        specifier: workspace:*
+        version: link:../../packages/agents
+      operon-managed-agents:
+        specifier: workspace:*
+        version: link:../../packages/managed-agents
+      pg:
+        specifier: ^8.21.0
+        version: 8.21.0
+      tsx:
+        specifier: ^4
+        version: 4.23.12
+      zod:
+        specifier: ^4
+        version: 4.4.3
+    devDependencies:
+      '@types/pg':
+        specifier: ^8
+        version: 8.23.1
+
   examples/peers-extension:
     devDependencies:
       esbuild:
@@ -196,6 +276,43 @@ importers:
       operon-agents-peers:
         specifier: workspace:*
         version: link:../../packages/agents-peers
+
+  examples/project:
+    dependencies:
+      '@earendil-works/pi-ai':
+        specifier: 1.11.0
+        version: 1.11.0(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(@smithy/signature-v4@5.7.4)(google-auth-library@10.7.0)(undici@8.12.4)(ws@8.21.0)(zod@4.4.3)
+      '@electric-sql/pglite':
+        specifier: ^0.6.4
+        version: 0.6.4
+      '@hono/node-server':
+        specifier: ^1
+        version: 1.19.14(hono@4.13.0)
+      esbuild:
+        specifier: ^0.25
+        version: 0.25.12
+      hono:
+        specifier: ^4
+        version: 4.13.0
+      operon-agents:
+        specifier: workspace:*
+        version: link:../../packages/agents
+      operon-managed-agents:
+        specifier: workspace:*
+        version: link:../../packages/managed-agents
+      pg:
+        specifier: ^8.21.0
+        version: 8.21.0
+      tsx:
+        specifier: ^4
+        version: 4.23.12
+      zod:
+        specifier: ^4
+        version: 4.4.3
+    devDependencies:
+      '@types/pg':
+        specifier: ^8
+        version: 8.23.1
 
   examples/steer-and-interrupt:
     dependencies:
@@ -311,6 +428,16 @@ importers:
       zod:
         specifier: ^4.0.0
         version: 4.4.3
+    devDependencies:
+      '@electric-sql/pglite':
+        specifier: ^0.6.4
+        version: 0.6.4
+      operon-managed-agents:
+        specifier: workspace:*
+        version: link:../managed-agents
+      pg:
+        specifier: ^8.21.0
+        version: 8.21.0
 
   packages/code-mode:
     dependencies:
@@ -1775,6 +1902,9 @@ packages:
 
   '@types/nunjucks@3.2.6':
     resolution: {integrity: sha512-pHiGtf83na1nCzliuAdq8GowYiXvH5l931xZ0YEHaLMNFgynpEqx+IPStlu7UaDkehfvl01e4x/9Tpwhy7Ue3w==}
+
+  '@types/pg@8.23.1':
+    resolution: {integrity: sha512-fKVHpikPdg4GKks3JuLEhvwSyvwzF23hnabPy6DD8ljVbC7+6J5dQzdv4arV6jqq57djnMgs1HKBxX4P8aBI3A==}
 
   '@types/picomatch@4.0.3':
     resolution: {integrity: sha512-iG0T6+nYJ9FAPmx9SsUlnwcq1ZVRuCXcVEvWnntoPlrOpwtSTKNDC9uVAxTsC3PUvJ+99n4RpAcNgBbHX3JSnQ==}
@@ -4674,6 +4804,12 @@ snapshots:
       undici-types: 6.21.0
 
   '@types/nunjucks@3.2.6': {}
+
+  '@types/pg@8.23.1':
+    dependencies:
+      '@types/node': 22.19.20
+      pg-protocol: 1.14.0
+      pg-types: 2.2.0
 
   '@types/picomatch@4.0.3': {}
 

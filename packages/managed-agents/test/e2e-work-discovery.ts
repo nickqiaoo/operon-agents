@@ -101,6 +101,12 @@ async function eventDuringReleaseIsClaimed(): Promise<void> {
   let send: (() => Promise<void>) | undefined;
   const f = fixture("claim-tail", 2, {
     work: (inner) => ({
+      requestArchive: id => inner.requestArchive(id),
+      reportState: id => inner.reportState(id),
+      reportRecords: (...args) => inner.reportRecords(...args),
+      saveReport: (...args) => inner.saveReport(...args),
+      pendingReports: () => inner.pendingReports(),
+      finishReport: (...args) => inner.finishReport(...args),
       append: (...args) => inner.append(...args),
       wake: (id) => inner.wake(id),
       pending: (...args) => inner.pending(...args),

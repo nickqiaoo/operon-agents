@@ -160,7 +160,7 @@ export class WorkflowJournal {
   }
 
   /** Place an agent() call in the script and name its result. Once per call: placing it moves on. */
-  keyFor(scopes: ReplayScopes, prompt: string, opts: AgentHookOptions | undefined): string {
+  buildReplayKey(scopes: ReplayScopes, prompt: string, opts: AgentHookOptions | undefined): string {
     return `${JOURNAL_KEY_VERSION}:${scopes.place(JSON.stringify([prompt, stableOpts(opts)]))}`;
   }
 

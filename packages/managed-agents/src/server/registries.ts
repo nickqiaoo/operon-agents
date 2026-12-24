@@ -25,11 +25,11 @@ export interface ManagedSessionContext {
     readonly background: boolean;
   };
   readonly sessionId: string;
-  /** Stamped by `SessionService({ ownerKey })` at create. Trusted: no client can set it. */
-  readonly ownerKey?: string;
+  /** Set by the host at creation through `service.asUser(userId)`. Clients cannot set it. */
+  readonly userId?: string;
   /**
    * The create request's `metadata`. Untrusted: a client wrote it. A host that acts on it (a
-   * vault id, a repository) must check it against `ownerKey`, or a client names another
+   * vault id, a repository) must check it against `userId`, or a client names another
    * tenant's.
    */
   readonly metadata?: Readonly<Record<string, unknown>>;

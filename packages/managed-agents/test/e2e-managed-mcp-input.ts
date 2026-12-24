@@ -58,7 +58,7 @@ const faux = registerFauxProvider();
 const sessionRepository = new MemorySessionRepository();
 const metadataStore = new MemoryManagedSessionStore();
 const work = new MemorySessionWork();
-const client = new SessionService({ metadataStore, work }).for("tenant");
+const client = new SessionService({ metadataStore, work }).asUser("tenant");
 const failures: unknown[] = [];
 async function start() {
   const harness = await createServerHarness({

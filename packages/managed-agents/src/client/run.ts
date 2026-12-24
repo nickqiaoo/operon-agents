@@ -27,6 +27,7 @@ import { MAX_EVENTS_PER_REQUEST } from "../protocol/types.ts";
 import type {
   ManagedEventResource,
   ManagedInputEvent,
+  MessageMode,
   ManagedSessionError,
   ManagedSessionResource,
   TextBlock,
@@ -41,6 +42,7 @@ export interface RunInterruptRequest {
 }
 
 export interface RunOptions {
+  readonly mode?: MessageMode;
   /**
    * Answer what the session is blocked on: return the `user.tool_confirmation` /
    * `user.custom_tool_result` events to send, one per pending event.
@@ -265,7 +267,7 @@ export async function run(
     // Trap 1: subscribe first, then send.
     const stream = await client.sessions.events.stream(sessionId, { signal });
     iterator = stream[Symbol.asyncIterator]();
-    const sent = await client.sessions.events.send(sessionId, { events: [{ type: "user.message", content }] }, { signal });
+    const sent = await client.sessions.events.send(sessionId, { events: [{ type: "user.message", content, ...(options.mode && { mode: options.mode }) }] }, { signal });
     const messageId = sent.data[0]!.id;
     const quietMs = Math.max(50, Math.min(2500, (options.timeoutMs ?? 10_000) / 4));
     const maxQuietMs = Math.max(quietMs, Math.min(30_000, (options.timeoutMs ?? 120_000) / 4));

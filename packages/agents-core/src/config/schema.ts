@@ -219,8 +219,8 @@ export type InstructionUpdates = z.output<typeof InstructionUpdatesSchema>;
  * Lives on the harness (`HarnessConfig.policy`), never on a session.
  */
 export const SessionPolicySchema = z.strictObject({
-  /** Require a non-empty owner at creation, restore and fork. Enabled by the server preset. */
-  requireOwnerKey: z.boolean().optional(),
+  /** Require a non-empty user ID at creation, restore and fork. Enabled by the server preset. */
+  requireUserId: z.boolean().optional(),
   /** Every session is one tenant's among many: nothing process-shared reaches it, MCP over http only,
    *  and it must bring its own environment. */
   strictIsolation: z.boolean().optional(),

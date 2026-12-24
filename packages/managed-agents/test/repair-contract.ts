@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyUsage } from "operon-agents/advanced";
-import { taskTicket, type ManagedTask } from "../src/server/tasks.ts";
+import { doneId } from "../src/server/internal-events.ts";
+import { taskClock, taskTicket } from "../src/server/tasks.ts";
+import type { ManagedTask } from "../src/server/tasks.ts";
 import type { SessionWork } from "../src/server/work.ts";
 
 /** Two workers looking at the same durable queues, including late failure reports. */
@@ -10,9 +12,9 @@ export async function checkRepairContract(work: SessionWork, peer: SessionWork) 
   const parentId = "repair_root", childId = "repair_child";
   const now = Date.now(), until = now + 60_000;
   const task: ManagedTask = {
-    taskId: "repair_task", agentId: "reviewer", parentId, childId, rootId: parentId, ownerKey: "repair",
+    taskId: "repair_task", agentId: "reviewer", parentId, childId, rootId: parentId, userId: "repair",
     runId: "run", toolCallId: "call", type: "review", route: [{ parent: "main", type: "review" }],
-    prompt: "check", createdAt: now, deadline: now + 30_000, background: true, sent: false,
+    prompt: "check", title: "Review", createdAt: now, deadline: now + 30_000, background: true, sent: false,
   };
   const root = (await work.acquire(parentId))!;
   const at = now - 100;
@@ -23,6 +25,7 @@ export async function checkRepairContract(work: SessionWork, peer: SessionWork) 
   const visible = async () => (await other.outbox()).some(t => t.taskId === task.taskId);
   const refresh = async () => (await peer.refreshes!.due()).find(row => row.sessionId === parentId)?.at;
   assert(await visible());
+  assert(await other.hasPendingResult(parentId));
   assert.equal(await refresh(), at);
   const retryAt = Date.now() + 300;
   await tasks.deferDelivery(task, retryAt);
@@ -41,7 +44,24 @@ export async function checkRepairContract(work: SessionWork, peer: SessionWork) 
   // A child can finish before the dispatching worker gets a failed write receipt.
   const child = (await peer.acquire(childId))!;
   try {
-    await other.finish(task, { ...taskTicket(task), status: "completed", output: "done", usage: emptyUsage() }, child.fence);
+    const paused = taskClock(task, true, now + 10_000);
+    await other.updateClock(paused, child.fence);
+    const [row] = await tasks.page(parentId, 1, undefined, "active");
+    assert.equal(row?.title, "Review");
+    assert.equal(row?.status, "waiting_user");
+    const later = now + 3_600_000;
+    assert(!(await tasks.expired(later)).includes(childId), "the active budget is paused across workers");
+    assert((await tasks.expired(now + 8 * 86_400_000)).includes(childId), "the user wait is bounded");
+    const active = taskClock((await tasks.get(task.taskId))!, false, later);
+    assert.equal(active.deadline, later + 20_000);
+    await other.updateClock(active, child.fence);
+    const completion = { ...taskTicket(task), status: "completed" as const, output: "done", usage: emptyUsage() };
+    await work.wake(childId);
+    await other.finish(task, completion, child.fence, true);
+    assert.equal((await tasks.get(task.taskId))?.result, undefined, "a wake raced the last pull");
+    await child.clearWake();
+    await other.finish(task, completion, child.fence, true);
+    assert.equal((await tasks.page(parentId, 1))[0]?.summary, "done");
   } finally { await child.release(); }
   await tasks.deferDelivery(task, until);
   await tasks.deferExpiry(childId, task.deadline, until);
@@ -49,7 +69,22 @@ export async function checkRepairContract(work: SessionWork, peer: SessionWork) 
   assert.equal(result?.result?.output, "done");
   await tasks.deferDelivery(result!, until);
   assert(!await visible());
+  assert(await tasks.hasPendingResult(parentId), "completion still in the outbox");
+  const eventId = doneId(task.taskId);
+  await peer.append(parentId, [{ acceptedAt: Date.now(), event: {
+    id: eventId, type: "external.message", source: "subagent", event_id: task.taskId,
+    text: JSON.stringify(result!.result), processed_at: null,
+  } }], "existing");
+  assert(await tasks.hasPendingResult(parentId), "unsettled result still needs processing");
+  const consumer = (await work.acquire(parentId))!;
+  try {
+    await work.settleInputs(parentId, [eventId], "consumed", consumer.fence);
+    // The sender could die immediately after clearing its outbox. It cannot
+    // be responsible for waking this consumer a second time.
+    assert(!await tasks.hasPendingResult(parentId), "a consumed result must not block the parent report before sent");
+  } finally { await consumer.release(); }
   await other.sent(result!);
+  assert(!await tasks.hasPendingResult(parentId));
   assert((await tasks.get(task.taskId))?.sent);
 
   const rescheduled = (await peer.acquire(parentId))!;

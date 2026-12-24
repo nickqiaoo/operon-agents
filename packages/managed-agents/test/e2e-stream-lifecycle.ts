@@ -25,7 +25,7 @@ async function fixture(pause?: "auth" | "lookup") {
   };
   const metadataStore = new MemoryManagedSessionStore();
   const service = new SessionService({ work: new MemorySessionWork(), metadataStore, broadcaster });
-  const { id } = await service.for("alice").create({ agent: "main", environment_id: "default" });
+  const { id } = await service.asUser("alice").create({ agent: "main", environment_id: "default" });
   const lookup = metadataStore.get.bind(metadataStore);
   metadataStore.get = async (...args) => {
     if (pause === "lookup") { entered.release(); await resume.wait; }
@@ -33,7 +33,7 @@ async function fixture(pause?: "auth" | "lookup") {
   };
   const http = createManagedHttpServer({ service, heartbeatMs: 10, authorize: async () => {
     if (pause === "auth") { entered.release(); await resume.wait; }
-    return { ownerKey: "alice" };
+    return { userId: "alice" };
   } });
   http.server.on("request", (req, res) => {
     if (req.url?.endsWith("/stream")) res.once("close", closed.release);

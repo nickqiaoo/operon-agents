@@ -112,7 +112,7 @@ export async function composeServer(options: ServerOptions) {
     environments,
     work: new MemorySessionWork(),
     defaultAgentId: AGENT_ID,
-    ownerKey: "linear-github",
+    userId: "linear-github",
     heartbeatMs: options.heartbeatMs,
     // Refuse a session whose environment names no repository, before it exists. Parsing is the
     // whole check — nothing is cloned or booted here; the worker does that on first claim.

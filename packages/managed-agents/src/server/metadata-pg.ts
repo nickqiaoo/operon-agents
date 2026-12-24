@@ -12,7 +12,7 @@ export function managedSessionsDDL(table = "managed_sessions"): string {
   return `
 CREATE TABLE IF NOT EXISTS ${table} (
   id TEXT COLLATE "C" PRIMARY KEY,
-  owner_key TEXT COLLATE "C",
+  user_id TEXT COLLATE "C",
   agent_id TEXT NOT NULL,
   agent_version TEXT,
   environment_id TEXT NOT NULL,
@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS ${table} (
   archived_at BIGINT,
   deleted_at BIGINT
 );
-CREATE INDEX IF NOT EXISTS ${table}_owner_list ON ${table} (owner_key, created_at DESC, id DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS ${table}_user_list ON ${table} (user_id, created_at DESC, id DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS ${table}_list ON ${table} (created_at DESC, id DESC) WHERE deleted_at IS NULL;
 `;
 }

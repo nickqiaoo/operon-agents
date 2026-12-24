@@ -32,7 +32,7 @@ async function main(): Promise<void> {
 
   // The host's durable backend — the ONLY thing retained between requests.
   const repository = new DiskSessionRepository(root);
-  const created = await repository.create({ workDir: work, ownerKey: "tenant-a" });
+  const created = await repository.create({ workDir: work, userId: "tenant-a" });
   const sessionId = created.id;
   await created.store.close?.();
 

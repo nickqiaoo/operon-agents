@@ -1,7 +1,7 @@
 import { sessionPage, type ManagedSessionMetadata, type ManagedSessionStore, type SessionListQuery, type SessionPatch, type SessionScope } from "./metadata.ts";
 import { identifier, decodeJson, type SqlRow } from "./sql.ts";
 
-const columns = "id, owner_key, agent_id, agent_version, environment_id, title, metadata, created_at, updated_at, archived_at, deleted_at";
+const columns = "id, user_id, agent_id, agent_version, environment_id, title, metadata, created_at, updated_at, archived_at, deleted_at";
 
 function decode(row: SqlRow): ManagedSessionMetadata {
   return {
@@ -9,7 +9,7 @@ function decode(row: SqlRow): ManagedSessionMetadata {
     agent: { id: String(row.agent_id), ...(row.agent_version != null ? { version: String(row.agent_version) } : {}) },
     environment: { id: String(row.environment_id) },
     createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
-    ...(row.owner_key != null ? { ownerKey: String(row.owner_key) } : {}),
+    ...(row.user_id != null ? { userId: String(row.user_id) } : {}),
     ...(row.title != null ? { title: String(row.title) } : {}),
     ...(row.metadata != null ? { metadata: decodeJson(row.metadata) } : {}),
     ...(row.archived_at != null ? { archivedAt: Number(row.archived_at) } : {}),
@@ -20,9 +20,9 @@ function decode(row: SqlRow): ManagedSessionMetadata {
 function where(scope: SessionScope & { includeDeleted?: boolean }, args: unknown[]) {
   const filters: string[] = [];
   if (!scope.includeDeleted) filters.push("deleted_at IS NULL");
-  if (scope.ownerKey !== undefined) {
-    filters.push("owner_key = ?");
-    args.push(scope.ownerKey);
+  if (scope.userId !== undefined) {
+    filters.push("user_id = ?");
+    args.push(scope.userId);
   }
   return filters;
 }
@@ -37,7 +37,7 @@ export abstract class SqlSessionStore implements ManagedSessionStore {
 
   async create(m: ManagedSessionMetadata) {
     return this.write(`INSERT INTO ${this.table} (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
-      m.sessionId, m.ownerKey ?? null, m.agent.id, m.agent.version ?? null, m.environment.id, m.title ?? null,
+      m.sessionId, m.userId ?? null, m.agent.id, m.agent.version ?? null, m.environment.id, m.title ?? null,
       m.metadata === undefined ? null : JSON.stringify(m.metadata), m.createdAt, m.updatedAt, m.archivedAt ?? null, m.deletedAt ?? null,
     ]);
   }
@@ -45,7 +45,7 @@ export abstract class SqlSessionStore implements ManagedSessionStore {
   async list(query: SessionListQuery) {
     const { order, cursor, limit } = query;
     const args: unknown[] = [];
-    const filters = where({ ownerKey: query.ownerKey }, args);
+    const filters = where({ userId: query.userId }, args);
     const dir = order === "asc" ? "ASC" : "DESC";
     if (cursor) {
       const op = order === "asc" ? ">" : "<";
@@ -71,7 +71,7 @@ export abstract class SqlSessionStore implements ManagedSessionStore {
 
   private change(id: string, fields: string[], values: unknown[], scope?: SessionScope, extra?: string) {
     const args = [...values, id];
-    const filters = ["id = ?", ...where({ ownerKey: scope?.ownerKey }, args)];
+    const filters = ["id = ?", ...where({ userId: scope?.userId }, args)];
     if (extra) filters.push(extra);
     return this.write(`UPDATE ${this.table} SET ${fields.join(", ")} WHERE ${filters.join(" AND ")}`, args);
   }

@@ -139,7 +139,7 @@ export async function runWorkflow(params: RunWorkflowParams): Promise<RunWorkflo
     const phase = opts.phase != null ? String(opts.phase) : undefined;
     const recordBase = { index, label, ...(phase !== undefined ? { phase } : {}) };
 
-    const key = journal.keyFor(scopes, prompt, opts);
+    const key = journal.buildReplayKey(scopes, prompt, opts);
     const cached = scopes.diverged ? undefined : journal.getResult(key);
     if (cached !== undefined) {
       // No journal write: a resume reuses the prior run's journal address, so this result is

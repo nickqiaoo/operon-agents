@@ -3,6 +3,7 @@ import { TurnProgress, type TurnProgressSnapshot } from "../conversation/turn.ts
 import { isAbortError } from "../conversation/errors.ts";
 import type { ConversationContext } from "../conversation/context.ts";
 import type { SteerMessage } from "../conversation/steer.ts";
+import { isInstructionOrigin } from "../store/origin.ts";
 import type { HandoffSignal, ShouldContinueAfterStopHook, TurnResult } from "../conversation/types.ts";
 import type { ChatModel } from "../llm/define-model.ts";
 import type { AssistantMessage, Usage } from "../protocol/index.ts";
@@ -18,7 +19,7 @@ import {
   hookContext,
   lastAssistant,
   mapTerminalStatus,
-  runCtxFor,
+  createRunContext,
 } from "../agent/run-support.ts";
 import type { RunResult, RunState } from "../agent/runner.ts";
 import type { RunAgentFn } from "./toolset.ts";
@@ -345,13 +346,21 @@ export class AgentRun<TContext> {
   }
 
   private async appendQueued(messages: readonly SteerMessage[]): Promise<number> {
-    const admitted = await this.admitQueued(messages);
+    let admitted: readonly Pick<SteerMessage, "message" | "origin">[];
+    try {
+      admitted = await this.admitQueued(messages);
+    } catch (error) {
+      // Stopped while an instruction was being checked. The rest of the batch is not part of that:
+      // a background result is reported only once, so it goes back for the next run.
+      for (const item of messages) if (!isInstructionOrigin(item.origin)) this.state.steer.requeue(item);
+      throw error;
+    }
     for (const { message, origin } of admitted) this.context.appendMessage(message, origin);
     return admitted.length;
   }
 
   /**
-   * Hold what users sent during a run to the same input guardrails as a prompt. A refused message
+   * Hold instructions that arrived by queue to the same input guardrails as a prompt. A refused message
    * is dropped and the run carries on: it was one message, not the task the run is doing.
    */
   private async admitQueued(queued: readonly SteerMessage[]): Promise<readonly Pick<SteerMessage, "message" | "origin">[]> {
@@ -361,7 +370,7 @@ export class AgentRun<TContext> {
     if ((!guardrails.length && !hooks.length) || queued.length === 0) return queued;
     const admitted: Pick<SteerMessage, "message" | "origin">[] = [];
     for (const item of queued) {
-      if (item.origin.kind !== "user" && item.origin.kind !== "user_follow_up") {
+      if (!isInstructionOrigin(item.origin)) {
         admitted.push(item);
         continue;
       }
@@ -382,7 +391,7 @@ export class AgentRun<TContext> {
           if (result?.additionalContext) additions.push(result.additionalContext);
         }
         if (blocked) continue;
-        await runInputGuardrails(guardrails, { agent, input: [item.message], context: runCtxFor(state) });
+        await runInputGuardrails(guardrails, { agent, input: [item.message], context: createRunContext(state) });
         admitted.push(item);
         for (const addition of additions) admitted.push(hookContext("queued", addition));
       } catch (error) {

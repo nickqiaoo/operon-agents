@@ -139,7 +139,7 @@ function capabilityDataView(store: SessionStore | undefined): Pick<SessionContex
       if (store !== undefined) void appendAudit(store, body, DEFAULT_ADDRESS).catch(() => undefined);
     },
   });
-  return { state: data.stateFor("test"), records: data.recordsFor("test"), record: data.recorderFor("test") };
+  return { state: data.createState("test"), records: data.createRecordReader("test"), record: data.createRecordWriter("test") };
 }
 
 /** @deprecated The provision context is now the whole {@link SessionContext}. */
@@ -190,7 +190,7 @@ export function testToolCall(options: TestToolCallOptions) {
     update: event => { events.push(event); },
   });
   const ctx: ToolRunContext = {
-    turnId: "t", toolCallId: id, signal: execution.signal, environment,
+    turnId: "t", toolCallId: id, invocationId: `t/1/${id}`, signal: execution.signal, environment,
     output: execution.output, runTask: execution.runTask,
     suspend: (): never => { throw new Error("Unexpected suspension"); },
     ...(background && { background }), ...(nested && { nested }),

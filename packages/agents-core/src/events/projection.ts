@@ -326,7 +326,7 @@ export class SessionProjection {
     }
     const address = record.address ?? DEFAULT_ADDRESS;
     const fresh = !this.agents.has(address);
-    const state = this.stateFor(address);
+    const state = this.getOrCreateAgentState(address);
     if (fresh) seedFrame(state, record.checkpoint?.["#frame"] as FrameCheckpoint | undefined);
     if (this.trackHistory) resetHistory(state, record);
     if (record.time !== undefined) state.lastEventAt = record.time;
@@ -385,11 +385,11 @@ export class SessionProjection {
    */
   apply(event: AgentEvent, time: number = Date.now()): void {
     if (event.type === "workflow.progress") {
-      const run = this.workflowFor(event.runId);
+      const run = this.getOrCreateWorkflow(event.runId);
       if (event.toolCallId !== undefined) run.toolCallId = event.toolCallId;
       this.foldWorkflow(run, event.progress, time);
     } else {
-      const state = this.stateFor(event.address);
+      const state = this.getOrCreateAgentState(event.address);
       state.lastEventAt = time;
       this.fold(state, event);
     }
@@ -465,7 +465,7 @@ export class SessionProjection {
     };
   }
 
-  private workflowFor(runId: string): WorkflowRunState {
+  private getOrCreateWorkflow(runId: string): WorkflowRunState {
     const existing = this.workflows.get(runId);
     if (existing !== undefined) return existing;
     const created: WorkflowRunState = { runId, live: true, phases: [], agents: new Map(), logs: [] };
@@ -473,7 +473,7 @@ export class SessionProjection {
     return created;
   }
 
-  private stateFor(address: string): AgentState {
+  private getOrCreateAgentState(address: string): AgentState {
     const existing = this.agents.get(address);
     if (existing !== undefined) return existing;
     const created: AgentState = { address, live: false, messages: [], origins: [], turns: 0, pendingSteers: [] };
@@ -488,7 +488,7 @@ export class SessionProjection {
   ): void {
     if (time !== undefined) run.lastEventAt = time;
     if (step.type === "started") {
-      // workflowFor() already established the run; name is currently presentation-only.
+      // getOrCreateWorkflow() already established the run; name is currently presentation-only.
     } else if (step.type === "phase") {
       if (!run.phases.some((phase) => phase.index === step.index)) {
         run.phases.push({ index: step.index, title: step.title, kind: step.kind });

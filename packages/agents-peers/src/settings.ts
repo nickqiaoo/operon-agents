@@ -12,7 +12,7 @@
  * product's decision: its packaging writes them into the manifest schema's `default`s.
  */
 import type { SessionConfig, SettingsSchema } from "operon-agents";
-import type { PeerOptions, TeammateSessionOptions } from "./network.ts";
+import type { PeerOptions, TeammateSessionOptions } from "./types.ts";
 import type { PeerBudget } from "./stats.ts";
 
 /** One teammate type as the user configures it. */
@@ -49,20 +49,20 @@ export const PEERS_SETTINGS_SCHEMA = {
     budget: {
       type: "object",
       title: "Budget",
-      description: "Fleet-wide spend ceilings. Reaching one pauses peer messaging and spawning; agents already running finish their work.",
+      description: "Per-team spend ceilings. Reaching one pauses peer messaging and spawning; agents already running finish their work.",
       "x-order": 2,
       properties: {
         maxWakes: {
           type: "integer",
           minimum: 0,
           title: "Max wakes",
-          description: "Deliveries that start a turn on an idle or parked teammate — each one is a model call nobody explicitly asked for. Empty = unlimited.",
+          description: "Send attempts to idle or parked teammates. Empty = unlimited.",
         },
         maxTotalCost: {
           type: "number",
           minimum: 0,
           title: "Max total cost",
-          description: "Cost spent by every teammate together (the lead and other conversations are not counted). Models without a known price (custom endpoints) count as zero, so this does not bound them. Empty = unlimited.",
+          description: "Combined cost of teammates and their subagents, excluding the lead. Models without a known price (custom endpoints) count as zero, so this does not bound them. Empty = unlimited.",
         },
       },
     },

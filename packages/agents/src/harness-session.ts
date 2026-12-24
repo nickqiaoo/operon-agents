@@ -1,24 +1,75 @@
 import type { DeepReadonly } from "./deep-freeze.ts";
-import { ExtensionCapability, type ExtensionDefinition, type ExtensionRuntime } from "./extensions/index.ts";
+import { ExtensionCapability } from "./extensions/index.ts";
+import type { ExtensionDefinition, ExtensionRuntime } from "./extensions/index.ts";
 import { closeDeadlines } from "./harness-test-hooks.ts";
 import { HarnessConfigError, SessionPolicyViolationError } from "./errors.ts";
 import type { HarnessEnvironmentChange, SessionBindingKey } from "./harness-options.ts";
 import type { SessionRunOverrides } from "./session-agents.ts";
 import { environmentInputOf } from "./session-setup.ts";
 import {
-  Agent, BackgroundManager, DEFAULT_ADDRESS, EnvironmentTableError, ListenerSink, Runner,
-  Session, SessionBusyError, SessionClosedError, SessionInterruptedError, SessionNotInterruptedError,
-  SessionProjection, SteerTargetNotFoundError, agentEventFromRecord, createExtensionCommandRegistry, emptyUsage,
-  invalidEnvironmentName, isAbortError, isGuardrailTripwireError, steerMessageFromRecord, type AgentEvent,
-  type AgentEventListener, type AgentInput, type ApprovalRequest, type ApprovalRequestOptions,
-  type ApprovalResponse, type ChatModel, type CommandRegistry, type CommandResult, type CompactionService,
-  type DirectoryEntry, type Environment, type GoalStore, type GuardrailTripwireError, type HookDef,
-  type InterruptAnswer, type PendingRunInterrupt, type PermissionMode, type PlanMode, type PluginManager,
-  type ProjectionListener, type ProjectionObservation, type QuestionRequest, type RunOptions,
-  type QuestionResult, type Responder, type RunHandle, type RunResult, type SessionConfig, type SessionSnapshot,
-  type SkillsService, type SnapshotOptions, type SteerMessage, type SteerOptions, type SteerOrigin,
-  type SteerReceipt, type ThinkingLevel, type TodoItem, type TodoStore,
-  type McpSessionService, type HookEngine,
+  Agent,
+  BackgroundManager,
+  DEFAULT_ADDRESS,
+  EnvironmentTableError,
+  ListenerSink,
+  Runner,
+  Session,
+  SessionBusyError,
+  SessionClosedError,
+  SessionInterruptedError,
+  SessionNotInterruptedError,
+  SessionProjection,
+  SteerTargetNotFoundError,
+  agentEventFromRecord,
+  createExtensionCommandRegistry,
+  emptyUsage,
+  invalidEnvironmentName,
+  isAbortError,
+  isGuardrailTripwireError,
+  steerMessageFromRecord,
+} from "operon-agents-core";
+import type {
+  AgentEvent,
+  AgentEventListener,
+  AgentInput,
+  ApprovalRequest,
+  ApprovalRequestOptions,
+  ApprovalResponse,
+  ChatModel,
+  CommandRegistry,
+  CommandResult,
+  CompactionService,
+  DirectoryEntry,
+  Environment,
+  GoalStore,
+  GuardrailTripwireError,
+  HookDef,
+  InterruptAnswer,
+  PendingRunInterrupt,
+  PermissionMode,
+  PlanMode,
+  PluginManager,
+  ProjectionListener,
+  ProjectionObservation,
+  QuestionRequest,
+  RunOptions,
+  QuestionResult,
+  Responder,
+  RunHandle,
+  RunResult,
+  SessionConfig,
+  SessionSnapshot,
+  SkillsService,
+  SnapshotOptions,
+  SteerMessage,
+  SteerOptions,
+  SteerOrigin,
+  SteerReceipt,
+  ThinkingLevel,
+  TodoItem,
+  TodoStore,
+  McpSessionService,
+  HookEngine,
 } from "operon-agents-core";
 
 export type ApprovalHandler = (
@@ -82,8 +133,8 @@ export class MutableResponder implements Responder {
 export class HarnessSession<TContext = unknown> {
   readonly id: string;
   readonly workDir: string;
-  /** The owner this session is partitioned under, when it has one. */
-  readonly ownerKey: string | undefined;
+  /** The user ID assigned to this session, if any. */
+  readonly userId: string | undefined;
   /** The configuration this session was assembled with: its own setup over the harness defaults.
    *  A snapshot of the open — `setModel` and the other setters do not rewrite it. */
   readonly config: DeepReadonly<SessionConfig>;
@@ -153,7 +204,7 @@ export class HarnessSession<TContext = unknown> {
     responder: MutableResponder;
     projection: SessionProjection;
     workDir: string;
-    ownerKey?: string;
+    userId?: string;
     config: SessionConfig;
     requires: readonly SessionBindingKey[];
     hasCallerBindings?: boolean;
@@ -166,7 +217,7 @@ export class HarnessSession<TContext = unknown> {
     this.id = args.core.id;
     this.projection = args.projection;
     this.workDir = args.workDir;
-    this.ownerKey = args.ownerKey;
+    this.userId = args.userId;
     this.config = args.config;
     this.requires = args.requires;
     this.hasCallerBindings = args.hasCallerBindings ?? false;
@@ -620,10 +671,14 @@ export class HarnessSession<TContext = unknown> {
     return this.core.steer.withdraw(steerId);
   }
 
-  /** Abort every run this session has accepted, the one in flight and any queued behind it, and
-   *  drop what the user queued for them. Cron fires and background results stay queued. */
-  cancel(): void {
-    this.core.steer.discardUserMessages("cancelled");
+  /**
+   * Abort every run this session has accepted, the one in flight and any queued behind it, and
+   * drop what the user queued for them. Cron fires, background results and other messages the user
+   * did not write stay queued, and start a run of their own. Name one in `discard`, by the
+   * `steerId` of its receipt, to drop it as well.
+   */
+  cancel(options: { readonly discard?: ReadonlySet<string> } = {}): void {
+    this.core.steer.discardInstructions("cancelled", options.discard);
     for (const controller of [...this.runs.keys()]) controller.abort();
   }
 

@@ -16,3 +16,4 @@ export * from "./work-mysql.ts";
 export type { MysqlPool, MysqlConnection, MysqlExecutor } from "./sql.ts";
 
 export type { ManagedTask, ManagedTaskSummary, ManagedTaskStore, ManagedTaskLimits } from "./tasks.ts";
+export type { SessionReport } from "./reports.ts";

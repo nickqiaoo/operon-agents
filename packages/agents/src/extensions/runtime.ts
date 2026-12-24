@@ -143,7 +143,7 @@ export class ExtensionRuntime {
   async open(services: ExtensionServices, ctx: SessionContext): Promise<void> {
     this.session = { ...ctx, ...services };
     if (!(await this.setupExtension(this.definition))) throw new Error(`extension "${this.id}" session() failed`);
-    for (const registered of [...this.handlersFor("session.start")]) {
+    for (const registered of [...this.getHandlers("session.start")]) {
       await this.invoke("session.start", registered, { ...this.sessionContext(this.id), reason: this.startReason });
     }
     if (this.startReason === "attach") await this.logChange("attached");
@@ -160,7 +160,7 @@ export class ExtensionRuntime {
   /** Fire `session.end` while the handlers are still registered, then unwind everything. */
   async close(reason: SessionEndReason = "close"): Promise<void> {
     if (this.session && this.live) {
-      for (const registered of [...this.handlersFor("session.end")]) {
+      for (const registered of [...this.getHandlers("session.end")]) {
         await this.invoke("session.end", registered, { ...this.sessionContext(this.id), reason });
       }
     }
@@ -212,7 +212,7 @@ export class ExtensionRuntime {
         if (this.host?.services?.has(name) !== true) throw new Error(`uses "${name}": no such service is registered`);
         services[name] = this.serviceHandle(definition.id, name);
       }
-      const setup = Promise.resolve(definition.session(this.apiFor(definition, registrations), { shared, params, services }));
+      const setup = Promise.resolve(definition.session(this.createApi(definition, registrations), { shared, params, services }));
       const teardown = await withTimeout(setup, definition.timeoutMs ?? DECISION_TIMEOUT_MS).catch((error) => {
         // Cooperative teardown for a setup that finishes after its deadline.
         void setup.then((late) => late?.()).catch(() => {});
@@ -315,7 +315,7 @@ export class ExtensionRuntime {
     origin: HookInput<S>,
     view: (ctx: HookInput<S>) => ExtensionEventMap[K],
   ): Promise<HookOutput<S> | undefined> {
-    const parts = this.handlersFor(event).map((registered) => ({
+    const parts = this.getHandlers(event).map((registered) => ({
       [slot]: (ctx: HookInput<S>) => this.invoke(event, registered, view(ctx)),
     }) as Partial<LoopHooks>);
     const hook = composeLoopHooks(parts)[slot] as ((ctx: HookInput<S>) => Promise<HookOutput<S> | undefined>) | undefined;
@@ -332,7 +332,7 @@ export class ExtensionRuntime {
 
   /** Not engine-driven: the compaction capability asks this through core's `CapabilityGates`. */
   compactionGate: CompactionGate = (origin) => composeCompactionGates(
-    this.handlersFor("compaction.before").map((registered): CompactionGate => async (ctx) => (await this.invoke("compaction.before", registered, {
+    this.getHandlers("compaction.before").map((registered): CompactionGate => async (ctx) => (await this.invoke("compaction.before", registered, {
       ...this.sessionContext(this.id),
       address: ctx.address,
       signal: ctx.signal,
@@ -349,19 +349,19 @@ export class ExtensionRuntime {
    * provider-tier extension is left byte-identical.
    */
   get providerHooks(): CapabilityProviderHooks | undefined {
-    const registered = PROVIDER_EVENTS.reduce((count, event) => count + this.handlersFor(event).length, 0);
+    const registered = PROVIDER_EVENTS.reduce((count, event) => count + this.getHandlers(event).length, 0);
     if (registered === 0) return undefined;
     const live = (): CapabilityProviderHooks => composeProviderHooks([
-      ...this.handlersFor("provider.headers").map((handler): CapabilityProviderHooks => ({
+      ...this.getHandlers("provider.headers").map((handler): CapabilityProviderHooks => ({
         headers: async (headers, ctx) => (await this.invoke("provider.headers", handler, { ...this.providerContext(ctx), headers }))?.headers,
       })),
-      ...this.handlersFor("provider.payload").map((handler): CapabilityProviderHooks => ({
+      ...this.getHandlers("provider.payload").map((handler): CapabilityProviderHooks => ({
         payload: async (payload, ctx) => {
           const result = await this.invoke("provider.payload", handler, { ...this.providerContext(ctx), payload });
           return result !== undefined && "payload" in result ? { payload: result.payload } : undefined;
         },
       })),
-      ...this.handlersFor("provider.response").map((handler): CapabilityProviderHooks => ({
+      ...this.getHandlers("provider.response").map((handler): CapabilityProviderHooks => ({
         response: async (response, ctx) => {
           await this.invoke("provider.response", handler, { ...this.providerContext(ctx), status: response.status, headers: response.headers });
         },
@@ -386,11 +386,11 @@ export class ExtensionRuntime {
   // Registration
   // ==========================================================================
 
-  private apiFor(definition: ExtensionDefinition, registrations: Array<() => void>): ExtensionAPI {
+  private createApi(definition: ExtensionDefinition, registrations: Array<() => void>): ExtensionAPI {
     const session = this.requireSession();
     return {
       sessionId: session.sessionId,
-      ownerKey: this.host?.ownerKey,
+      userId: this.host?.userId,
       canRunLocalTasks: session.canRunLocalTasks === true,
       on: (event, handler) => {
         if (!this.live) {
@@ -525,7 +525,7 @@ export class ExtensionRuntime {
         set: (key, value) => this.requireSession().state.set(key, value),
         delete: (key) => this.requireSession().state.delete(key),
       },
-      actions: this.actionsFor(definition.id),
+      actions: this.createActions(definition.id),
     };
   }
 
@@ -603,7 +603,7 @@ export class ExtensionRuntime {
     });
   }
 
-  private actionsFor(extensionId: string): ExtensionActions {
+  private createActions(extensionId: string): ExtensionActions {
     const runtime = this;
     return this.revocable(extensionId, {
       steer: (content, options) => runtime.enqueue(extensionId, content, "steering", options?.metadata),
@@ -750,13 +750,13 @@ export class ExtensionRuntime {
     const store = session.store;
     return {
       extensionId,
-      ownerKey: this.host?.ownerKey,
+      userId: this.host?.userId,
       sessionId: session.sessionId,
       signal: session.signal,
       environment: session.environment,
       store,
       state: session.state,
-      actions: this.actionsFor(extensionId),
+      actions: this.createActions(extensionId),
     };
   }
 
@@ -765,18 +765,18 @@ export class ExtensionRuntime {
     const store = session.store;
     return {
       extensionId,
-      ownerKey: this.host?.ownerKey,
+      userId: this.host?.userId,
       sessionId: session.sessionId,
       address: origin.address ?? "main",
       signal: origin.signal,
       environment: session.environment,
       store,
       state: session.state,
-      actions: this.actionsFor(extensionId),
+      actions: this.createActions(extensionId),
     };
   }
 
-  private handlersFor<K extends ExtensionEventName>(name: K): RegisteredHandler<K>[] {
+  private getHandlers<K extends ExtensionEventName>(name: K): RegisteredHandler<K>[] {
     return (this.handlers.get(name) ?? []) as unknown as RegisteredHandler<K>[];
   }
 

@@ -347,6 +347,7 @@ async function prepareCall(
     plan = await tool.resolve(args, {
       turnId: step.input.turnId,
       toolCallId: call.id,
+      invocationId: invocationIdOf(step, call),
       signal: step.input.signal,
       environment: callEnv?.environment ?? step.input.environment,
       ...(callEnv !== undefined ? { environmentName: callEnv.name } : {}),
@@ -523,6 +524,7 @@ async function runAndFinalize(
       return plan.run({
         turnId: step.input.turnId,
         toolCallId: call.id,
+        invocationId: invocationIdOf(step, call),
         signal: execution.signal,
         environment,
         ...(callEnv !== undefined ? { environmentName: callEnv.name } : {}),
@@ -736,6 +738,11 @@ function liveApproverOf(responder: QuestionResponder | undefined): Responder | u
   if (responder === undefined || !("requestApproval" in responder) || typeof responder.requestApproval !== "function") return undefined;
   const approver = responder as Responder;
   return (approver.isLiveApprover?.() ?? true) ? approver : undefined;
+}
+
+/** Call ids are unique within one assistant message, and each step runs the calls of one. */
+function invocationIdOf(step: ToolCallStepContext, call: ToolCall): string {
+  return `${step.input.turnId}/${step.stepNumber}/${call.id}`;
 }
 
 function planOf(p: PreparedCall | undefined): ToolPlan | undefined {

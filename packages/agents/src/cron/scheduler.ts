@@ -175,7 +175,7 @@ export function createCronScheduler(opts: CronSchedulerOptions): CronScheduler {
     parsedCache.clear();
   }
 
-  function nextFireFor(task: CronTask): number | null {
+  function computeNextFireTime(task: CronTask): number | null {
     try {
       const parsed = getParsed(task.cron);
       const seen = lastSeenAt.get(task.id);
@@ -187,7 +187,7 @@ export function createCronScheduler(opts: CronSchedulerOptions): CronScheduler {
       const baseFromMs = cursor !== undefined && cursor > task.createdAt ? cursor : task.createdAt;
       return computeJitteredNext(task, parsed, baseFromMs);
     } catch (error) {
-      debugLog(`getNextFireFor skipping task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+      debugLog(`computeNextFireTime skipping task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
       return null;
     }
   }
@@ -197,7 +197,7 @@ export function createCronScheduler(opts: CronSchedulerOptions): CronScheduler {
     if (tasks.length === 0) return null;
     let min: number | null = null;
     for (const task of tasks) {
-      const next = nextFireFor(task);
+      const next = computeNextFireTime(task);
       if (next === null) continue;
       if (min === null || next < min) min = next;
     }
@@ -207,7 +207,7 @@ export function createCronScheduler(opts: CronSchedulerOptions): CronScheduler {
   function getNextFireForTask(taskId: string): number | null {
     const task = source().find((t) => t.id === taskId);
     if (task === undefined) return null;
-    return nextFireFor(task);
+    return computeNextFireTime(task);
   }
 
   return { start, stop, tick, forget, getNextFireTime, getNextFireForTask };

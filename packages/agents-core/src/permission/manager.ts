@@ -75,7 +75,7 @@ export interface PermissionManagerOptions extends AuthorizeProviders {
  * Frame-scoped context for the `auto`-mode judge. The manager is a session-level
  * singleton (shared mode / rules / approval memory), but the transcript and tool registry
  * belong to ONE runtime frame — concurrent sub-agent frames each have their own. They are
- * therefore never stored on the manager: each frame binds its own via `authorizerFor`.
+ * therefore never stored on the manager: each frame binds its own via `createAuthorizer`.
  */
 export interface AuthorizeProviders {
   /** The frame's address, which its auto-mode blocks count under. Default: the root agent. */
@@ -155,7 +155,7 @@ export class PermissionManager {
    * the providers live only in the returned closure, so concurrent frames can't overwrite
    * each other's.
    */
-  authorizerFor(providers: AuthorizeProviders): (ctx: ResolvedToolExecutionHookContext) => Promise<AuthorizeToolExecutionResult | undefined> {
+  createAuthorizer(providers: AuthorizeProviders): (ctx: ResolvedToolExecutionHookContext) => Promise<AuthorizeToolExecutionResult | undefined> {
     const frame = { ...this.defaults, ...providers };
     return (ctx) => this.authorizeWith(ctx, frame);
   }

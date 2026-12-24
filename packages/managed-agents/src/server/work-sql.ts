@@ -1,11 +1,15 @@
 import type { ManagedEventResource } from "../protocol/types.ts";
-import { checkDelivery, type InboxEntry, type InboxQuery } from "./inbox.ts";
+import { checkDelivery } from "./inbox.ts";
+import type { InboxEntry, InboxQuery } from "./inbox.ts";
 import { CONTROL_EVENT_SQL, isExternalDelivery } from "./internal-events.ts";
+import type { ReportState } from "./reports.ts";
 import type { InputOutcome, SessionRefreshes } from "./work.ts";
-import { identifier, isUniqueViolation, decodeJson, type SqlRow } from "./sql.ts";
+import { identifier, isUniqueViolation, decodeJson } from "./sql.ts";
+import type { SqlRow } from "./sql.ts";
 import { SqlTasks } from "./tasks-sql.ts";
 import { ManagedConflictError } from "./errors.ts";
-import { workStatus, WorkLeaseLostError, type ExecutionState, type EventPage, type EventPageOptions, type SessionAdmission, type WorkLease } from "./work.ts";
+import { workStatus, WorkLeaseLostError } from "./work.ts";
+import type { ExecutionState, EventPage, EventPageOptions, SessionAdmission, WorkLease } from "./work.ts";
 
 export interface WorkOptions {
   readonly ownerId: string;
@@ -22,13 +26,14 @@ export abstract class SqlWork {
   readonly distributed = true;
   private taskStore?: SqlTasks;
   get tasks() {
-    return this.taskStore ??= new SqlTasks((sql, params) => this.read(sql, params), this.table, this.ownerId, this.now);
+    return this.taskStore ??= new SqlTasks((sql, params) => this.read(sql, params), this.table, this.ownerId, this.now, this.events);
   }
   protected readonly table: string;
   protected readonly events: string;
   protected readonly ownerId: string;
   protected readonly ttlMs: number;
   protected abstract readonly now: string;
+  protected abstract readonly messageMode: string;
   protected abstract readonly integerType: "BIGINT" | "UNSIGNED";
   protected abstract read(sql: string, params: unknown[]): Promise<SqlRow[]>;
   protected abstract renewLease(id: string, fence: number): Promise<boolean>;
@@ -39,6 +44,47 @@ export abstract class SqlWork {
     this.events = eventTable(this.table, options.eventsTable);
     this.ownerId = options.ownerId;
     this.ttlMs = options.ttlMs ?? 30_000;
+  }
+
+  async requestArchive(id: string) {
+    await this.read(`UPDATE ${this.table} SET execution_state = 'terminated', woken = TRUE,
+      retry_at = NULL, report_pending = NULL, report_due = NULL WHERE session_id = ?`, [id]);
+  }
+
+  async reportState(id: string) {
+    const [row] = await this.read(`SELECT report_state FROM ${this.table} WHERE session_id = ?`, [id]);
+    return row?.report_state == null ? undefined : decodeJson<ReportState>(row.report_state);
+  }
+
+  async reportRecords(id: string, through: string) {
+    // A stopped input can be accepted before the last report and consumed afterwards.
+    const rows = await this.read(`SELECT sequence, event_id, event_type, payload, processed_at, processed_after, input_disposition
+      FROM ${this.events} WHERE session_id = ? AND (sequence > ? OR processed_after >= ? OR (is_input AND processed_at IS NULL))
+        AND event_type IN ('user.message','user.interrupt','agent.message','session.status_idle')
+      ORDER BY sequence`, [id, through, through]);
+    return rows.map(row => ({ sequence: String(row.sequence), event: resource(row),
+      processedAfter: row.processed_after == null ? undefined : String(row.processed_after) }));
+  }
+
+  async saveReport(id: string, fence: number, state: ReportState) {
+    const fields = "report_state = ?, report_pending = ?, report_due = 0";
+    await this.read(`UPDATE ${this.table} SET ${fields}
+      WHERE session_id = ? AND lease_owner = ? AND fence = ? AND lease_until > ${this.now}
+        AND execution_state <> 'terminated' AND report_pending IS NULL`,
+    [JSON.stringify(state), state.latest!.id, id, this.ownerId, fence]);
+    return (await this.reportState(id))?.latest?.id === state.latest!.id;
+  }
+
+  async pendingReports() {
+    const rows = await this.read(`SELECT report_state FROM ${this.table}
+      WHERE report_due <= ${this.now} ORDER BY report_due LIMIT 32`, []);
+    return rows.map(row => decodeJson<ReportState>(row.report_state));
+  }
+
+  async finishReport(id: string, reportId: string, deferUntil?: number) {
+    await this.read(`UPDATE ${this.table} SET report_pending = ?, report_due = ?
+      WHERE session_id = ? AND report_pending = ?`,
+    [deferUntil === undefined ? null : reportId, deferUntil ?? null, id, reportId]);
   }
 
   protected abstract appendInputs(id: string, entries: readonly InboxEntry[], admission?: SessionAdmission): Promise<void>;
@@ -66,10 +112,23 @@ export abstract class SqlWork {
     const args: unknown[] = [id];
     const control = query?.kind === "control";
     const latest = query?.kind === "interrupt";
-    const filter = latest ? "AND event_type = 'user.interrupt'" : control ? `AND ${CONTROL_EVENT_SQL}` : "";
+    let filter = latest ? "AND event_type = 'user.interrupt'" : control ? `AND ${CONTROL_EVENT_SQL}` : "";
+    if (query?.kind === "ready" || query?.kind === "steer") {
+      // A later message unlocks silent reports even if a steer is consumed first. A polling
+      // resident or a refresh cannot accidentally turn it into a model call.
+      filter = `AND (${CONTROL_EVENT_SQL} OR event_type = 'external.wake' OR
+        NOT (SELECT stopped FROM ${this.table} WHERE session_id = ?))
+        AND (LEFT(event_id, 7) <> 'silent_' OR EXISTS (
+          SELECT 1 FROM ${this.events} newer WHERE newer.session_id = ? AND newer.is_input
+            AND newer.sequence > e.sequence
+            AND newer.event_type IN ('user.message','external.message')
+            AND LEFT(newer.event_id, 7) <> 'silent_' AND LEFT(newer.event_id, 4) <> 'ask_'))`;
+      args.push(id, id);
+      if (query.kind === "steer") filter += ` AND COALESCE(${this.messageMode}, 'steer') <> 'follow_up'`;
+    }
     if (query?.after) args.push(query.after);
     if (query) args.push(query.limit);
-    const rows = await this.read(`SELECT sequence, event_id, event_type, payload, accepted_at, input_disposition FROM ${this.events}
+    const rows = await this.read(`SELECT sequence, event_id, event_type, payload, accepted_at, input_disposition FROM ${this.events} e
       WHERE session_id = ? AND is_input AND processed_at IS NULL ${filter} ${query?.after ? "AND sequence > ?" : ""}
       ORDER BY sequence ${latest ? "DESC" : "ASC"} ${query ? "LIMIT ?" : ""}`, args);
     return rows.map(row => ({ event: resource(row) as InboxEntry["event"], acceptedAt: Number(row.accepted_at),
@@ -158,14 +217,16 @@ export abstract class SqlWork {
     };
     return {
       sessionId, fence, signal, assertCurrent,
-      state: row.execution_state as ExecutionState,
+      report: row.report_state == null ? undefined : decodeJson<ReportState>(row.report_state),
+      pendingReport: row.report_pending != null,
+      state: row.execution_state as ExecutionState, stopped: !!row.stopped,
       cursor: row.projection_cursor == null ? undefined : String(row.projection_cursor),
       failures: Number(row.failures ?? 0), abandoned: !!row.abandoned,
       retry: row.execution_state === "retry_wait",
       terminate: async () => {
         assertCurrent();
         if (row.execution_state === "terminated") return;
-        const closed = await this.changeLease(sessionId, fence, "execution_state = 'terminated', refresh_at = NULL, refresh_origin = NULL",
+        const closed = await this.changeLease(sessionId, fence, "execution_state = 'terminated', report_pending = NULL, report_due = NULL, refresh_at = NULL, refresh_origin = NULL",
           `AND execution_state IN ('idle','failed','waiting_input') AND NOT EXISTS
            (SELECT 1 FROM ${this.events} e WHERE e.session_id = ${this.table}.session_id AND e.is_input AND e.processed_at IS NULL)`);
         if (!closed) throw new ManagedConflictError("Session still executing");

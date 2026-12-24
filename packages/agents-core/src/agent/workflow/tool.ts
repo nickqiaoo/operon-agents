@@ -396,7 +396,8 @@ export function buildWorkflowTool<TContext>(
             if (!spawner.available.some(a => a.name === type)) return errResult("Unknown agent type " + type);
             const ticket = await executor.submit({
               parent: spawner.parentName!, type, prompt: step.prompt, description: step.label,
-              toolCallId: ctx.toolCallId, runId: parent.run.runId + "/" + step.journalKey, background: false,
+              toolCallId: ctx.toolCallId, invocationId: ctx.invocationId,
+              runId: parent.run.runId + "/" + step.journalKey, background: false,
             });
             await journal.recordStarted(step.journalKey, ticket.agentId, { index: step.index, label: step.label });
             return ctx.suspend({ kind: SUBAGENT_WAIT, display: { taskId: ticket.taskId } }, {

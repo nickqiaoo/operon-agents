@@ -7,6 +7,166 @@ version and are released together, so this file covers all of them.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.1.0-alpha.51] — 2026-12-24
+
+### Added
+
+- Managed `user.message` and `external.message` accept `mode`. The default `steer` reaches
+  a busy agent between steps. `follow_up` waits in the inbox for the next turn. An idle
+  worker takes up to 64 messages together. Omitting `mode` preserves the idempotency digest.
+- A trusted host can create a thread with `create(request, { reportTo, operationId })`,
+  send work with `delegate`, read `latestReport` and archive with `discardPending: true`.
+  Reports return through the Managed inbox. The HTTP API cannot set the report target
+  or the delegation origin.
+- `AgentSend` forwards instructions to a running child. `BackgroundList` shows recent work
+  even after compaction. Managed task summaries include titles, results and `waiting_user`.
+  Time spent waiting for people no longer counts toward a child's timeout. Hosts can
+  call `stopTask` to stop one background child.
+- Peers supports local files and a Managed runtime with PostgreSQL teams and direct
+  inbox delivery through `operon-agents-peers/managed`. Hosts can form teams of existing
+  sessions without a leader. Agents see the sender, message ID and reply label.
+- Three web examples use scripted models and PostgreSQL or embedded PGlite.
+  [Assistant](examples/assistant) shows background agents and approvals during a chat.
+  [Project](examples/project) coordinates independent threads and summarizes their reports.
+  [MCP Gateway](examples/mcp-gateway) connects two simulated mailboxes with per-session
+  credentials, a server-side OAuth vault and approval before sending mail.
+
+### Changed
+
+- On HTTP 401 the built-in MCP HTTP transport calls the credential provider's optional
+  `invalidate`, requests fresh credentials and retries the request once in the same MCP
+  session. Concurrent requests share a refresh, including during tool calls and task polls.
+  The replacement must keep the same `principal`. Custom transports handle their own retries.
+
+### Breaking changes and upgrade steps
+
+Upgrade the seven packages together. There are no compatibility aliases or automatic
+data migrations.
+
+1. Pause new sends, resolve outstanding retries and drain workers and local peer mail.
+   Stop workers and back up the stores.
+2. Apply the identity changes below for each store you use. Keep ID values unchanged.
+   For Managed SQL stores, also follow [Storage](packages/managed-agents/README.md#storage)
+   to add missing columns and indexes, update the pending delivery index and initialize
+   the published position for drained sessions.
+3. Update hosts, extensions, custom stores and clients as described below. Deploy the
+   upgraded workers before enabling clients that send `mode`. Older workers would
+   deliver follow-ups as steer messages.
+
+#### User identity and API names
+
+Bind authenticated requests with `service.asUser(userId)`. The host supplies a stable,
+opaque ID. The framework only compares IDs for equality. Use a team ID for team isolation.
+A scoped caller cannot access records with a missing user ID. Unscoped repository access
+remains a trusted host operation. Lease fields such as `ownerId` and `lease_owner` keep
+their names.
+
+| Previous | Replacement |
+| --- | --- |
+| `harness.sessions.for(id)`, `SessionService.for(id)` | `harness.sessions.asUser(userId)`, `service.asUser(userId)` |
+| `ownerKey`, including the HTTP `authorize` result and session metadata | `userId` |
+| `sourceOwnerKey`, `requireOwnerKey`, `SessionOwnerFilter`, `perOwner` | `sourceUserId`, `requireUserId`, `SessionUserFilter`, `perUser` |
+| `McpCredentialProvider.credentialsFor` | `getCredentials` |
+| `SessionContext.inboxFor`, `Session.inboxFor`, `SessionContext.dataFor` | `getInbox`, `getInbox`, `getCapabilityData` |
+| `PermissionManager.authorizerFor`, `EnvironmentTable.subagentAccessFor`, `ConfigStore.pathFor` | `createAuthorizer`, `getSubagentAccess`, `getPath` |
+| `SteerBus.discardUserMessages` | `discardInstructions` |
+
+#### Hosts and extensions
+
+- When constructing `ToolContextBase` or `SubagentRequest` by hand, supply the required
+  `invocationId`. Use this ID to key work started by a tool call. It survives waits and
+  distinguishes calls even when a provider reuses a call ID.
+- A parent's instructions to a child now have origin `delegation`. Input guardrails
+  still check them. They do not grant user consent. Local `HarnessSession.cancel()`
+  drops queued user and delegated instructions. Pass `cancel({ discard })` with receipt
+  `steerId` values to drop other queued messages too.
+- Managed `user.interrupt` persists across worker changes. It discards unread user
+  messages and ordinary external events. Pending delegations, peer messages, thread
+  reports and background results wait for new input. Child questions, approvals and
+  replies still pass through without waking the main agent.
+- Custom Managed work stores must implement filtered reads, persistent stops, processed
+  input lookup, archival and report delivery. Task stores need clock updates, task
+  summaries and pending-result checks. Custom subagent executors can implement `send`
+  to support `AgentSend`.
+- In [Peers](packages/agents-peers/README.md), replace `repo` and visibility policies with
+  `runtime: localRuntime()` and `store: fileStore(existingDirectory)`. Reuse the directory
+  to keep rosters. Run `reconcile()` at startup. It discards legacy mailbox entries.
+  Replace `params.peers.member` with host calls to `createTeam` and `addMember`. Add only
+  idle sessions. Replace tool argument `interrupt` with `mode` (default `follow_up`).
+  Read `stats(teamId)` per team. Usage includes members' subagents and failed sends
+  count toward the limit. Locally, queued mail can start a turn after cancellation
+  and a crash can cause duplicate delivery.
+
+#### Identity changes in SQL stores
+
+Apply only the statements for tables you use. Substitute your configured table,
+constraint and index names if they differ from the previous defaults.
+
+#### PostgreSQL and PGlite
+
+```sql
+-- Core
+ALTER TABLE session_meta RENAME COLUMN owner_key TO user_id;
+ALTER INDEX session_meta_owner RENAME TO session_meta_user;
+UPDATE session_state
+SET value = (value - 'ownerKey') || jsonb_build_object('userId', value->'ownerKey')
+WHERE value ? 'ownerKey'
+  AND (key = 'meta' OR (key LIKE 'bg:task:%' AND value->>'kind' = 'mcp'));
+
+-- Managed
+ALTER TABLE managed_sessions RENAME COLUMN owner_key TO user_id;
+ALTER INDEX managed_sessions_owner_list RENAME TO managed_sessions_user_list;
+ALTER TABLE managed_tasks RENAME COLUMN owner_key TO user_id;
+ALTER TABLE managed_tasks RENAME COLUMN owner_slot TO user_slot;
+ALTER TABLE managed_tasks RENAME CONSTRAINT managed_tasks_owner_key_owner_slot_key
+  TO managed_tasks_user_id_user_slot_key;
+```
+
+Renaming a unique constraint also renames its index. Other indexes follow column renames
+automatically. PostgreSQL 18 and some PGlite versions can also name `NOT NULL` constraints.
+If present, use `ALTER TABLE ... RENAME CONSTRAINT` to update the old column name in those
+labels.
+
+#### MySQL 8
+
+```sql
+ALTER TABLE managed_sessions
+  RENAME COLUMN owner_key TO user_id,
+  RENAME INDEX idx_owner_list TO idx_user_list;
+ALTER TABLE managed_tasks
+  RENAME COLUMN owner_key TO user_id,
+  RENAME COLUMN owner_slot TO user_slot,
+  RENAME INDEX owner_key TO user_id;
+```
+
+#### Redis and disk
+
+- In Redis, rename the hash field `owner_key` to `user_id` in each
+  `<prefix>:s:<id>:meta`. Move each index set from `<prefix>:ok:<hash>` to
+  `<prefix>:user:<hash>`, retaining the hash and members. Rename the top-level
+  `ownerKey` to `userId` in the JSON values for `meta` and MCP `bg:task:<taskId>`
+  in each `<prefix>:s:<id>:state` hash.
+- On disk, make the same JSON change in the corresponding entries in `state.json`,
+  in each `entry` in `session_catalog.jsonl` and in each Managed session metadata
+  file `<sessionId>.json`. Leave application data and capability names alone.
+  Until migrated, old records are invisible through user-scoped views and saved MCP
+  tasks may fail to resume. SQL stores with the old columns will fail queries.
+
+### Fixed
+
+- Managed sessions release their worker slot while waiting for a foreground child or
+  user answer, even with queued messages. On single-tenant workers a running local
+  background command no longer prevents a foreground child from starting.
+- Reused provider tool call IDs no longer cause distinct subagent calls to share a task
+  or leave a foreground call waiting indefinitely.
+- Compaction retains the full delegated request. A parent's instructions can no
+  longer be mistaken for user approval.
+- Interrupting a turn preserves unread background results and child questions and
+  replies, including when input guardrails are running. A discarded external message
+  can no longer start a turn and cause the stop to fail with `SessionBusyError`.
+
 ## [0.1.0-alpha.50] — 2026-12-24
 
 ### Changed

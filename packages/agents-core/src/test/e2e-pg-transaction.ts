@@ -33,7 +33,7 @@ function fakePool(options: { readonly withConnect: boolean; readonly failOn?: st
     if (options.failOn !== undefined && sql.includes(options.failOn)) return Promise.reject(new Error("boom"));
     if (/returning id|^with /i.test(sql)) return Promise.resolve({ rows: options.conflict === true ? [] : [{ id: "s1" }] });
     if (/^\s*select m\.id/i.test(text)) {
-      return Promise.resolve({ rows: [{ id: "src", work_dir: "/w", owner_key: null, title: "t", durable_state: "idle" }] });
+      return Promise.resolve({ rows: [{ id: "src", work_dir: "/w", user_id: null, title: "t", durable_state: "idle" }] });
     }
     return Promise.resolve({ rows: [] });
   };

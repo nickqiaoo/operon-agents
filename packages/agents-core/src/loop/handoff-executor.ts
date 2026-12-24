@@ -9,7 +9,7 @@ import type { Agent } from "../agent/agent.ts";
 import type { Handoff } from "../agent/handoff.ts";
 import { toFunctionToolName } from "../agent/handoff.ts";
 import { runInputGuardrails } from "../agent/guardrail.ts";
-import { emitRunEvent, historyChangeEmitter, runCtxFor } from "../agent/run-support.ts";
+import { emitRunEvent, historyChangeEmitter, createRunContext } from "../agent/run-support.ts";
 import type { RunState } from "../agent/runner.ts";
 
 /**
@@ -34,8 +34,8 @@ export async function performHandoff<TContext>(
   }
   // The tool framework already validated these args against the handoff's schema
   // (`inputType`, or the default `{ reason }`), so hand them to onHandoff as-is.
-  // runCtxFor is called before the address repoint below, so onHandoff sees the source address.
-  if (edge.onHandoff) await edge.onHandoff(runCtxFor(state), handoff.args);
+  // createRunContext is called before the address repoint below, so onHandoff sees the source address.
+  if (edge.onHandoff) await edge.onHandoff(createRunContext(state), handoff.args);
   const filtered = edge.inputFilter ? edge.inputFilter({ history: messages }) : { history: messages };
   const handoffId = newInterruptionId("handoff");
   const fromAddress = state.address;
@@ -92,7 +92,7 @@ export async function performHandoff<TContext>(
   await runInputGuardrails(edge.target.guardrails.input ?? [], {
     agent: edge.target,
     input: targetContext.messages,
-    context: runCtxFor(state),
+    context: createRunContext(state),
   });
   emitRunEvent(state, { type: "agent.started", agent: edge.target.name, ...(state.parentToolCallId ? { parentToolCallId: state.parentToolCallId } : {}) });
   return { agent: edge.target, context: targetContext };

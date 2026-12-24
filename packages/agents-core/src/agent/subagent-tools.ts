@@ -1,23 +1,19 @@
 /**
  * The subagent-spawning tools. All three (`agent_<name>`, the unified `Agent`, and `Workflow`)
- * share the same seam: the `SubagentSpawner` (resolve/derive/run/ctxFor) + the parent `RunState`.
+ * share the same seam: the `SubagentSpawner` (resolve/derive/run/createRunContext) + the parent `RunState`.
  *
  * They run a sub-agent by forking a child frame (`spawner.derive`) and calling `spawner.run`
  * (which starts an `AgentRun`). Only TYPES are imported from `./runner.ts`, so there is no value-level
  * import cycle (mirrors `workflow/tool.ts`).
  */
-import { SUBAGENT_WAIT, type SubagentRequest, type SubagentCompletion, type SubagentExecutor } from "./subagent-executor.ts";
+import { SUBAGENT_WAIT } from "./subagent-executor.ts";
+import type { SubagentRequest, SubagentCompletion, SubagentExecutor } from "./subagent-executor.ts";
 import { z } from "zod";
 import type { AssistantMessage, Message, Usage } from "../protocol/index.ts";
 import { ConversationContext } from "../conversation/context.ts";
 import { historyChangeEmitter } from "./run-support.ts";
-import {
-  ToolInterruptionSignal,
-  findAnchoredAssistant,
-  getInterruptionState,
-  type InterruptionExecution,
-  type InterruptionFrame,
-} from "../conversation/interruption.ts";
+import { ToolInterruptionSignal, findAnchoredAssistant, getInterruptionState } from "../conversation/interruption.ts";
+import type { InterruptionExecution, InterruptionFrame } from "../conversation/interruption.ts";
 import { defineTool } from "../tool/define.ts";
 import { ToolAccesses } from "../tool/access.ts";
 import type { Tool, ToolResult, ToolRunContext } from "../tool/types.ts";
@@ -27,17 +23,10 @@ import { AgentBackgroundTask } from "../capabilities/background/agent-task.ts";
 import type { Agent } from "./agent.ts";
 import { isGuardrailTripwireError, runInputGuardrails } from "./guardrail.ts";
 import { toFunctionToolName } from "./handoff.ts";
-import {
-  SUBAGENT_META,
-  type AgentSpawnDetails,
-  type SubagentMeta,
-  type SubagentStatus,
-  invalidAgentName,
-  newAgentId,
-  readSubagentMeta,
-} from "./subagent.ts";
+import { SUBAGENT_META, invalidAgentName, newAgentId, readSubagentMeta } from "./subagent.ts";
+import type { AgentSpawnDetails, SubagentMeta, SubagentStatus } from "./subagent.ts";
 import type { RunResult, RunState, RunStatus, SubagentSpawner } from "./runner.ts";
-import { spawnLimiterFor } from "./concurrency.ts";
+import { getSpawnLimiter } from "./concurrency.ts";
 
 /**
  * The `agent_<name>` tool for a STATIC sub-agent on the active agent's graph. A thin
@@ -89,6 +78,7 @@ export function buildSubagentTool<TContext>(
               type: sub.name,
               background: false,
               parentAddress: parent.address,
+              parentAgent: spawner.parentName,
               parentToolCallId: ctx.toolCallId,
             } satisfies SubagentMeta,
           });
@@ -293,6 +283,7 @@ export function buildAgentTool<TContext>(
                   description: args.description,
                   background,
                   parentAddress: parent.address,
+                  parentAgent: spawner.parentName,
                   parentToolCallId: ctx.toolCallId,
                   ...(placement !== undefined ? { environment: placement.homeEnvironment } : {}),
                 } satisfies SubagentMeta,
@@ -384,6 +375,43 @@ export function buildAgentTool<TContext>(
         },
       };
     },
+  });
+}
+
+/** Only an immediate child can be addressed, never an arbitrary conversation path. */
+export function buildAgentSendTool<TContext>(parentName: string, parent: RunState<TContext>): Tool {
+  return defineTool({
+    name: "AgentSend",
+    description: "Add instructions to your running subagent by agent_id. Use steer for the next step or follow_up after its current turn. Use Agent(resume=...) after it finishes.",
+    parameters: z.object({
+      to: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+      message: z.string().min(1),
+      mode: z.enum(["steer", "follow_up"]).default("steer"),
+    }),
+    resolve: ({ to, message, mode }) => ({
+      approvalRule: "AgentSend",
+      accesses: ToolAccesses.none(),
+      controlFlow: true,
+      display: { title: "Message " + to, detail: message },
+      run: async ({ invocationId }) => {
+        const { subagentExecutor, store, session } = parent.run;
+        let accepted = false;
+        if (subagentExecutor) {
+          accepted = await subagentExecutor.send?.(parentName, to, message, mode, invocationId) ?? false;
+        } else if (store) {
+          const address = joinAddress(parent.address, to);
+          const meta = await readSubagentMeta(store, address);
+          if (meta?.parentAddress === parent.address && meta.parentAgent === parentName) {
+            const receipt = session.steerTo(address, message, { kind: "delegation", channel: mode === "steer" ? "steering" : mode });
+            if (receipt) {
+              await receipt.journaled;
+              accepted = true;
+            }
+          }
+        }
+        return accepted ? { content: [{ type: "text", text: "Sent to " + to }] } : errResult("No running subagent named " + to + " here.");
+      },
+    }),
   });
 }
 
@@ -516,20 +544,19 @@ async function runChild<TContext>(
     let context: ConversationContext;
     if (opts.continues === true) {
       context = await parent.run.session.openFrameContext(opts.address);
-      context.appendMessage(prompt);
     } else {
       context = new ConversationContext({
         store: state.run.store,
         address: state.address,
         ...(state.run.store === undefined ? { onHistoryChange: historyChangeEmitter(state.run.events, state.run.sessionId) } : {}),
       });
-      context.seed([prompt]);
     }
+    context.appendMessage(prompt, { kind: "delegation" });
     return runChildFrame(spawner, sub, context, state);
   };
   // Root-frame fan-out queues behind a session-wide limiter; a nested spawn does not (holding a
-  // permit while waiting for a child that needs one is a deadlock). See `spawnLimiterFor`.
-  const limiter = spawnLimiterFor(parent, parent.run.maxConcurrentSubagents);
+  // permit while waiting for a child that needs one is a deadlock). See `getSpawnLimiter`.
+  const limiter = getSpawnLimiter(parent, parent.run.maxConcurrentSubagents);
   return limiter === undefined ? run() : limiter.run(run);
 }
 
@@ -594,7 +621,7 @@ interface ChildPlacement {
 
 /** The placement on `name`, with that environment's subagent access applied. */
 function placementOn<TContext>(parent: RunState<TContext>, name: string, environment: Environment): ChildPlacement {
-  const homeOnly = parent.run.environments?.subagentAccessFor(name) === "home-only";
+  const homeOnly = parent.run.environments?.getSubagentAccess(name) === "home-only";
   return { homeEnvironment: name, environment, ...(homeOnly ? { reachableEnvironments: [name] } : {}) };
 }
 
@@ -647,7 +674,7 @@ export async function guardSubagentInput<TContext>(
     await runInputGuardrails(agent.guardrails.input ?? [], {
       agent,
       input,
-      context: spawner.ctxFor(state),
+      context: spawner.createRunContext(state),
     });
   } catch (error) {
     if (!isGuardrailTripwireError(error)) throw error;
@@ -764,7 +791,7 @@ function spawnResult(
 
 async function dispatchChild<T>(
   parent: RunState<T>, executor: SubagentExecutor, ctx: ToolRunContext,
-  request: Omit<SubagentRequest, "runId" | "toolCallId">, direct: boolean,
+  request: Omit<SubagentRequest, "runId" | "toolCallId" | "invocationId">, direct: boolean,
 ): Promise<ToolResult> {
   // A nested call cannot park its parent. Reject before enqueuing a child with no waiter.
   if (ctx.nested && !request.background) return errResult("Call scheduled foreground agents directly.");
@@ -779,7 +806,8 @@ async function dispatchChild<T>(
       ...(status === "completed" ? {} : { isError: true }),
     };
   }
-  const ticket = await executor.submit({ ...request, runId: parent.run.runId, toolCallId: ctx.toolCallId });
+  const { toolCallId, invocationId } = ctx;
+  const ticket = await executor.submit({ ...request, runId: parent.run.runId, toolCallId, invocationId });
   if (!request.background) return ctx.suspend({ kind: SUBAGENT_WAIT, display: { taskId: ticket.taskId } }, ticket.taskId);
   return {
     content: [{ type: "text", text: [

@@ -55,7 +55,7 @@ const perSession = new WeakMap<object, Semaphore>();
  * is what actually matters (one assistant message asking for twenty subagents); the nested case
  * is already bounded by `maxRecursionDepth`.
  */
-export function spawnLimiterFor<TContext>(state: RunState<TContext>, limit: number | undefined): Semaphore | undefined {
+export function getSpawnLimiter<TContext>(state: RunState<TContext>, limit: number | undefined): Semaphore | undefined {
   if (state.parentFrameId !== undefined) return undefined;
   const max = limit ?? defaultSpawnConcurrency();
   if (max <= 0) return undefined;

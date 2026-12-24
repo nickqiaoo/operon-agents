@@ -11,7 +11,7 @@ import { MemorySessionWork } from "../src/server/work-memory.ts";
 import type { RestingState } from "../src/server/work.ts";
 import { MemoryManagedSessionStore } from "../src/server/metadata.ts";
 import { ManagedConflictError } from "../src/server/errors.ts";
-import { executorFor } from "../src/server/tasks.ts";
+import { createTaskExecutor } from "../src/server/tasks.ts";
 import { INBOX_LIMIT } from "../src/server/inbox.ts";
 
 function gate() {
@@ -33,7 +33,7 @@ async function fixture(ttlMs = 2000) {
   const repo = new MemorySessionRepository();
   const work = new MemorySessionWork({ ttlMs });
   const metadataStore = new MemoryManagedSessionStore();
-  const service = new SessionService({ work, metadataStore }).for("alice");
+  const service = new SessionService({ work, metadataStore }).asUser("alice");
   const { id } = await service.create({ agent: "default", environment_id: "default" });
   const errors: unknown[] = [];
   const makeHarness = () => createServerHarness({ ...faux.harnessModel(), infrastructure: () => ({ sessionRepository: repo }) });
@@ -166,20 +166,20 @@ async function transferOnToolEvent(
 async function repairIsolation() {
   const f = await fixture(10_000);
   const { work } = f;
-  const bob = new SessionService({ work, metadataStore: f.metadataStore }).for("bob");
+  const bob = new SessionService({ work, metadataStore: f.metadataStore }).asUser("bob");
   const other = await bob.create({ agent: "default", environment_id: "default" });
   const a = (await work.acquire(f.id))!;
   const b = (await work.acquire(other.id))!;
-  const aliceTasks = executorFor(work, a, "alice", undefined, {});
-  const bobTasks = executorFor(work, b, "bob", undefined, {});
+  const aliceTasks = createTaskExecutor(work, a, "alice", undefined, {});
+  const bobTasks = createTaskExecutor(work, b, "bob", undefined, {});
   assert(aliceTasks && bobTasks);
-  const req = { runId: "r", parent: "main", type: "review", prompt: "check", background: true };
+  const req = { runId: "r", parent: "main", type: "review", toolCallId: "call_1", prompt: "check", background: true };
   const append = work.append.bind(work);
   work.append = async () => { throw new Error("initial disconnect"); };
   for (let i = 0; i < 32; i++) {
-    await assert.rejects(aliceTasks.submit({ ...req, toolCallId: String(i) }), /initial disconnect/);
+    await assert.rejects(aliceTasks.submit({ ...req, invocationId: String(i) }), /initial disconnect/);
   }
-  await assert.rejects(bobTasks.submit({ ...req, toolCallId: "b" }), /initial disconnect/);
+  await assert.rejects(bobTasks.submit({ ...req, invocationId: "b" }), /initial disconnect/);
   await work.refreshes.schedule(f.id, Date.now() - 200, a.fence);
   await work.refreshes.schedule(other.id, Date.now() - 100, b.fence);
   await a.release();
@@ -309,7 +309,7 @@ async function volatileQueueRestart() {
   // Only the queue is lost. The session catalog and transcript survive the restart.
   const f = await fixture();
   const work = new MemorySessionWork();
-  const service = new SessionService({ work, metadataStore: f.metadataStore }).for("alice");
+  const service = new SessionService({ work, metadataStore: f.metadataStore }).asUser("alice");
   const before = await f.create();
   const after = await f.create({ work });
   let continued = false;
@@ -370,7 +370,7 @@ async function retainedDelete() {
     await f.service.delete(f.id);
     await assert.rejects(f.service.listEvents(f.id), /not found/);
     await assert.rejects(f.send(), /not found/);
-    const bob = new SessionService({ work: f.work, metadataStore: f.metadataStore }).for("bob");
+    const bob = new SessionService({ work: f.work, metadataStore: f.metadataStore }).asUser("bob");
     await assert.rejects(bob.delete(f.id), /not found/);
     assert((await f.metadataStore.get(f.id, { includeDeleted: true }))?.deletedAt);
     assert.equal(await f.repo.open(f.id), undefined);

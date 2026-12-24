@@ -1,8 +1,10 @@
 import type { HarnessSession, PendingRunInterrupt } from "operon-agents";
 import type { ManagedInputResource } from "../protocol/types.ts";
-import { INBOX_LIMIT, type InboxEntry } from "./inbox.ts";
+import { INBOX_LIMIT } from "./inbox.ts";
+import type { InboxEntry } from "./inbox.ts";
 import type { InputLedger } from "./input-ledger.ts";
-import { indexReplies, matchReply, type ReplyIndex } from "./replies.ts";
+import { indexReplies, matchReply } from "./replies.ts";
+import type { ReplyIndex } from "./replies.ts";
 import type { OutputChannel } from "./worker-lease.ts";
 import type { SessionWork, WorkLease } from "./work.ts";
 
@@ -50,16 +52,14 @@ export class InboxReader {
     const remaining = INBOX_LIMIT - this.ledger.inFlight.size;
     const limit = paused ? INBOX_LIMIT : Math.max(1, remaining);
     const after = state === "running" && remaining > 0 ? this.cursor : undefined;
-    const entries = await this.work.pending(id, { limit, after, kind: paused ? "control" : remaining <= 0 ? "interrupt" : undefined });
+    const entries = await this.work.pending(id, { limit, after, kind: paused ? "control" : remaining <= 0 ? "interrupt" : state === "running" ? "steer" : "ready" });
     let interrupt = entries.findLast(entry => entry.event.type === "user.interrupt");
     if (remaining > 0 && entries.length >= limit) {
       const [last] = await this.work.pending(id, { kind: "interrupt", limit: 1 });
       if (last?.event.type === "user.interrupt") interrupt = last;
     }
-    if (interrupt?.sequence && (paused || after || remaining <= 0 || entries.length >= limit)) {
-      return { entries: [await this.supersedeWith(interrupt, interrupt.sequence)] };
-    }
-    if (!paused || !entries.length || interrupt) return { entries };
+    if (interrupt) return { entries: [interrupt] };
+    if (!paused || !entries.length) return { entries };
     const waiting = indexReplies(await this.session.pendingInterruptions());
     return { entries: await this.collectReplies(entries, waiting), waiting };
   }
@@ -87,7 +87,7 @@ export class InboxReader {
       for (const entry of page) {
         const { event } = entry;
         if (this.ledger.has(event)) continue;
-        if (event.type === "user.interrupt" && entry.sequence) return [await this.supersedeWith(entry, entry.sequence)];
+        if (event.type === "user.interrupt" && entry.sequence) return [entry];
         const target = matchReply(waiting, event);
         if (!target) {
           other.push(entry);
@@ -107,19 +107,5 @@ export class InboxReader {
       page = await this.work.pending(this.session.id, { limit: INBOX_LIMIT, kind: "control", after });
     }
     return replies.size === waiting.size ? [...replies.values()] : [];
-  }
-
-  /** Stop the run now, and discard what was sent before the interrupt without reading it further. */
-  private async supersedeWith(interrupt: InboxEntry, sequence: string): Promise<InboxEntry> {
-    this.session.cancel();
-    let after: string | undefined;
-    for (;;) {
-      const batch: readonly InboxEntry[] = await this.work.pending(this.session.id, { limit: INBOX_LIMIT, after });
-      const older = batch.filter(e => e.sequence && BigInt(e.sequence) < BigInt(sequence));
-      const discard = older.filter(e => e.event.type !== "external.wake" && !this.ledger.has(e.event));
-      if (discard.length) await this.output.settle(discard.map(e => e.event), "discarded");
-      if (older.length < INBOX_LIMIT) return interrupt;
-      after = older.at(-1)!.sequence;
-    }
   }
 }

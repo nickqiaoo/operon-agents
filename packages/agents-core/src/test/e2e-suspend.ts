@@ -341,13 +341,13 @@ async function testSuspendMisuseAndBadState(environment: LocalEnvironment): Prom
   const result = await runner.run(agent, "go");
   faux.unregister();
 
-  const resultTextFor = (name: string): string =>
+  const getResultText = (name: string): string =>
     seen
       .flatMap((e) => (e.type === "tool.result" && e.toolName === name ? [JSON.stringify(e.result.content)] : []))
       .join("");
   check("misuse: unserializable state → error result, run completes", result.status === "completed");
-  check("misuse: error names the tool and the JSON contract", resultTextFor("bad_state").includes("JSON-serializable"));
-  check("misuse: suspend during resolve → descriptive error result", resultTextFor("suspend_in_resolve").includes("only available during tool execution"));
+  check("misuse: error names the tool and the JSON contract", getResultText("bad_state").includes("JSON-serializable"));
+  check("misuse: suspend during resolve → descriptive error result", getResultText("suspend_in_resolve").includes("only available during tool execution"));
 }
 
 async function testAskUserQuestionDurable(environment: LocalEnvironment): Promise<void> {

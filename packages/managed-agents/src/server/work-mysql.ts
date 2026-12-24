@@ -1,12 +1,16 @@
 import type { ManagedEventResource } from "../protocol/types.ts";
 import { tasksDDL } from "./tasks-sql.ts";
 import type { InboxEntry } from "./inbox.ts";
-import { isControl, isDisposable } from "./internal-events.ts";
+import { initialReport } from "./reports.ts";
+import { admissionEffect, isControl, isDisposable } from "./internal-events.ts";
 import type { InputOutcome } from "./work.ts";
-import { identifier, mysqlRows, type MysqlConnection, type MysqlExecutor, type MysqlPool } from "./sql.ts";
-import { eventTable, SqlWork, type WorkOptions } from "./work-sql.ts";
+import { identifier, mysqlRows } from "./sql.ts";
+import type { MysqlConnection, MysqlExecutor, MysqlPool } from "./sql.ts";
+import { eventTable, SqlWork } from "./work-sql.ts";
+import type { WorkOptions } from "./work-sql.ts";
 import { ManagedConflictError } from "./errors.ts";
-import { outputState, isStatusEvent, WorkLeaseLostError, type SessionAdmission, type SessionWork, type WorkLease } from "./work.ts";
+import { outputState, isStatusEvent, WorkLeaseLostError } from "./work.ts";
+import type { SessionAdmission, SessionWork, WorkLease } from "./work.ts";
 
 const NOW = "CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED)";
 export interface MysqlSessionWorkOptions extends WorkOptions { readonly pool: MysqlPool }
@@ -29,8 +33,13 @@ export function mysqlSessionWorkDDL(table = "managed_session_work", eventsTable?
       failures INT NOT NULL DEFAULT 0,
       retry_at BIGINT,
       refresh_at BIGINT,
+      report_state JSON,
+      report_pending VARCHAR(128),
+      report_due BIGINT,
+      stopped BOOLEAN NOT NULL DEFAULT FALSE,
       refresh_origin BIGINT,
       INDEX idx_refresh (refresh_at),
+      INDEX idx_reports (report_due),
       INDEX idx_wake (woken, lease_until, retry_at),
       INDEX idx_lease (lease_until)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -56,6 +65,7 @@ export function mysqlSessionWorkDDL(table = "managed_session_work", eventsTable?
 
 export class MysqlSessionWork extends SqlWork implements SessionWork {
   protected readonly now = NOW;
+  protected readonly messageMode = "payload->>'$.mode'";
   protected readonly integerType = "UNSIGNED";
   private readonly pool: MysqlPool;
   constructor(options: MysqlSessionWorkOptions) {
@@ -87,22 +97,37 @@ export class MysqlSessionWork extends SqlWork implements SessionWork {
 
   async wake(id: string) { await this.setWake(this.pool, id); }
 
-  async register(id: string) {
-    await this.pool.query(`INSERT INTO ${this.table} (session_id) VALUES (?) ON DUPLICATE KEY UPDATE session_id=session_id`, [id]);
+  async register(id: string, reportTo?: string) {
+    await this.pool.query(`INSERT INTO ${this.table} (session_id, report_state) VALUES (?, ?) ON DUPLICATE KEY UPDATE session_id=session_id`,
+      [id, reportTo ? JSON.stringify(initialReport(reportTo)) : null]);
   }
 
   protected async appendInputs(id: string, entries: readonly InboxEntry[], admission?: SessionAdmission) {
     await this.transaction(async db => {
-      const wake = `woken = IF(execution_state = 'terminated', woken, TRUE),
-          execution_state = IF(execution_state IN ('idle','failed')
-            OR (execution_state = 'waiting_input' AND ?), 'queued', execution_state)`;
-      if (admission) await db.query(`UPDATE ${this.table} SET ${wake} WHERE session_id = ?`, [isControl(entries), id]);
-      else await db.query(`INSERT INTO ${this.table} (session_id, woken, execution_state) VALUES (?, TRUE, 'queued')
-        ON DUPLICATE KEY UPDATE ${wake}`, [id, isControl(entries)]);
+      const effect = admissionEffect(entries);
+      const notify = effect.wake === "always" ? "TRUE" : effect.wake === "never" ? "FALSE" : "NOT stopped";
+      const wake = `woken = IF(execution_state = 'terminated', woken, woken OR ${notify}),
+          stopped = COALESCE(?, stopped),
+          execution_state = IF((${notify}) AND (execution_state IN ('idle','failed')
+            OR (execution_state = 'waiting_input' AND ?)), 'queued', execution_state)`;
+      if (admission) await db.query(`UPDATE ${this.table} SET ${wake} WHERE session_id = ?`, [effect.stopped ?? null, isControl(entries), id]);
+      else await db.query(`INSERT INTO ${this.table} (session_id, woken, execution_state, stopped) VALUES (?, TRUE, 'queued', ?)
+        ON DUPLICATE KEY UPDATE ${wake}`, [id, effect.stopped ?? false, effect.stopped ?? null, isControl(entries)]);
       const [row] = await mysqlRows(db, `SELECT execution_state FROM ${this.table} WHERE session_id = ?`, [id]);
       if (!row || row.execution_state === "terminated") {
         if (isDisposable(entries)) return;
         throw new ManagedConflictError("Session is archived");
+      }
+      const first = entries[0];
+      if (first?.capacity !== undefined) {
+        // The work row serializes this count with every append and settlement.
+        const [count] = await mysqlRows(db, `SELECT count(*) AS n FROM ${this.events} WHERE session_id = ?
+          AND is_input AND processed_at IS NULL AND event_type = 'external.message' AND payload->>'$.source' = 'peer'
+          AND event_id <> ?`, [id, first.event.id]);
+        if (Number(count?.n) + effect.peers > first.capacity) {
+          if (!(await mysqlRows(db, `SELECT 1 FROM ${this.events} WHERE session_id = ? AND event_id = ?`, [id, first.event.id])).length)
+            throw new ManagedConflictError("mailbox_full");
+        }
       }
       if (entries.length) await db.query(`INSERT INTO ${this.events}
         (session_id, event_id, event_type, is_input, payload, accepted_at, input_disposition, request_digest, request_size)
@@ -149,7 +174,7 @@ export class MysqlSessionWork extends SqlWork implements SessionWork {
         fresh.flatMap(({ id: eventId, type, processed_at: _, ...body }) => [id, eventId, type, JSON.stringify(body)]));
       const status = fresh.findLast(isStatusEvent);
       if (status || cursor !== undefined) await db.query(`UPDATE ${this.table}
-        SET execution_state = COALESCE(?, execution_state), projection_cursor = COALESCE(?, projection_cursor)
+        SET execution_state = IF(execution_state = 'terminated', execution_state, COALESCE(?, execution_state)), projection_cursor = COALESCE(?, projection_cursor)
         WHERE session_id = ?`, [status ? outputState(status) : null, cursor ?? null, id]);
     });
   }
@@ -165,10 +190,10 @@ export class MysqlSessionWork extends SqlWork implements SessionWork {
     const started = performance.now();
     return this.transaction(async db => {
       // Skip all dormant rows in the lease index, even with an empty queue.
-      const expired = await mysqlRows(db, `SELECT session_id, fence, failures, execution_state, projection_cursor FROM ${this.table}
+      const expired = await mysqlRows(db, `SELECT session_id, fence, failures, execution_state, projection_cursor, stopped, report_state, report_pending FROM ${this.table}
         WHERE lease_until IS NOT NULL AND lease_until <= ${NOW}
         ORDER BY lease_until LIMIT 1 FOR UPDATE SKIP LOCKED`);
-      const row = expired[0] ?? (await mysqlRows(db, `SELECT session_id, fence, failures, execution_state, projection_cursor FROM ${this.table}
+      const row = expired[0] ?? (await mysqlRows(db, `SELECT session_id, fence, failures, execution_state, projection_cursor, stopped, report_state, report_pending FROM ${this.table}
         WHERE woken = TRUE AND lease_until IS NULL AND (retry_at IS NULL OR retry_at <= ${NOW}) LIMIT 1 FOR UPDATE SKIP LOCKED`))[0];
       if (row) return this.take(db, String(row.session_id), { ...row, abandoned: expired.length > 0 }, started);
     });
@@ -178,7 +203,7 @@ export class MysqlSessionWork extends SqlWork implements SessionWork {
     const started = performance.now();
     return this.transaction(async db => {
       await db.query(`INSERT INTO ${this.table} (session_id) VALUES (?) ON DUPLICATE KEY UPDATE session_id = session_id`, [id]);
-      const [row] = await mysqlRows(db, `SELECT fence, failures, execution_state, projection_cursor, lease_owner IS NOT NULL AS abandoned FROM ${this.table}
+      const [row] = await mysqlRows(db, `SELECT fence, failures, execution_state, projection_cursor, stopped, report_state, report_pending, lease_owner IS NOT NULL AS abandoned FROM ${this.table}
         WHERE session_id = ? AND (lease_until IS NULL OR lease_until <= ${NOW}) FOR UPDATE`, [id]);
       if (row) return this.take(db, id, row, started);
     });

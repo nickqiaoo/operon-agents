@@ -1,10 +1,21 @@
 import {
-  BackgroundManager, SkillRegistry, backgroundCapability, compactionCapability, goalCapability, hookDefsFromConfig,
-  planCapability, pluginsCapability, skillsCapability, taskCapability, userHooksCapability, workflowCapability,
-  type Capability, type HookDef, type HookEngine, type HookRuntime, type PluginManager, type SessionConfig,
+  BackgroundManager,
+  SkillRegistry,
+  backgroundCapability,
+  compactionCapability,
+  goalCapability,
+  hookDefsFromConfig,
+  planCapability,
+  pluginsCapability,
+  skillsCapability,
+  taskCapability,
+  userHooksCapability,
+  workflowCapability,
 } from "operon-agents-core";
+import type { Capability, HookDef, HookEngine, HookRuntime, PluginManager, SessionConfig } from "operon-agents-core";
 import type { SessionCapabilityContext } from "./harness-options.ts";
-import { isolatedFromProcess, sessionMcpCapability, type SessionMcpSources } from "./session-mcp.ts";
+import { isolatedFromProcess, sessionMcpCapability } from "./session-mcp.ts";
+import type { SessionMcpSources } from "./session-mcp.ts";
 
 /** What a host adds to the standard bundle. Everything a session decides for itself — its MCP
  *  servers, skills, hooks, credentials, isolation — is read from the context instead. */
@@ -53,6 +64,7 @@ export function defaultCapabilities(ctx: SessionCapabilityContext, options: Defa
       remoteOnly: strict && localTasks === undefined,
       maxRunningTasks: localTasks?.maxRunningTasks ?? (strict ? 16 : undefined),
       cancelRemote: ctx.bindings.subagentExecutor ? ctx.bindings.subagentExecutor.cancel : undefined,
+      listRemote: ctx.bindings.subagentExecutor ? ctx.bindings.subagentExecutor.list : undefined,
     })),
     compactionCapability(options.maxContextTokens !== undefined ? { maxContextTokens: options.maxContextTokens } : {}),
     ...(mcp !== undefined ? [mcp] : []),

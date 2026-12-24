@@ -7,8 +7,8 @@ import { readStoredSetup, type SessionSource } from "./session-setup.ts";
 import type { SessionManager, SessionRegistry } from "./session-manager.ts";
 
 /** What the `harness` half may say about a session it creates. */
-const HARNESS_CREATE_KEYS = ["workDir", "ownerKey", "title", "config", "from", "inherit"];
-/** The `session` half acts from one session, whose directory and owner the new one takes. */
+const HARNESS_CREATE_KEYS = ["workDir", "userId", "title", "config", "from", "inherit"];
+/** The `session` half acts from one session, whose directory and user ID the new one takes. */
 const SESSION_CREATE_KEYS = ["title", "config"];
 /** What `createSession({ from, inherit })` can copy from its source. */
 const INHERITABLE: readonly ExtensionInheritedSetting[] = ["model"];
@@ -38,7 +38,7 @@ export class ExtensionSessions<TContext> {
   /**
    * `createSession` from an extension's `harness` half. `from` names the session the new one is
    * created on behalf of (a lead spawning a teammate): like a session-side `createSession`, the
-   * new session takes that one's directory and owner, and what that one needed live must be
+   * new session takes that one's directory and user ID, and what that one needed live must be
    * provided for it too.
    */
   async create(options: Parameters<ExtensionHostContext["createSession"]>[0], extensionId: string): Promise<HarnessSession<TContext>> {
@@ -65,10 +65,10 @@ export class ExtensionSessions<TContext> {
    * forks THAT session. The session itself is looked up on use: this is built while it is still
    * being constructed.
    */
-  hostFor(sessionId: string, ownerKey?: string): ExtensionHost {
+  createHost(sessionId: string, userId?: string): ExtensionHost {
     const { registry, sessions, services, modelManager } = this.host;
     return {
-      sessionId, ownerKey,
+      sessionId, userId,
       createSession: async (options, extensionId = "unknown") => {
         assertKnownKeys("createSession", options, SESSION_CREATE_KEYS);
         return registry.create({ ...options, origin: { kind: "extension", extensionId } }, await this.sourceOf(sessionId));
@@ -77,8 +77,8 @@ export class ExtensionSessions<TContext> {
         assertKnownKeys("forkSession", options, SESSION_CREATE_KEYS);
         return sessions.fork(sessionId, { ...options, origin: { kind: "extension", extensionId } });
       },
-      resumeSession: (id, extensionId = "unknown") => registry.resume(id, { origin: { kind: "extension", extensionId } }, ownerKey),
-      listSessions: () => (ownerKey === undefined ? sessions : sessions.for(ownerKey)).list(),
+      resumeSession: (id, extensionId = "unknown") => registry.resume(id, { origin: { kind: "extension", extensionId } }, userId),
+      listSessions: () => (userId === undefined ? sessions : sessions.asUser(userId)).list(),
       registerProvider: (provider) => { modelManager.models.setProvider(provider); },
       unregisterProvider: (id) => { modelManager.models.deleteProvider(id); },
       services: {
@@ -106,10 +106,10 @@ export class ExtensionSessions<TContext> {
   /** The session an extension is acting from: the loaded instance, or what is stored with it. */
   private async sourceOf(sessionId: string): Promise<SessionSource> {
     const live = this.host.registry.active.get(sessionId);
-    if (live !== undefined) return { id: live.id, workDir: live.workDir, ownerKey: live.ownerKey, requires: live.requires };
+    if (live !== undefined) return { id: live.id, workDir: live.workDir, userId: live.userId, requires: live.requires };
     const repository = await this.host.registry.repository();
     const [summary, handle] = await Promise.all([repository.get(sessionId), repository.open(sessionId)]);
     if (summary === undefined || handle === undefined) throw new SessionRepositoryNotFoundError(sessionId);
-    return { id: sessionId, workDir: handle.workDir, ownerKey: summary.ownerKey, requires: (await readStoredSetup(sessionId, handle.store)).requires };
+    return { id: sessionId, workDir: handle.workDir, userId: summary.userId, requires: (await readStoredSetup(sessionId, handle.store)).requires };
   }
 }

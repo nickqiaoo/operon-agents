@@ -101,7 +101,7 @@ await harness.close();
 scheduler. Use `harness.sessions.create()` for each conversation and `harness.close()` on shutdown.
 
 For a multi-user service, construct one `createServerHarness` per worker. Bind the authenticated
-identity for each request with `harness.sessions.for(ownerKey)`. The same session API works on
+identity for each request with `harness.sessions.asUser(userId)`. The same session API works on
 both deployments. The server starts fileless and accepts a sandbox or MCP credentials per session.
 See [deployment and lifecycle](packages/agents/README.md#deployment-and-session-lifecycle).
 
@@ -244,18 +244,18 @@ read it from `config.toml` (`loadHarnessConfig()`), and a host that keeps config
 database builds the same thing — the harness reads no file on its own.
 
 Use `resolveBindings` to acquire live dependencies when the harness opens a session, including
-sessions opened by extensions. The server preset requires an owner and checks it before calling
+sessions opened by extensions. The server preset requires a user ID and checks it before calling
 the resolver.
 
 ```ts
 const harness = await createServerHarness({
   config,
   resolveBindings: async ({ session, config }) => {
-    const sandbox = await acquireSandbox(session.ownerKey, session.id);
+    const sandbox = await acquireSandbox(session.userId, session.id);
     return {
       environment: sandbox.environment,
-      mcpCredentials: credentialsFor(session.ownerKey),
-      context: { userId: session.ownerKey, model: config.model },
+      mcpCredentials: createCredentialProvider(session.userId),
+      context: { userId: session.userId, model: config.model },
       release: () => sandbox.release(),
     };
   },
@@ -279,7 +279,7 @@ a deeply frozen copy of the defaults and policy. The resolver, capability factor
 see the same immutable effective configuration. Use the session setters for live changes.
 
 ```ts
-const sessions = harness.sessions.for(verifiedOwnerKey); // use harness.sessions locally
+const sessions = harness.sessions.asUser(verifiedUserId); // use harness.sessions locally
 const current = await sessions.resume(id);             // {} also attaches
 await current.close();
 const restored = await sessions.resume(id, {
@@ -349,6 +349,8 @@ Each example is runnable and imports from `operon-agents` exactly as a real cons
 | [`durable-interruption`](./examples/durable-interruption) | Persist an approval, close the harness, reopen the session, resume by `approvalId`. |
 | [`goals-and-transcript`](./examples/goals-and-transcript) | A goal-driven session with a turn budget, then reading the conversation log back. |
 | [`managed-agents`](./examples/managed-agents) | A managed control plane: HTTP + SSE, steer/interrupt, a swappable E2B sandbox, plus a client. |
+| [`assistant`](./examples/assistant) | Delegate to background agents, update running tasks and approve requests while chatting on port 5271. |
+| [`project`](./examples/project) | Coordinate independent threads, approve simulated publishing and receive automatic reports on port 5262. |
 | [`app-server`](./examples/app-server) | Drive the harness from another process over NDJSON JSON-RPC on stdio — both ends written out. |
 | [`extension-template`](./examples/extension-template) | The canonical file extension, esbuild-bundled to one file a harness loads at runtime. |
 | [`peers-extension`](./examples/peers-extension) | An extension with a `create` half — process-shared state across sessions. |

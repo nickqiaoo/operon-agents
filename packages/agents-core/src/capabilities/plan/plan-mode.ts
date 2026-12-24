@@ -53,7 +53,7 @@ export class PlanMode {
   async enter(createFile = true): Promise<void> {
     if (this.active) throw new Error("Already in plan mode.");
     const id = newPlanId();
-    const path = this.planFilePathFor(id);
+    const path = this.buildPlanFilePath(id);
     this.active = true;
     this.planId = id;
     this.filePath = path;
@@ -118,7 +118,7 @@ export class PlanMode {
     return { id: this.planId, content, path: this.filePath };
   }
 
-  private planFilePathFor(id: string): string {
+  private buildPlanFilePath(id: string): string {
     const home = this.safeHome();
     const base = home ? join(home, "plans") : join(this.safeCwd(), "plan");
     return join(base, `${id}.md`);

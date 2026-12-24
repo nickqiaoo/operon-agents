@@ -7,10 +7,9 @@
  */
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "../../agents/test/faux.ts";
 import { createHarness } from "operon-agents";
-import { PEERS_SERVICE, peers, sharedLabelVisibility, type PeerMemberOptions, type PeerNetworkHandle, type PeerOptions } from "../src/index.ts";
+import { PEERS_SERVICE, peers, localRuntime, memoryStore } from "../src/index.ts";
+import type { PeerNetworkHandle, PeerOptions } from "../src/index.ts";
 
-/** Born a member: the per-session param `peers()` reads to mount the Hub with this identity. */
-const asMember = (member: PeerMemberOptions) => ({ config: { extensions: { [PEERS_SERVICE]: { member } } } });
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -25,10 +24,10 @@ async function settle(): Promise<void> {
 async function main(): Promise<void> {
   const faux = registerFauxProvider();
   /** One harness per scenario, the network reached through its handle like any host would. */
-  const open = (options: Omit<PeerOptions, "visibility">) => {
+  const open = (options: Omit<PeerOptions, "runtime" | "store">) => {
     const harness = createHarness({
     ...faux.harnessModel(),
-    extensions: [peers({ visibility: sharedLabelVisibility, ...options })],
+    extensions: [peers({ runtime: localRuntime(), store: memoryStore(), ...options })],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
     return { harness, net: harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE) };
@@ -37,8 +36,11 @@ async function main(): Promise<void> {
   // ── Accounting ──
   {
     const { harness, net } = open({});
-    const alice = await harness.sessions.create(asMember({ name: "alice", team: "t" }));
-    await harness.sessions.create(asMember({ name: "bob", team: "t" }));
+    const alice = await harness.sessions.create();
+    const bob = await harness.sessions.create();
+    const team = await net.createTeam({ name: "t" });
+    await net.addMember(team.id, { sessionId: alice.id, name: "alice" });
+    await net.addMember(team.id, { sessionId: bob.id, name: "bob" });
 
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("Hub", { op: "send", to: "bob", message: "one" }), { stopReason: "toolUse" }),
@@ -48,9 +50,9 @@ async function main(): Promise<void> {
     await alice.prompt("ping bob");
     await settle();
 
-    const stats = await net.stats();
-    const aliceRow = stats.agents.find((a) => a.agentId === "t/alice");
-    const bobRow = stats.agents.find((a) => a.agentId === "t/bob");
+    const stats = await net.stats(team.id);
+    const aliceRow = stats.agents.find((a) => a.agentId === "team:host:t/alice");
+    const bobRow = stats.agents.find((a) => a.agentId === "team:host:t/bob");
 
     check("stats: the sender is credited with the send", aliceRow?.messagesSent === 1);
     check("stats: the recipient with the receipt", bobRow?.messagesReceived === 1);
@@ -58,11 +60,11 @@ async function main(): Promise<void> {
     check("stats: token usage is attributed per agent", (aliceRow?.totalTokens ?? 0) > 0 && (bobRow?.totalTokens ?? 0) > 0);
     check("stats: totals aggregate across the fleet", stats.totals.totalTokens === stats.agents.reduce((n, a) => n + a.totalTokens, 0));
     // `usage.updated` reports a run's RUNNING TOTAL; summing raw events would double-count.
-    const beforeSecondPrompt = (await net.stats()).totals.totalTokens;
+    const beforeSecondPrompt = (await net.stats(team.id)).totals.totalTokens;
     faux.setResponses([fauxAssistantMessage("just talking", { stopReason: "stop" })]);
     await alice.prompt("say something");
     await settle();
-    const afterSecondPrompt = (await net.stats()).totals.totalTokens;
+    const afterSecondPrompt = (await net.stats(team.id)).totals.totalTokens;
     check("stats: a second run adds a delta, not a duplicate total", afterSecondPrompt > beforeSecondPrompt && afterSecondPrompt < beforeSecondPrompt * 3);
 
     await harness.close();
@@ -73,11 +75,12 @@ async function main(): Promise<void> {
   // it exhausted the fleet budget on a machine that had never sent a peer message.
   {
     const { harness, net } = open({});
+    const team = await net.createTeam({ name: "other" });
     const lead = await harness.sessions.create();
     faux.setResponses([fauxAssistantMessage("just an ordinary chat", { stopReason: "stop" })]);
     await lead.prompt("hello");
     await settle();
-    const stats = await net.stats();
+    const stats = await net.stats(team.id);
     check("metering: an ordinary session's tokens are not fleet spend", stats.totals.totalTokens === 0);
 
     faux.setResponses([
@@ -86,7 +89,7 @@ async function main(): Promise<void> {
     ]);
     await lead.prompt("form a team");
     await settle();
-    check("metering: nor a lead's, once it has formed a team", (await net.stats()).totals.totalTokens === 0);
+    check("metering: nor a lead's, once it has formed a team", (await net.stats(`team:${lead.id}:t`)).totals.totalTokens === 0);
 
     await harness.close();
   }
@@ -94,8 +97,11 @@ async function main(): Promise<void> {
   // ── The ceiling ──
   {
     const { harness, net } = open({ budget: { maxWakes: 1 } });
-    const alice = await harness.sessions.create(asMember({ name: "alice", team: "t" }));
-    await harness.sessions.create(asMember({ name: "bob", team: "t" }));
+    const alice = await harness.sessions.create();
+    const bob = await harness.sessions.create();
+    const team = await net.createTeam({ name: "t" });
+    await net.addMember(team.id, { sessionId: alice.id, name: "alice" });
+    await net.addMember(team.id, { sessionId: bob.id, name: "bob" });
 
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("Hub", { op: "send", to: "bob", message: "first" }), { stopReason: "toolUse" }),
@@ -105,7 +111,7 @@ async function main(): Promise<void> {
     const first = await alice.prompt("ping bob");
     await settle();
     check("budget: the first send goes through", JSON.stringify(first.messages).includes("delivered"));
-    check("budget: and consumed the wake allowance", (await net.stats()).totals.wakes === 1);
+    check("budget: and consumed the wake allowance", (await net.stats(team.id)).totals.wakes === 1);
 
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("Hub", { op: "send", to: "bob", message: "second" }), { stopReason: "toolUse" }),

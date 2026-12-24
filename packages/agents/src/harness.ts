@@ -105,7 +105,7 @@ export class Harness<TContext = unknown> {
     this.registry = new SessionRegistry({
       signal: this.abortController.signal,
       workDir: options.config?.workDir,
-      requireOwnerKey: this.sessionPolicy.requireOwnerKey,
+      requireUserId: this.sessionPolicy.requireUserId,
       repository: () => this.repository(),
       logger: () => this.logger,
       assemble: (args) => this.assemble(args),
@@ -282,7 +282,7 @@ export class Harness<TContext = unknown> {
     }
     // Extension transforms precede plan review. User hooks see the resolved arguments.
     return [...extensionsCapability(extensions, {
-      host: this.extensionSessions.hostFor(ctx.sessionId, ctx.ownerKey),
+      host: this.extensionSessions.createHost(ctx.sessionId, ctx.userId),
       startReason: operation === "create" ? "open" : operation === "restore" ? "resume" : "fork",
       params: ctx.config.extensions,
     }), ...base];

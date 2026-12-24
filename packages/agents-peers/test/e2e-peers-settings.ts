@@ -13,15 +13,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "../../agents/test/faux.ts";
-import { createHarness, type Harness } from "operon-agents";
+import { createHarness } from "operon-agents";
+import type { Harness } from "operon-agents";
 import { validateSettingsSchema } from "operon-agents/advanced";
-import {
-  DEFAULT_MEMBER_INSTRUCTIONS,
-  PEERS_SERVICE,
-  PEERS_SETTINGS_SCHEMA,
-  peersOptionsFromSettings,
-  type PeerNetworkHandle,
-} from "../src/index.ts";
+import { DEFAULT_MEMBER_INSTRUCTIONS, PEERS_SERVICE, PEERS_SETTINGS_SCHEMA, peersOptionsFromSettings } from "../src/index.ts";
+import type { PeerNetworkHandle } from "../src/index.ts";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -56,10 +52,10 @@ function conversion(): void {
 
 const peersUrl = pathToFileURL(resolve(import.meta.dirname, "../src/index.ts")).href;
 const bundleSource = `
-import { createFilePeerRepo, peers, peersOptionsFromSettings, sharedLabelVisibility } from ${JSON.stringify(peersUrl)};
+import { fileStore, peers, peersOptionsFromSettings, localRuntime } from ${JSON.stringify(peersUrl)};
 export default peers((host) => ({
-  visibility: sharedLabelVisibility,
-  repo: createFilePeerRepo(host.dataDir),
+  runtime: localRuntime(),
+  store: fileStore(host.dataDir),
   team: { type: "lead" },
   ...peersOptionsFromSettings(host.settings),
 }));

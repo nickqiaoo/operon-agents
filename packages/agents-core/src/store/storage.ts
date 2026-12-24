@@ -6,7 +6,7 @@ import type {
   OpenSessionOptions,
   DeleteSessionOptions,
   SessionHandle,
-  SessionOwnerFilter,
+  SessionUserFilter,
   SessionRepository,
   SessionSummary,
 } from "./repository.ts";
@@ -47,7 +47,7 @@ class RepositoryStorage implements SessionStorage {
   open(id: string, options?: OpenSessionOptions): Promise<SessionHandle | undefined> {
     return this.repo.open(id, options);
   }
-  get(id: string, options?: SessionOwnerFilter): Promise<SessionSummary | undefined> {
+  get(id: string, options?: SessionUserFilter): Promise<SessionSummary | undefined> {
     return this.repo.get(id, options);
   }
   list(filter?: ListSessionsFilter): Promise<readonly SessionSummary[]> {
@@ -59,10 +59,10 @@ class RepositoryStorage implements SessionStorage {
   delete(id: string, options?: DeleteSessionOptions): Promise<void> {
     return this.repo.delete(id, options);
   }
-  restore(id: string, options?: SessionOwnerFilter): Promise<void> {
+  restore(id: string, options?: SessionUserFilter): Promise<void> {
     return this.repo.restore(id, options);
   }
-  rename(id: string, title: string, options?: SessionOwnerFilter): Promise<void> {
+  rename(id: string, title: string, options?: SessionUserFilter): Promise<void> {
     return this.repo.rename(id, title, options);
   }
   async scratch(workDir: string = SCRATCH_WORKDIR): Promise<SessionStore> {

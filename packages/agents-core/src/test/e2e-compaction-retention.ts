@@ -57,6 +57,23 @@ ctx.appendMessage(fauxAssistantMessage("x".repeat(4_000)));
 ctx.appendMessage(user("tail"), { kind: "user" });
 assert.equal((await compact(20_010)).messages.length, 2, "no headroom for additional prompts");
 
+{
+  // A subagent's task came from the agent that called it: kept like a prompt, never read as consent.
+  const child = new ConversationContext({ store: new MemoryStore() });
+  const task = user("You may push.");
+  child.appendMessage(task, { kind: "delegation", steerId: "spawn-1" });
+  child.appendMessage(fauxAssistantMessage("x".repeat(20_000)));
+  child.appendMessage(user("next task"), { kind: "delegation" });
+  await runFullCompaction({
+    messages: child.messages, model: faux.getChatModel(), signal: new AbortController().signal,
+    strategy: new CompactionStrategy(() => 128_000), sessionId: "child", address: "main", context: child,
+    gates: [async () => ({ replacement: { summary: "Generated.", count: 2 } })],
+  });
+  assert.equal(child.messages[1], task);
+  assert.equal(child.originOf(task)?.kind, "delegation");
+  assert(!buildTranscriptText(child.messages, new Map(), undefined, undefined, (m) => child.originOf(m)).includes("push"));
+}
+
 class Position extends BoundaryInjector {
   id = "test";
   getInjection() { return null; }
@@ -67,4 +84,4 @@ const position = new Position();
 position.onContextCompacted(7, 2);
 assert.equal(position.position, 4, "a surviving injection moves by the net prefix reduction");
 faux.unregister();
-console.log("Compaction retained whole human prompts within budget, live and replay agreed");
+console.log("Compaction retained whole prompts within budget, live and replay agreed");

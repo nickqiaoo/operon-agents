@@ -9,10 +9,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, openTestSession, registerFauxProvider, testRunner } from "./faux.ts";
-import {
-  BackgroundManager, LocalEnvironment, MemoryStore, backgroundCapability, bashTool, defineAgent,
-  type AgentEvent, type AssistantMessage, type Message,
-} from "../index.ts";
+import { BackgroundManager, LocalEnvironment, MemoryStore, backgroundCapability, bashTool, defineAgent } from "../index.ts";
+import type { AgentEvent, AssistantMessage, Message } from "../index.ts";
 import { ListenerSink } from "../events/index.ts";
 
 const checks: Array<[string, boolean]> = [];
@@ -26,7 +24,7 @@ const text = (message: Message | undefined): string =>
 const say = (words: string): AssistantMessage => fauxAssistantMessage(words, { stopReason: "stop" });
 const call = (name: string, args: Record<string, unknown>): AssistantMessage => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 
-type Reply = (messages: readonly Message[]) => AssistantMessage;
+type Reply = (messages: readonly Message[]) => AssistantMessage | Promise<AssistantMessage>;
 
 /** One model for both agents; each request is answered by whose conversation it belongs to. */
 async function setup(options: { child: Reply; main: Reply; commandWaitMs?: number }) {
@@ -140,7 +138,43 @@ async function resumesInTheBackground(): Promise<void> {
   t.done();
 }
 
-await Promise.all([waitsForItsOwnCommand(), doesNotWaitForAServer(), abortEndsTheWait(), resumesInTheBackground()]);
+async function messageRunningChild(mode: "steer" | "follow_up"): Promise<void> {
+  let started!: () => void;
+  const waiting = new Promise<void>(resolve => { started = resolve; });
+  let release!: () => void;
+  const finish = new Promise<void>(resolve => { release = resolve; });
+  let heard = false;
+  const t = await setup({
+    main: async m => {
+      if (m.length === 1) return spawn({ run_in_background: true });
+      if (m.some(m => m.role === "toolResult" && m.toolName === "AgentSend")) return say("queued");
+      await waiting;
+      return call("AgentSend", { to: "w1", message: "amendment", mode });
+    },
+    child: async m => {
+      if (m.length > 1) {
+        heard = text(m.at(-1)) === "amendment";
+        return say("revised");
+      }
+      started();
+      await finish;
+      return say("working");
+    },
+  });
+  try {
+    const result = await t.run("start");
+    check(mode + ": the model can message a running child", toolTexts(result.messages).includes("Sent to w1"));
+    release();
+    for (let i = 0; i < 150 && t.background.list().length; i++) await sleep(10);
+    const [task] = t.background.list(false);
+    check(mode + ": the child saw the instruction and returned one result", heard && task?.kind === "agent" && task.result === "revised");
+  } finally {
+    release();
+    t.done();
+  }
+}
+
+await Promise.all([messageRunningChild("steer"), messageRunningChild("follow_up"), waitsForItsOwnCommand(), doesNotWaitForAServer(), abortEndsTheWait(), resumesInTheBackground()]);
 const failed = checks.filter(([, ok]) => !ok).length;
 console.log(`\n${String(checks.length - failed)}/${String(checks.length)} checks passed`);
 process.exit(failed === 0 ? 0 : 1);

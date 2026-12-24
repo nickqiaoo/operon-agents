@@ -10,36 +10,36 @@ const root = await mkdtemp(join(tmpdir(), "session-access-"));
 const faux = registerFauxProvider();
 try {
   const records = new MemorySessionRepository();
-  await records.create({ id: "ownerless", workDir: "/" });
+  await records.create({ id: "missing-user-id", workDir: "/" });
   const plain = await createServerHarness({
     ...faux.harnessModel(),
-    config: { ...faux.harnessModel().config, policy: { requireOwnerKey: false } },
+    config: { ...faux.harnessModel().config, policy: { requireUserId: false } },
     infrastructure: () => ({ sessionRepository: records }),
   });
   try {
     assert.equal("createSession" in plain, false);
     assert.equal("has" in plain.sessions, false);
     assert.equal(Symbol.iterator in plain.sessions, false);
-    await assert.rejects(plain.sessions.create(), /ownerKey/);
-    await assert.rejects(plain.sessions.create({ ownerKey: "  " }), /ownerKey/);
-    await assert.rejects(plain.sessions.resume("ownerless"), /ownerKey/);
-    await assert.rejects(plain.sessions.fork("ownerless"), /ownerKey/);
+    await assert.rejects(plain.sessions.create(), /userId/);
+    await assert.rejects(plain.sessions.create({ userId: "  " }), /userId/);
+    await assert.rejects(plain.sessions.resume("missing-user-id"), /userId/);
+    await assert.rejects(plain.sessions.fork("missing-user-id"), /userId/);
     assert.equal((await plain.sessions.list()).length, 1);
-    const owner = plain.sessions.for("alice");
+    const alice = plain.sessions.asUser("alice");
     const visible: boolean[] = [];
-    const original = await owner.create({ bindings: { release() {
-      for (const sessions of [plain.sessions, owner]) {
+    const original = await alice.create({ bindings: { release() {
+      for (const sessions of [plain.sessions, alice]) {
         visible.push(!!sessions.get(original.id), sessions.loaded.has(original.id));
       }
     } } });
     assert.equal(plain.sessions.loaded.get(original.id), original);
-    await owner.close(original.id);
+    await alice.close(original.id);
     assert.deepEqual(visible, [false, false, false, false]);
-    assert.equal((await plain.sessions.resume(original.id)).ownerKey, "alice");
-    assert.equal((await plain.sessions.fork(original.id)).ownerKey, "alice");
+    assert.equal((await plain.sessions.resume(original.id)).userId, "alice");
+    assert.equal((await plain.sessions.fork(original.id)).userId, "alice");
   } finally { await plain.close(); }
 
-  // A slow owner must not leave another owner's handle runnable during host shutdown.
+  // A slow user must not leave another user's handle runnable during host shutdown.
   const release = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
   const closed: string[] = [];
@@ -47,12 +47,12 @@ try {
     ...faux.harnessModel(),
     infrastructure: () => ({ sessionRepository: records, close() { closed.push("infrastructure"); } }),
   });
-  await shuttingDown.sessions.for("alice").create({ bindings: { async release() {
+  await shuttingDown.sessions.asUser("alice").create({ bindings: { async release() {
     entered.resolve();
     await release.promise;
     closed.push("alice");
   } } });
-  const other = await shuttingDown.sessions.for("bob").create({ bindings: { release() { closed.push("bob"); } } });
+  const other = await shuttingDown.sessions.asUser("bob").create({ bindings: { release() { closed.push("bob"); } } });
   let modelCalls = 0;
   faux.setResponses([async () => { modelCalls++; return fauxAssistantMessage("unexpected"); }]);
   const shutdown = shuttingDown.close();
@@ -77,21 +77,21 @@ try {
       ...faux.harnessModel(),
       infrastructure: () => ({ sessionRepository: repository }),
       extensions: [{ id: "business", session(api) {
-        api.on("session.start", ctx => { seen.push(ctx.ownerKey!); });
+        api.on("session.start", ctx => { seen.push(ctx.userId!); });
       } }],
       resolveBindings: async request => {
-        resolved.push(request.session.ownerKey);
+        resolved.push(request.session.userId);
         if (request.session.title === "slow") { opening(); await wait; }
-        return { context: request.session.ownerKey };
+        return { context: request.session.userId };
       },
     });
     try {
       assert.equal(harness.policy.strictIsolation, true);
       assert.equal(harness.config.eventPublication, "committed");
-      assert.throws(() => harness.sessions.for(" "));
-      await assert.rejects(harness.sessions.create(), /ownerKey/);
-      const a = harness.sessions.for("alice");
-      const b = harness.sessions.for("bob");
+      assert.throws(() => harness.sessions.asUser(" "));
+      await assert.rejects(harness.sessions.create(), /userId/);
+      const a = harness.sessions.asUser("alice");
+      const b = harness.sessions.asUser("bob");
       const created = a.create({ id: "owned", title: "slow" });
       await ready;
       const wrong = assert.rejects(b.resume("owned"), SessionRepositoryNotFoundError);
@@ -102,7 +102,7 @@ try {
       const session = await created;
       assert.equal(await same, session);
       assert.equal(session.context, "alice");
-      assert.equal(session.ownerKey, "alice");
+      assert.equal(session.userId, "alice");
       assert.deepEqual(seen, ["alice"]);
       assert.deepEqual(resolved, ["alice"]);
       assert.ok(session.environment instanceof NullEnvironment);
@@ -123,10 +123,10 @@ try {
       assert.equal(a.get(bob.id), undefined);
       assert.equal(b.get(alice.id), undefined);
       await Promise.all([alice.close(), bob.close()]);
-      assert.equal(await repository.open("owned", { ownerKey: "bob" }), undefined);
-      assert.equal(await repository.get("owned", { ownerKey: "bob" }), undefined);
-      await repository.delete("owned", { ownerKey: "bob", purge: true });
-      await repository.rename("owned", "changed", { ownerKey: "bob" });
+      assert.equal(await repository.open("owned", { userId: "bob" }), undefined);
+      assert.equal(await repository.get("owned", { userId: "bob" }), undefined);
+      await repository.delete("owned", { userId: "bob", purge: true });
+      await repository.rename("owned", "changed", { userId: "bob" });
       assert.equal((await a.summary("owned"))?.title, "slow");
       const checkForeign = async () => {
         const before = resolved.length;
@@ -161,7 +161,7 @@ try {
       const restored = await a.resume("owned");
       await denied;
       assert.notEqual(restored, session);
-      assert.equal((await a.fork("owned")).ownerKey, "alice");
+      assert.equal((await a.fork("owned")).userId, "alice");
       await a.delete("owned");
       await assert.rejects(b.restore("owned"), SessionRepositoryNotFoundError);
       await assert.rejects(a.resume("owned"), SessionRepositoryNotFoundError);
@@ -183,7 +183,7 @@ try {
       await harness.close();
     }
   }
-  console.log("PASS owner checks during construction, live use, durable reads, restore and fork");
+  console.log("PASS user access checks during construction, live use, durable reads, restore and fork");
 } finally {
   faux.unregister();
   await rm(root, { recursive: true, force: true });

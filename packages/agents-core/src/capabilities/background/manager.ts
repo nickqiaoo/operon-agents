@@ -2,6 +2,7 @@ import { OutputBudget } from "../../tool/execution/tool-output.ts";
 import { outputEnvironmentId } from "../../tool/task-log.ts";
 import type { Environment } from '../../tool/environment.ts';
 import { taskToSubagentRecord, taskToWorkflowSnapshot } from "./projections.ts";
+import type { SubagentExecutor } from "../../agent/subagent-executor.ts";
 import type { SubagentRecord } from "../../agent/subagent.ts";
 import type { WorkflowSnapshot } from "../../agent/workflow/snapshot.ts";
 import { randomBytes } from "node:crypto";
@@ -12,26 +13,26 @@ import type { SteerBus } from "../../conversation/steer.ts";
 import type { SessionContext } from "../capability.ts";
 import type { SessionStore } from "../../store/index.ts";
 import { conversationOutput, fileOutput, observable, recordOutput, snapshotOutput } from "./output-source.ts";
-import { STALL_THRESHOLD_MS, startStallWatchdog, type StallWatchdogTiming } from "./stall-watchdog.ts";
+import { STALL_THRESHOLD_MS, startStallWatchdog } from "./stall-watchdog.ts";
+import type { StallWatchdogTiming } from "./stall-watchdog.ts";
 import type { BackgroundSpawner, CommandStarter, DetachOffer, DetachResult, LocalTaskHost, MonitorSpawnOptions, ProcessSpawnOptions, QuestionSpawnOptions, TaskAdoption } from "../../tool/background.ts";
 import type { ToolResult } from "../../tool/types.ts";
 import { CommandBackgroundTask, COMMAND_NOT_STOPPED_REASON } from "../../tool/command-task.ts";
 import { isMonitorInfo, MonitorBackgroundTask, monitorTerminalHead } from "./monitor-task.ts";
 import { QuestionBackgroundTask } from "./question-task.ts";
-import { isPersistedTaskTerminal, type BackgroundTaskPersistence, type PersistedTask } from "./persist.ts";
-import {
-  TERMINAL_STATUSES,
-  isBackgroundTaskTerminal,
-  type BackgroundTask,
-  type BackgroundTaskInfo,
-  type BackgroundTaskInfoBase,
-  type BackgroundTaskOutputDelta,
-  type BackgroundTaskOutputSnapshot,
-  type BackgroundTaskSettlement,
-  type BackgroundTaskStatus,
-  type TaskOutputLocation,
-  type TaskOutputSource,
-  taskOutputRef,
+import { isPersistedTaskTerminal } from "./persist.ts";
+import type { BackgroundTaskPersistence, PersistedTask } from "./persist.ts";
+import { TERMINAL_STATUSES, isBackgroundTaskTerminal, taskOutputRef } from "../../tool/background-task.ts";
+import type {
+  BackgroundTask,
+  BackgroundTaskInfo,
+  BackgroundTaskInfoBase,
+  BackgroundTaskOutputDelta,
+  BackgroundTaskOutputSnapshot,
+  BackgroundTaskSettlement,
+  BackgroundTaskStatus,
+  TaskOutputLocation,
+  TaskOutputSource,
 } from "../../tool/background-task.ts";
 
 /** The file variant, named so the read helpers can take it without re-narrowing. */
@@ -66,6 +67,7 @@ export interface BackgroundManagerOptions {
   /** Track resumable remote jobs while keeping in-process executors unavailable. */
   readonly remoteOnly?: boolean;
   readonly cancelRemote?: (taskId: string) => Promise<boolean>;
+  readonly listRemote?: SubagentExecutor["list"];
   readonly maxRunningTasks?: number;
   /** Shared cap for unflushed text from all local tool executions. Defaults to 8 MiB. */
   readonly maxBufferedOutputBytes?: number;
@@ -89,10 +91,10 @@ export interface BackgroundManagerRuntime {
    * root environment only.
    */
   readonly environments?: readonly Environment[];
-  /** The main conversation's inbox, and the only one without `inboxFor`. */
+  /** The main conversation's inbox, and the only one without `getInbox`. */
   readonly steer?: SteerBus;
-  /** The inbox of the frame a task was started from (`SessionContext.inboxFor`). */
-  readonly inboxFor?: SessionContext["inboxFor"];
+  /** The inbox of the frame a task was started from (`SessionContext.getInbox`). */
+  readonly getInbox?: SessionContext["getInbox"];
   readonly events?: EventSink;
   readonly sessionId?: string;
   readonly address?: string;
@@ -187,7 +189,7 @@ export class BackgroundManager implements BackgroundSpawner {
   private readonly now: () => number;
 
   private steer?: SteerBus;
-  private inboxes?: SessionContext["inboxFor"];
+  private inboxes?: SessionContext["getInbox"];
   private events?: EventSink;
   private sessionId = "";
   private address = "main";
@@ -201,11 +203,13 @@ export class BackgroundManager implements BackgroundSpawner {
 
   readonly remoteOnly: boolean;
   readonly cancelRemote?: BackgroundManagerOptions["cancelRemote"];
+  readonly listRemote?: BackgroundManagerOptions["listRemote"];
 
   constructor(options: BackgroundManagerOptions = {}) {
     this.remoteOnly = options.remoteOnly ?? false;
     this.outputBudget = new OutputBudget(options.maxBufferedOutputBytes);
     this.cancelRemote = options.cancelRemote;
+    this.listRemote = options.listRemote;
     this.define({ kind: "process", restore: async record => await this.restoreCommand(record) ? "handled" : "lost" });
     this.maxRunningTasks = options.maxRunningTasks;
     this.now = options.now ?? Date.now;
@@ -220,7 +224,7 @@ export class BackgroundManager implements BackgroundSpawner {
     this.environment = runtime.environment;
     this.environments = runtime.environments ?? [];
     this.steer = runtime.steer;
-    this.inboxes = runtime.inboxFor;
+    this.inboxes = runtime.getInbox;
     this.events = runtime.events;
     this.sessionId = runtime.sessionId ?? "";
     this.address = runtime.address ?? "main";

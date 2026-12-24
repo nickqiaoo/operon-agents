@@ -23,7 +23,7 @@ const managed = createManagedServer({
   metadataStore: new MemoryManagedSessionStore(),
   work: new MemorySessionWork(),
   environments: new StaticEnvironmentRegistry({ workspace: { workDir: "/work", environment } }),
-  authorize: async (request) => ({ ownerKey: (await authenticate(request)).accountId }),
+  authorize: async (request) => ({ userId: (await authenticate(request)).accountId }),
 });
 await managed.listen(8088);
 // On shutdown: await managed.close() stops requests, the worker and the harness, in that order.
@@ -88,9 +88,16 @@ If the response is lost, retry only the send on that session. The `initial_event
 shortcut writes the session and queues the messages in separate steps. Retrying
 creation can create a second session and run the prompt twice.
 
-Creating a session without `initial_events` starts nothing and provisions nothing. A
-`user.message` sent while the agent runs is taken at its next step boundary; one sent while
-the session waits on a confirmation is held until the confirmation is answered. A
+Creating a session without `initial_events` starts nothing and provisions nothing.
+Both `user.message` and `external.message` take an optional `mode`. The default `steer`
+reaches the next step after the current tools finish. A `follow_up` stays in the inbox
+until the current turn ends. The worker filters before paging, so a backlog of follow-ups
+cannot delay a steer. On idle, one page of up to 64 messages enters a turn together.
+Each retains its own ID and each single user send retains its own result cursor.
+A worker taking over an unfinished delivery resumes it before follow-ups. In-flight
+work that cannot safely continue ends with `worker_lost`.
+
+Both modes wait while the agent needs an answer or a foreground child. A
 `requires_action` idle names the blocking `agent.tool_use` events in `stop_reason.event_ids`;
 answer each with `{ type: "user.tool_confirmation", tool_use_id, result: "allow" | "deny" }`,
 or an `agent.custom_tool_use` with `{ type: "user.custom_tool_result", custom_tool_use_id,
@@ -100,7 +107,12 @@ For parallel approvals, return one reply per pending call from `onInterrupt`. Th
 invokes the handler once per pause and sends the replies in order, up to 50 per request.
 The worker reads at most 64 controls per page, keeps the latest valid reply per pending
 call and waits for every answer. Accepted partial replies survive a worker change.
-`user.interrupt` stops the run, and what was sent before it but not yet taken is dropped.
+`user.interrupt` stops the turn and discards unread user messages and ordinary external events.
+Unread peer messages, delegations, reports and background results remain pending with their
+original IDs. The stop persists across leases. Background work can finish quietly. Child
+questions, approvals and replies still travel through the session without a model call.
+A new user message, delegation, peer message, waking report or outside event resumes delivery.
+A retry of an accepted input never clears the stop.
 
 `sessions.events.stream()` carries only what is emitted after it opens. On a dropped connection
 the client reconnects by itself, fills the gap from `sessions.events.list()` and skips what it
@@ -205,16 +217,19 @@ and original input outcomes unchanged. See [the shared store tests](test/input-c
 
 ### Authorizing requests
 
-The HTTP server requires `authorize`. Return a verified `ownerKey` on each request, including
-SSE. The server then uses `service.for(ownerKey)` for every operation. A foreign id
+The HTTP server requires `authorize`. Return a verified `userId` on each request, including
+SSE. The server then uses `service.asUser(userId)` for every operation. A foreign id
 returns 404. Returning `true` or `undefined` keeps the service's existing scope, which can
 be unbound. Reserve that path for trusted callers or an already scoped service.
+Use a stable ID supplied by the host. The framework compares IDs only for equality.
+Pass a team ID to isolate sessions by team. Sessions without a `userId` are hidden
+from all user-scoped views.
 
 ```ts
 const service = new SessionService({ work, metadataStore, broadcaster });
 const http = createManagedHttpServer({
   service,
-  authorize: async request => ({ ownerKey: (await authenticate(request)).accountId }),
+  authorize: async request => ({ userId: (await authenticate(request)).accountId }),
 });
 ```
 
@@ -224,7 +239,7 @@ session is recorded.
 ## How work reaches a worker
 
 The API and workers share a `ManagedSessionStore` and a `SessionWork` backend. The first
-records identity and ownership. The second holds the managed event log and the worker lease.
+records session and user IDs. The second holds the managed event log and the worker lease.
 Only workers open the underlying Harness sessions.
 
 - **Accepting** an event persists it and wakes its session in one commit, before the response.
@@ -257,7 +272,7 @@ A concurrent send either enters the durable queue first or receives a conflict. 
 the session visible as terminated. Delete immediately hides the session and its history from
 the API. A worker marks the runtime session and its children deleted, and settles outstanding
 tasks. Metadata, event history and task records remain in storage until the host explicitly
-purges them. Repeating a delete for the same owner is safe.
+purges them. Repeating a delete for the same user is safe.
 
 ### Storage
 
@@ -267,14 +282,14 @@ managed event history on restart.
 
 The SQL backends use four tables. Run the DDL on an empty database before starting the API
 or workers. Give each worker a unique `ownerId` that changes on restart. This identifies a
-lease holder and is independent of the user’s `ownerKey`.
+lease holder and is independent of the session’s `userId`.
 
 | Table | Contents |
 | --- | --- |
-| `managed_sessions` | Owner, agent and version, environment, title, lifecycle timestamps, custom metadata |
+| `managed_sessions` | User ID, agent and version, environment, title, lifecycle timestamps, custom metadata |
 | `managed_session_work` | Wake flag, lease, fence, execution state, projection cursor, published position, failure count, retry and refresh times |
 | `managed_session_events` | Session, event ID, sequence, type, direction, input disposition, consumption position, request digest and size, timestamps and event body |
-| `managed_tasks` | Parent, child, root, owner, delegation, quota slots, deadline, delivery status and result |
+| `managed_tasks` | Parent, child, root, user ID, delegation, quota slots, deadline, delivery status and result |
 
 Timestamps are epoch milliseconds. Custom metadata, event bodies, task routes and task results use JSON.
 A scoped list reads an indexed page ordered by creation time and ID, then fetches execution
@@ -318,17 +333,41 @@ const work = new MysqlSessionWork({ pool, ownerId });
 Pass `metadataStore` and `work` to both `SessionService` and `SessionWorker`. Fresh schemas
 already include these columns. For existing PostgreSQL or MySQL tables, pause sends and
 drain workers before upgrading. Apply only the missing columns using your configured table
-names. Upgrade workers and API together before resuming traffic.
+names. Deploy workers before enabling `mode` on the API. Older workers would deliver
+follow-ups as steer. Omitted modes keep their original idempotency digest.
 
 ```sql
 ALTER TABLE managed_session_work ADD COLUMN settled_through BIGINT NULL;
 ALTER TABLE managed_session_work ADD COLUMN refresh_origin BIGINT NULL;
+ALTER TABLE managed_session_work ADD COLUMN stopped BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE managed_session_work ADD COLUMN report_pending VARCHAR(128);
+ALTER TABLE managed_session_work ADD COLUMN report_due BIGINT;
 ALTER TABLE managed_tasks ADD COLUMN repair_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE managed_tasks ADD COLUMN title TEXT;
+ALTER TABLE managed_tasks ADD COLUMN remaining_ms BIGINT;
 ALTER TABLE managed_session_events ADD COLUMN processed_after BIGINT NULL;
 ALTER TABLE managed_session_events ADD COLUMN input_disposition VARCHAR(12) NULL;
 ALTER TABLE managed_session_events ADD COLUMN request_digest CHAR(64) NULL;
 ALTER TABLE managed_session_events ADD COLUMN request_size SMALLINT NULL;
 ```
+
+On PostgreSQL, add the report state and index.
+
+```sql
+ALTER TABLE managed_session_work ADD COLUMN report_state JSONB;
+CREATE INDEX managed_session_work_reports_idx ON managed_session_work (report_due)
+  WHERE report_due IS NOT NULL;
+```
+
+On MySQL, use the JSON column type.
+
+```sql
+ALTER TABLE managed_session_work ADD COLUMN report_state JSON;
+CREATE INDEX idx_reports ON managed_session_work (report_due);
+```
+
+Both databases count unread peer messages directly. On PostgreSQL, concurrent
+sends can see the same count and exceed the configured mailbox capacity.
 
 For an existing task table, update its pending delivery index to cover
 `(sent, repair_at, created_at)`. The default index name is
@@ -373,7 +412,7 @@ the first claim. If a worker cannot find a queued session's catalog entry or a p
 projected runtime, the input remains pending for a correctly configured worker.
 
 Custom shared catalogs, work tables and runtime repositories declare `distributed: true`.
-Runtime repositories must also check ownership on open and
+Runtime repositories must also check the user ID on open and
 compare the supplied lease fence atomically on every runtime mutation. The built-in PostgreSQL
 and Redis repositories advance that fence when the next worker opens the session. Custom work
 backends must persist the execution state and projection cursor alongside the matching events,
@@ -382,9 +421,9 @@ implement registration and reject late writes to closed or removed queues.
 ### Worker isolation
 
 Set the runtime repository once on the Harness through `infrastructure().sessionRepository`.
-A worker uses the same Harness for ownership checks, transcript recovery and writes.
-The default multi-tenant worker requires an owner on every session. It opens sessions under a
-lease and checks that the durable session belongs to the same owner as the managed record.
+A worker uses the same Harness for user ID checks, transcript recovery and writes.
+The default multi-tenant worker requires a `userId` on every session. It opens sessions under a
+lease and checks that the durable session belongs to the same user as the managed record.
 `createServerHarness` enables strict isolation and committed publication. The worker can use its
 fileless default, or the environment registry can supply a sandbox per session. HTTP MCP
 credentials come from a session binding. For a self-hosted single account the worker also
@@ -398,43 +437,45 @@ const harness = await createServerHarness({
 ```
 
 What a host decides per tenant goes through the registries, which the worker asks on every open
-and which are told whose session they resolve for: `resolve(ref, { sessionId, ownerKey, metadata })`.
+and which are told whose session they resolve for: `resolve(ref, { sessionId, userId, metadata })`.
 The agent registry returns `{ config, bindings }` — the session's configuration as data, and the
 live objects it runs on — and the worker passes both on every open, the first included, so the
 configuration is the host's to keep: change what the registry returns and the next open runs on it.
-`ownerKey` is stamped by the service and trustworthy; `metadata` came from the client. Per-user MCP credentials — a vault —
-are a provider the agent registry hands out, asked on every connect:
+The service verifies `userId`. Treat client-supplied `metadata` as untrusted. The agent registry
+can resolve per-user MCP credentials through a vault.
 
 ```ts
 const agents: ManagedAgentRegistry = {
-  resolve: (_ref, { ownerKey }) => ({
+  resolve: (_ref, { userId }) => ({
     // The complete set of MCP servers this session sees.
     config: { mcp: { servers: { linear: { transport: "http", url: "https://mcp.linear.app/mcp" } } } },
     bindings: {
       mcpCredentials: {
-        credentialsFor: async ({ url }) => {
-          const token = await vault.tokenFor(ownerKey!, url); // the host's store, refresh, lock
+        getCredentials: async ({ url }) => {
+          const token = await vault.getToken(userId!, url); // the host's store, refresh, lock
           return token === undefined ? undefined : { headers: { Authorization: `Bearer ${token}` } };
         },
-        invalidate: ({ url }) => vault.refresh(ownerKey!, url), // on a 401; the connect retries once
+        invalidate: ({ url }) => vault.refresh(userId!, url), // Optional for providers that sign on demand.
       },
     },
   }),
 };
 ```
 
-The engine never stores, refreshes or logs a credential, and since the MCP client runs in the
-worker, a credential never enters the sandbox. The rules and their reasons are in
-`docs/server-profile.md`.
+The built-in HTTP transport asks on connect and reconnect. On HTTP 401 it calls `invalidate`
+if provided, asks `getCredentials` again and retries the request once on the same MCP session.
+Concurrent requests share the refresh. Use a stable `principal` when identifying an account.
+The request fails if the replacement is missing or changes that identity. The worker keeps
+credentials in memory, outside the session log and sandbox. See `docs/server-profile.md`.
 
 ### External events and background work
 
-Use the owner-scoped service from trusted application code after authenticating an
-incoming notification. Resolve the owner and session from your own routing data.
+Use the user-scoped service from trusted application code after authenticating an
+incoming notification. Resolve the user and session from your own routing data.
 The external service only needs to know its own event ID.
 
 ```ts
-const scoped = service.for(route.ownerKey);
+const scoped = service.asUser(route.userId);
 await scoped.deliverExternal(route.sessionId, {
   type: "external.message",
   source: "ci",
@@ -444,7 +485,7 @@ await scoped.deliverExternal(route.sessionId, {
 ```
 
 The worker delivers the message as untrusted extension input. The HTTP events
-endpoint accepts only user input. Each external event is deduplicated by owner,
+endpoint accepts only user input. Each external event is deduplicated by user,
 session, type, source and event ID. Reuse the same ID when retrying delivery. A duplicate
 delivery leaves an idle session asleep.
 
@@ -483,6 +524,44 @@ conversation and carries no task result. MCP tasks read their results via
 identity across disconnects. The host must reconnect the same sandbox on
 subsequent opens. E2B advertises this capability.
 
+### Delegating to an independent session
+
+The host can bind a new thread to an existing destination belonging to the same user.
+HTTP create and event bodies reject these host-only fields.
+
+```ts
+const sessions = service.asUser(userId);
+const thread = await sessions.create(
+  { agent: "coder", environment_id: "node", title: "Login" },
+  { reportTo: mainId, operationId: threadRecordId },
+);
+const { messageId } = await sessions.delegate(thread.id, {
+  operationId: threadRecordId, text: "Implement login and report test results.", mode: "follow_up",
+});
+const latest = await sessions.latestReport(thread.id);
+```
+
+A host changing a session's bindings can use `withIdleSession(id, action)` to exclude
+worker opens while it records the change. It fails immediately if the session is
+busy or needs recovery. Retry once it is idle. Keep the action shorter than the lease.
+
+A user-scoped creation key chooses the same empty session across retries. Send the first
+task separately. Use a fresh invocation ID scoped to the sender's session and address for
+each further operation. A delegation is visible in history as a `user.message` with
+`delegation.from`. It conveys instructions and grants no user consent.
+During host teardown,
+`archive(thread.id, { discardPending: true })` seals admission, stops execution and
+discards pending input. Archive the destination as well when retiring the whole project.
+
+After the thread settles, the worker saves a stable report ID, the history position and the
+report together. A repair pass retries unfinished deliveries to the destination inbox.
+The `session.report` follow-up includes the thread, handled and pending delegation IDs,
+final answers, direct user messages, active command IDs and any error. Several reports
+share a 32,000-character body budget. A stopped thread reports silently. A completed
+or failed delegation wakes the destination, as does the end of a command mentioned in
+a previous waking report. Direct chats and their own command completions wait for
+new input. Background children delay reporting until their results reach the thread.
+
 ### Delegating to another agent
 
 `Agent` and static `agent_<name>` calls use the same worker queue as the main
@@ -493,24 +572,45 @@ session IDs. Only the root can launch detached children or sandbox jobs.
 The public session list contains only roots. The worker stores each invocation
 in `managed_tasks` and keeps the conversation in the child session repository.
 
+The task text is recorded in the child with the origin `delegation`, not as a
+message from the user. The child carries it out, but nothing in it counts as the
+user's consent when automatic approval looks for one.
+
 Foreground calls save an interruption before the child starts. The parent
-releases its lease, so a single worker slot is enough. Only real questions
-and permission requests appear as `requires_action`. A background call
-returns a task ID immediately. Completion arrives through the parent's inbox.
+releases its lease, so a single worker slot is enough. On a single-tenant worker
+a running local background command keeps the parent on its slot, and the child
+needs another one. Messages that arrive during the wait stay in the inbox until
+the turn continues. Only real questions and permission requests appear as
+`requires_action`. A background call returns a task ID immediately. Completion
+arrives through the parent's inbox.
 `Agent(resume=...)` reuses the named child under its original parent.
 The child's durable `agent.ended` event records each run's execution usage. If the worker
 loses its lease before saving the task result, the next holder can recover the cost
 of that invocation without counting the child's earlier runs.
-`BackgroundStop` requests cancellation of a background child.
+While the child runs, `AgentSend({ to: "flights", message: "Morning only", mode: "steer" })`
+adds instructions to that child. The default `steer` reaches its next step. Use `follow_up`
+for the next turn. Only the agent that dispatched the task can send to it, and its answer
+still arrives as one completion. `BackgroundList({ active_only: false })` includes recent
+completed work after a compaction. `BackgroundStop` requests cancellation by task ID.
+
+The active timeout pauses for durable questions and approvals. A seven-day deadline
+from task creation bounds the wait across retries and worker changes. `listTasks`
+includes the task title, a `waiting_user` status while paused and a result summary
+of up to 500 characters once settled. `stopTask` returns false for a finished task,
+a foreground task or a task belonging to another session.
+A host can call `service.asUser(userId).taskRoot(childSessionId)` to look up the
+root session of an active child belonging to that user.
 
 ```ts
 const worker = new SessionWorker({
   harness, metadataStore, work, agents, environments,
   concurrency: 16,
-  taskLimits: { perOwner: 128, perRoot: 32, maxDepth: 6, timeoutMs: 1_800_000 },
+  taskLimits: { perUser: 128, perRoot: 32, maxDepth: 6, timeoutMs: 1_800_000 },
 });
 await worker.start();
-const { data, next_page } = await service.for(ownerKey).listTasks(sessionId, { limit: 20 });
+const tasks = service.asUser(userId);
+const { data, next_page } = await tasks.listTasks(sessionId, { limit: 20 });
+await tasks.stopTask(sessionId, taskId);
 ```
 
 These values are the defaults. The two quotas count outstanding child calls,
@@ -526,7 +626,7 @@ settles or the lease is released. A rejected
 configuration ends the current batch. An archived root no longer starts model
 calls when a child result or scheduled wake arrives.
 
-Workers check pending deliveries, expired children and scheduled refreshes independently.
+Workers check pending deliveries, thread reports, expired children and scheduled refreshes independently.
 Each check handles up to 32 rows at a time. A failed destination backs off for five
 seconds in the built-in stores, so other workers can skip it too. A pending spawn
 still expires at its original deadline. Refresh retries reuse the original event ID.

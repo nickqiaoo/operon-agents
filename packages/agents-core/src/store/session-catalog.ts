@@ -10,8 +10,8 @@ export interface DiskSessionCatalogEntry {
   readonly sessionId: string;
   readonly sessionDir: string;
   readonly workDir: string;
-  /** {@link CreateSessionInput.ownerKey}; absent on rows written before it existed. */
-  readonly ownerKey?: string;
+  /** {@link CreateSessionInput.userId}; absent on rows written before it existed. */
+  readonly userId?: string;
   /** Set when the session was soft-deleted; its directory is retained. */
   readonly deletedAt?: number;
   readonly title?: string;
@@ -246,7 +246,7 @@ function parseCatalogLine(line: string, sessionsDir: string): DiskSessionCatalog
       typeof entry.sessionId !== "string" ||
       typeof entry.sessionDir !== "string" ||
       typeof entry.workDir !== "string" ||
-      (entry.ownerKey !== undefined && typeof entry.ownerKey !== "string") ||
+      (entry.userId !== undefined && typeof entry.userId !== "string") ||
       (entry.deletedAt !== undefined && typeof entry.deletedAt !== "number") ||
       typeof entry.createdAt !== "number" ||
       typeof entry.updatedAt !== "number"
@@ -262,7 +262,7 @@ function parseCatalogLine(line: string, sessionsDir: string): DiskSessionCatalog
         sessionId: entry.sessionId,
         sessionDir,
         workDir: resolve(entry.workDir),
-        ...(typeof entry.ownerKey === "string" ? { ownerKey: entry.ownerKey } : {}),
+        ...(typeof entry.userId === "string" ? { userId: entry.userId } : {}),
         ...(typeof entry.deletedAt === "number" ? { deletedAt: entry.deletedAt } : {}),
         ...(typeof entry.title === "string" ? { title: entry.title } : {}),
         createdAt: entry.createdAt,

@@ -98,7 +98,7 @@ export async function assembleSession<C>(args: AssembleArgs<C>, host: AssemblyHo
       core, agent, runner: host.runner, runOverrides,
       events: connected.events, responder: connected.responder, projection: connected.projection,
       workDir: args.workDir,
-      ownerKey: args.ownerKey,
+      userId: args.userId,
       config: setup.effective,
       requires: setup.requires,
       hasCallerBindings: Object.keys(request.bindings).length > 0,
@@ -160,7 +160,7 @@ async function connect<C>(args: AssembleArgs<C>, host: AssemblyHost<C>, setup: S
   const log = recovered.length > 0 ? [...tails, ...recovered] : tails;
 
   const capabilities = await host.capabilities({
-    sessionId: id, workDir, ownerKey: args.ownerKey,
+    sessionId: id, workDir, userId: args.userId,
     config: effective, bindings, shared: infrastructure, policy,
     localTasks: bindings.subagentExecutor === undefined ? host.options.localTasks : undefined,
   }, operation);

@@ -321,7 +321,7 @@ async function overHttp(): Promise<void> {
   ]);
   const http = createManagedHttpServer({
     service: f.service,
-    authorize: request => ({ ownerKey: request.headers.authorization === "Bearer test-b" ? "bob" : "alice" }),
+    authorize: request => ({ userId: request.headers.authorization === "Bearer test-b" ? "bob" : "alice" }),
   });
   await http.listen(0, "127.0.0.1");
   const address = http.server.address();
@@ -338,7 +338,7 @@ async function overHttp(): Promise<void> {
     const asBob = (path: string) => fetch(`http://127.0.0.1:${port}/v1/sessions${path}`, {
       headers: { authorization: "Bearer test-b" }, signal: AbortSignal.timeout(2500),
     });
-    check("http: owner comes from authorization", (await f.metadataStore.get(session.id))?.ownerKey === "alice");
+    check("http: userId comes from authorization", (await f.metadataStore.get(session.id))?.userId === "alice");
     const other = await (await asBob("")).json() as { data: unknown[] };
     check("http: a different account sees an empty list", other.data.length === 0);
     for (const suffix of ["", "/events", "/events/stream"]) {

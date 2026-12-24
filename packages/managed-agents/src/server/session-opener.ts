@@ -2,7 +2,7 @@ import { HarnessConfigError, type Harness, type HarnessSession } from "operon-ag
 import { leaseHost, type LeaseHost } from "operon-agents/internal";
 import type { ManagedSessionMetadata } from "./metadata.ts";
 import type { ManagedAgentRegistry, ManagedEnvironmentRegistry, ManagedSessionContext } from "./registries.ts";
-import { executorFor, type ManagedTask, type ManagedTaskLimits } from "./tasks.ts";
+import { createTaskExecutor, type ManagedTask, type ManagedTaskLimits } from "./tasks.ts";
 import type { SessionWork, WorkLease } from "./work.ts";
 
 export interface SessionOpenerOptions<TContext> {
@@ -50,14 +50,14 @@ export class SessionOpener<TContext> {
   async open(metadata: ManagedSessionMetadata, lease: WorkLease, task?: ManagedTask): Promise<{ session: HarnessSession<TContext>; restored: boolean }> {
     const { environments, agents, work, taskLimits, multiTenant } = this.options;
     const { sessionId } = lease;
-    const { ownerKey } = metadata;
+    const { userId } = metadata;
     const context: ManagedSessionContext = {
       sessionId,
       ...(task ? { subagent: {
         rootSessionId: task.rootId, parentSessionId: task.parentId, depth: task.route.length,
         taskId: task.taskId, agentId: task.agentId, type: task.type, background: task.background,
       } } : {}),
-      ...(ownerKey !== undefined ? { ownerKey } : {}),
+      ...(userId !== undefined ? { userId } : {}),
       ...(metadata.metadata !== undefined ? { metadata: metadata.metadata } : {}),
     };
     // Agent bindings can own resources. Finish every fallible environment/profile check
@@ -83,10 +83,10 @@ export class SessionOpener<TContext> {
             mcpRuntime: { keepSessionAliveForTasks: false, ...agent.bindings?.mcpRuntime,
               ...(task || !work.refreshes ? { foregroundOnly: true } : {}) },
           } : {}),
-          subagentExecutor: executorFor(work, lease, ownerKey ?? "", task, taskLimits),
+          subagentExecutor: createTaskExecutor(work, lease, userId ?? "", task, taskLimits),
           ...(environment !== undefined ? { environment } : {}),
         },
-        ownerKey, workDir, title: metadata.title,
+        userId, workDir, title: metadata.title,
         // A committed projection proves a runtime existed. Never silently reset its context.
         createIfMissing: lease.cursor === undefined,
       });

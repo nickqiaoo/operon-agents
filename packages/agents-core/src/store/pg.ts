@@ -5,7 +5,7 @@ import {
   type ForkSessionInput,
   generateSessionId,
   type ListSessionsFilter,
-  type SessionOwnerFilter,
+  type SessionUserFilter,
   type OpenSessionOptions,
   type DeleteSessionOptions,
   type SessionHandle,
@@ -86,16 +86,16 @@ const SCHEMA_STATEMENTS = [
   `create table if not exists session_meta (
      id         text   primary key,
      work_dir   text   not null,
-     owner_key  text,
+     user_id    text,
      deleted_at bigint,
      title      text,
      created_at bigint not null,
      updated_at bigint not null
    )`,
   `create index if not exists session_meta_workdir on session_meta (work_dir)`,
-  // Ordered to match list()'s `order by updated_at desc, id desc`, so an owner-filtered
+  // Ordered to match list()'s `order by updated_at desc, id desc`, so a user-filtered
   // listing is an index scan rather than a filter + sort over the whole fleet.
-  `create index if not exists session_meta_owner on session_meta (owner_key, updated_at desc, id desc)`,
+  `create index if not exists session_meta_user on session_meta (user_id, updated_at desc, id desc)`,
   // Soft-deleted rows are retained for audit, so every listing filters them out; a partial
   // index keeps that predicate from touching them at all.
   `create index if not exists session_meta_live on session_meta (updated_at desc, id desc) where deleted_at is null`,
@@ -289,10 +289,10 @@ export class PgSessionRepository implements SessionRepository {
    */
   async transaction<T>(fn: (tx: PgTransaction) => Promise<T>): Promise<T> {
     await this.ready();
-    return this.inTransaction((exec) => fn({ exec, store: (id) => this.storeFor(id, exec) }));
+    return this.inTransaction((exec) => fn({ exec, store: (id) => this.createStore(id, exec) }));
   }
 
-  private storeFor(id: string, exec: PgExecutor = this.pool, lease?: SessionLease): SessionStore {
+  private createStore(id: string, exec: PgExecutor = this.pool, lease?: SessionLease): SessionStore {
     return new PgSessionStore(exec, id, lease);
   }
 
@@ -312,15 +312,15 @@ export class PgSessionRepository implements SessionRepository {
     await this.inTransaction(async (exec) => {
       if (lease) assertSessionLease(lease, id);
       const { rows } = await exec.query(
-        `insert into session_meta(id, work_dir, owner_key, title, created_at, updated_at, write_fence) values($1, $2, $3, $4, $5, $5, $6)
+        `insert into session_meta(id, work_dir, user_id, title, created_at, updated_at, write_fence) values($1, $2, $3, $4, $5, $5, $6)
          on conflict (id) do nothing returning id`,
-        [id, workDir, input.ownerKey ?? null, input.title ?? null, now, lease?.fence ?? 0],
+        [id, workDir, input.userId ?? null, input.title ?? null, now, lease?.fence ?? 0],
       );
       // Rolls the (empty) transaction back and propagates — the id was already taken.
       if (rows.length === 0) throw new SessionRepositoryConflictError(id);
-      await this.storeFor(id, exec, lease).putState("meta", { id, workDir, ownerKey: input.ownerKey, title: input.title, createdAt: now, updatedAt: now } satisfies SessionMeta);
+      await this.createStore(id, exec, lease).putState("meta", { id, workDir, userId: input.userId, title: input.title, createdAt: now, updatedAt: now } satisfies SessionMeta);
     });
-    return { id, workDir, createdAt: now, store: this.storeFor(id, this.pool, lease) };
+    return { id, workDir, createdAt: now, store: this.createStore(id, this.pool, lease) };
   }
 
   async open(id: string, options?: OpenSessionOptions): Promise<SessionHandle | undefined> {
@@ -328,8 +328,8 @@ export class PgSessionRepository implements SessionRepository {
     const lease = options?.lease;
     if (lease) assertSessionLease(lease, id);
     const params: unknown[] = lease ? [id, lease.fence] : [id];
-    const where = `where id=$1${ownedBy(params, options)}${options?.includeDeleted === true && !lease ? "" : " and deleted_at is null"}`;
-    const fields = "work_dir, created_at, owner_key, title";
+    const where = `where id=$1${buildUserFilter(params, options)}${options?.includeDeleted === true && !lease ? "" : " and deleted_at is null"}`;
+    const fields = "work_dir, created_at, user_id, title";
     const { rows: [row] } = await this.pool.query(lease
       ? `update session_meta set write_fence=greatest(write_fence,$2) ${where} returning ${fields}, write_fence`
       : `select ${fields} from session_meta ${where}`, params);
@@ -337,15 +337,15 @@ export class PgSessionRepository implements SessionRepository {
     if (lease && Number(row.write_fence) !== lease.fence) throw new SessionBusyError(id, "Session lease superseded");
     return {
       id, workDir: row.work_dir as string, createdAt: Number(row.created_at),
-      metadata: { ownerKey: (row.owner_key as string | null) ?? undefined, title: (row.title as string | null) ?? undefined },
-      store: this.storeFor(id, this.pool, lease),
+      metadata: { userId: (row.user_id as string | null) ?? undefined, title: (row.title as string | null) ?? undefined },
+      store: this.createStore(id, this.pool, lease),
     };
   }
 
-  async get(id: string, options?: SessionOwnerFilter): Promise<SessionSummary | undefined> {
+  async get(id: string, options?: SessionUserFilter): Promise<SessionSummary | undefined> {
     await this.ready();
     const params: unknown[] = [id];
-    const { rows: [row] } = await this.pool.query(`${SELECT_SUMMARY} where m.id=$1${ownedBy(params, options, "m.owner_key")}`, params);
+    const { rows: [row] } = await this.pool.query(`${SELECT_SUMMARY} where m.id=$1${buildUserFilter(params, options, "m.user_id")}`, params);
     return row && summaryOf(row);
   }
 
@@ -354,7 +354,7 @@ export class PgSessionRepository implements SessionRepository {
     const params: unknown[] = [];
     const conditions: string[] = [];
     if (filter?.workDir !== undefined) conditions.push(`m.work_dir=$${params.push(normalizeWorkDir(filter.workDir))}`);
-    if (filter?.ownerKey !== undefined) conditions.push(`m.owner_key=$${params.push(filter.ownerKey)}`);
+    if (filter?.userId !== undefined) conditions.push(`m.user_id=$${params.push(filter.userId)}`);
     if (filter?.includeDeleted !== true) conditions.push("m.deleted_at is null");
     const where = conditions.length === 0 ? "" : `where ${conditions.join(" and ")}`;
     const { rows } = await this.pool.query(`${SELECT_SUMMARY} ${where} order by m.updated_at desc, m.id desc`, params);
@@ -363,23 +363,23 @@ export class PgSessionRepository implements SessionRepository {
 
   async fork(sourceId: string, input?: ForkSessionInput): Promise<SessionHandle> {
     await this.ready();
-    const source = await this.get(sourceId, { ownerKey: input?.sourceOwnerKey });
+    const source = await this.get(sourceId, { userId: input?.sourceUserId });
     if (source === undefined || source.deletedAt !== undefined) throw new SessionRepositoryNotFoundError(sourceId);
     const { workDir, durableState } = source;
-    const ownerKey = input?.ownerKey ?? source.ownerKey;
+    const userId = input?.userId ?? source.userId;
     const id = input?.id ?? generateSessionId();
     assertSafeSessionId(id);
     const now = Date.now();
     const title = input?.title ?? source.title;
     await this.inTransaction(async (exec) => {
-      if (input?.sourceOwnerKey !== undefined) {
-        const owned = await exec.query("select id from session_meta where id=$1 and owner_key=$2 and deleted_at is null for share", [sourceId, input.sourceOwnerKey]);
-        if (!owned.rows.length) throw new SessionRepositoryNotFoundError(sourceId);
+      if (input?.sourceUserId !== undefined) {
+        const sourceRow = await exec.query("select id from session_meta where id=$1 and user_id=$2 and deleted_at is null for share", [sourceId, input.sourceUserId]);
+        if (!sourceRow.rows.length) throw new SessionRepositoryNotFoundError(sourceId);
       }
       const ins = await exec.query(
-        `insert into session_meta(id, work_dir, owner_key, title, created_at, updated_at) values($1, $2, $3, $4, $5, $5)
+        `insert into session_meta(id, work_dir, user_id, title, created_at, updated_at) values($1, $2, $3, $4, $5, $5)
          on conflict (id) do nothing returning id`,
-        [id, workDir, ownerKey ?? null, title ?? null, now],
+        [id, workDir, userId ?? null, title ?? null, now],
       );
       if (ins.rows.length === 0) throw new SessionRepositoryConflictError(id);
       // The fork's log is a copy, so its running usage is the source's.
@@ -396,12 +396,12 @@ export class PgSessionRepository implements SessionRepository {
         `insert into session_state(session_id, key, value) select $1, key, value from session_state where session_id=$2`,
         [id, sourceId],
       );
-      await this.storeFor(id, exec).putState(
+      await this.createStore(id, exec).putState(
         "meta",
-        { id, workDir, ownerKey, title, createdAt: now, updatedAt: now, durableState } satisfies SessionMeta,
+        { id, workDir, userId, title, createdAt: now, updatedAt: now, durableState } satisfies SessionMeta,
       );
     });
-    return { id, workDir, createdAt: now, store: this.storeFor(id) };
+    return { id, workDir, createdAt: now, store: this.createStore(id) };
   }
 
   async delete(id: string, options?: DeleteSessionOptions): Promise<void> {
@@ -409,7 +409,7 @@ export class PgSessionRepository implements SessionRepository {
     const lease = options?.lease;
     if (lease) assertSessionLease(lease, id);
     const params: unknown[] = [id];
-    const guard = `${ownedBy(params, options)}${lease ? ` and write_fence <= $${params.push(lease.fence)}` : ""}`;
+    const guard = `${buildUserFilter(params, options)}${lease ? ` and write_fence <= $${params.push(lease.fence)}` : ""}`;
     if (options?.purge !== true) {
       const fence = lease ? `, write_fence=$${params.length}` : "";
       const now = `$${params.push(Date.now())}`;
@@ -426,16 +426,16 @@ export class PgSessionRepository implements SessionRepository {
     // Blobs are content-addressed and possibly shared across sessions; left in place (no GC).
   }
 
-  async restore(id: string, options?: SessionOwnerFilter): Promise<void> {
+  async restore(id: string, options?: SessionUserFilter): Promise<void> {
     await this.ready();
     const params: unknown[] = [id, Date.now()];
-    await this.pool.query(`update session_meta set deleted_at=null, updated_at=$2 where id=$1 and deleted_at is not null${ownedBy(params, options)}`, params);
+    await this.pool.query(`update session_meta set deleted_at=null, updated_at=$2 where id=$1 and deleted_at is not null${buildUserFilter(params, options)}`, params);
   }
 
-  async rename(id: string, title: string, options?: SessionOwnerFilter): Promise<void> {
+  async rename(id: string, title: string, options?: SessionUserFilter): Promise<void> {
     await this.ready();
     const params: unknown[] = [id, title.length > 0 ? title : null, Date.now()];
-    await this.pool.query(`update session_meta set title=$2, updated_at=$3 where id=$1${ownedBy(params, options)}`, params);
+    await this.pool.query(`update session_meta set title=$2, updated_at=$3 where id=$1${buildUserFilter(params, options)}`, params);
   }
 
   async close(): Promise<void> {
@@ -449,7 +449,7 @@ export function pgStorage(options: PgStorageOptions): SessionStorage {
 }
 
 /** An interruption lives in the KV, so the catalog reads it from there. */
-const SELECT_SUMMARY = `select m.id, m.work_dir, m.owner_key, m.deleted_at, m.title, m.created_at, m.updated_at, m.usage,
+const SELECT_SUMMARY = `select m.id, m.work_dir, m.user_id, m.deleted_at, m.title, m.created_at, m.updated_at, m.usage,
          case when s.session_id is null then 'idle' else 'interrupted' end as durable_state
     from session_meta m left join session_state s on s.session_id=m.id and s.key='interrupt'`;
 
@@ -457,7 +457,7 @@ function summaryOf(row: Record<string, unknown>): SessionSummary {
   return {
     id: row.id as string,
     workDir: row.work_dir as string,
-    ownerKey: (row.owner_key as string | null) ?? undefined,
+    userId: (row.user_id as string | null) ?? undefined,
     deletedAt: row.deleted_at == null ? undefined : Number(row.deleted_at),
     title: (row.title as string | null) ?? undefined,
     createdAt: Number(row.created_at),
@@ -467,9 +467,9 @@ function summaryOf(row: Record<string, unknown>): SessionSummary {
   };
 }
 
-/** The rows a caller may touch. A lease holder acts for one party, so naming no owner means the
- *  unowned sessions; anyone else who names none is trusted with all of them. */
-function ownedBy(params: unknown[], scope: { readonly ownerKey?: string; readonly lease?: SessionLease } | undefined, column = "owner_key"): string {
-  if (scope?.ownerKey !== undefined) return ` and ${column}=$${params.push(scope.ownerKey)}`;
+/** Without a user ID a lease only covers sessions with no user ID.
+ *  An unscoped host without a lease may access every session. */
+function buildUserFilter(params: unknown[], scope: { readonly userId?: string; readonly lease?: SessionLease } | undefined, column = "user_id"): string {
+  if (scope?.userId !== undefined) return ` and ${column}=$${params.push(scope.userId)}`;
   return scope?.lease !== undefined ? ` and ${column} is null` : "";
 }

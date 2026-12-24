@@ -67,7 +67,10 @@ export interface ListManagedSessionsResponse {
 
 // ── Events a client sends ────────────────────────────────────────────────────────────────────
 
+export type MessageMode = "steer" | "follow_up";
+
 export interface UserMessageEvent {
+  readonly mode?: MessageMode;
   readonly type: "user.message";
   readonly content: readonly TextBlock[];
 }
@@ -101,10 +104,10 @@ export type ManagedInputEvent =
 /** Trusted server input only. Deliberately excluded from ManagedInputEvent and HTTP request schemas. */
 export type ManagedExternalEvent = {
   readonly source: string;
-  /** Retry key supplied by the producer, scoped to the owner, session, source and type. */
+  /** Retry key supplied by the producer, scoped to the user, session, source and type. */
   readonly event_id: string;
 } & (
-  | { readonly type: "external.message"; readonly text: string }
+  | { readonly type: "external.message"; readonly text: string; readonly mode?: MessageMode; readonly actor?: string; readonly replyTo?: string }
   | { readonly type: "external.wake" }
 );
 
@@ -113,6 +116,8 @@ export type InputDisposition = "pending" | "consumed" | "discarded" | "failed";
 
 /** A sent event as stored: `processed_at` stays null until a worker has dealt with it. */
 export type ManagedInputResource = (ManagedInputEvent | ManagedExternalEvent) & {
+  /** Set only on user.message resources written by a delegating host. */
+  readonly delegation?: { readonly from: string };
   readonly id: string;
   readonly processed_at: string | null;
   /** Older servers and historical events may only supply processed_at. */

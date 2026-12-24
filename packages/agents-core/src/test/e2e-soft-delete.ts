@@ -46,15 +46,15 @@ async function texts(repo: SessionRepository, id: string): Promise<string[]> {
 const ids = (rows: readonly { readonly id: string }[]): string[] => rows.map((r) => r.id);
 
 async function suite(name: string, repo: SessionRepository, workDir: string): Promise<void> {
-  const kept = await repo.create({ workDir, ownerKey: "alice", title: "kept" });
-  const doomed = await repo.create({ workDir, ownerKey: "alice", title: "doomed" });
+  const kept = await repo.create({ workDir, userId: "alice", title: "kept" });
+  const doomed = await repo.create({ workDir, userId: "alice", title: "doomed" });
   await doomed.store.appendRecord(msg("evidence"));
 
   await repo.delete(doomed.id);
 
   check(`${name}: list() hides the deleted session`, ids(await repo.list()).join() === kept.id);
   check(`${name}: list({includeDeleted}) surfaces it again`, ids(await repo.list({ includeDeleted: true })).includes(doomed.id));
-  check(`${name}: an owner-filtered list also hides it`, !ids(await repo.list({ ownerKey: "alice" })).includes(doomed.id));
+  check(`${name}: a user-filtered list also hides it`, !ids(await repo.list({ userId: "alice" })).includes(doomed.id));
 
   const summary = await repo.get(doomed.id);
   check(`${name}: get() still returns the deleted session`, summary?.id === doomed.id);

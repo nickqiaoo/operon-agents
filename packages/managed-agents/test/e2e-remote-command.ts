@@ -8,7 +8,7 @@ import { MemoryManagedSessionStore, MemorySessionWork, SessionService, SessionWo
 const repository = new MemorySessionRepository();
 const metadataStore = new MemoryManagedSessionStore();
 const work = new MemorySessionWork();
-const client = new SessionService({ work, metadataStore }).for("tenant");
+const client = new SessionService({ work, metadataStore }).asUser("tenant");
 const faux = registerFauxProvider();
 let started = 0, disconnected = 0, finished = false, path = "";
 const errors: unknown[] = [];
@@ -76,7 +76,7 @@ try {
   current.start();
   await wait("done");
   assert.equal(started, 1);
-  const handle = await repository.open(session.id, { ownerKey: "tenant" });
+  const handle = await repository.open(session.id, { userId: "tenant" });
   assert(handle);
   const persistence = new StoreBackgroundTaskPersistence(handle.store);
   const history = await persistence.history(1);

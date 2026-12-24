@@ -4,10 +4,9 @@
  * A config can carry its own (`headers`, `bearerTokenEnvVar`) and a local host has the OAuth
  * service, whose sign-in is a browser redirect to 127.0.0.1. Neither fits a server: a config is
  * the same for every tenant, the process environment has no tenant boundary, and there is no
- * browser. A provider is the host asking, per session and per connect, "what do I send to this
- * server?" — which is all a vault is from the engine's side. Storing, refreshing and choosing
- * the credential stay with the host; the engine never persists or logs what it is given, and
- * because the MCP client runs in the host process, a credential never enters the sandbox.
+ * browser. The host chooses, stores and refreshes the credential. The built-in HTTP transport
+ * keeps the current headers for one connection. It never persists or logs them, and the
+ * credential stays outside the sandbox.
  *
  * Precedence for one http server: the config's own `headers` / `bearerTokenEnvVar`, then the
  * provider, then the OAuth service. A provider that returns nothing passes the server on.
@@ -27,12 +26,15 @@ export interface McpCredential {
 }
 
 export interface McpCredentialProvider {
-  /** Asked on every connect and reconnect, so a refreshed token is picked up by the next one. */
-  credentialsFor(request: McpCredentialRequest): McpCredential | undefined | Promise<McpCredential | undefined>;
   /**
-   * The server refused, with a 401, the credential `credentialsFor` just gave. Refresh or rotate
-   * it; the connect is retried once with whatever `credentialsFor` returns next. Without this,
-   * a 401 fails the connect like any other error.
+   * Asked on connect and reconnect. On HTTP 401 the built-in transport asks again, even without
+   * `invalidate`, and retries the request once on the same MCP session. The replacement must
+   * exist and have the same `principal`.
+   */
+  getCredentials(request: McpCredentialRequest): McpCredential | undefined | Promise<McpCredential | undefined>;
+  /**
+   * Refresh or discard a cached credential before the next lookup. Requests rejected together
+   * on one connection share this call and the lookup that follows.
    */
   invalidate?(request: McpCredentialRequest): void | Promise<void>;
 }

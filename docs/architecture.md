@@ -116,8 +116,8 @@ value and bind a `NullEnvironment` for a fileless session. It skips project inst
 discovery and default filesystem tools. Strict isolation disables automatic project instruction
 and skill discovery even with a sandbox. The host can still supply tools and explicit skill roots.
 
-Full compaction retains complete, text-only user prompts from the removed prefix after the
-summary. The opening request and recent instructions have priority. The allowance is capped
+Full compaction retains complete, text-only user prompts, and tasks delegated by a parent agent,
+from the removed prefix after the summary. The opening request and recent instructions have priority. The allowance is capped
 at 20,000 estimated tokens, 10% of the effective window, half the savings and the remaining
 room below the compaction threshold. The checkpoint stores these messages and their origins
 once in `kept`. Live clients use `history.compacted.retained` indices into the old prefix.
@@ -367,13 +367,13 @@ which is why an outer ring is required:
 | **Extension runtime** | `ExtensionCapability` in `extensions/index.ts` manages an ordered set of `ExtensionRuntime` instances. Each translates user registrations to loop hooks and isolates handler failures. |
 | **File loading** | `extensions/loader.ts`: file → import → value → attach; manual approval accounted by mtime |
 | **Model provider registry** | `HarnessOptions.modelManager`: one per harness, edited in place through `harness.modelManager` — `register()` for plain configuration, `models.setProvider()` for a provider built with pi's `createProvider` |
-| **Deployment presets** | `createLocalHarness` wires local storage, workspace caches and cron. `createServerHarness` requires an owner and sets up fileless execution, strict isolation and committed publication. |
+| **Deployment presets** | `createLocalHarness` wires local storage, workspace caches and cron. `createServerHarness` requires a user ID and sets up fileless execution, strict isolation and committed publication. |
 
 The comment on `createHarness()` pins down its nature: **"pure composition of core primitives — no new
 engine behavior"**. The harness is not a second engine; it is a composition root.
 
 > The presets pass data and hooks to the same engine. `infrastructure` constructs shared
-> dependencies. The harness checks ownership, computes the effective configuration and validates
+> dependencies. The harness checks the user ID, computes the effective configuration and validates
 > policy before calling `resolveBindings` on create, cold restore or fork. The resolver sees a
 > read-only configuration snapshot and supplies live dependencies. `sessionCapabilities` assembles
 > the session's capabilities. The [managed example](../examples/managed-agents/server.ts)
@@ -482,7 +482,7 @@ Two layers:
 
 A harness owns the repository, model runtime, logger and the harness half of each extension.
 Each loaded session owns its live bindings and the capabilities it opens. `harness.sessions`
-manages these runtimes and the durable catalog. `sessions.for(ownerKey)` is a lightweight view
+manages these runtimes and the durable catalog. `sessions.asUser(userId)` is a lightweight view
 over the same manager. It carries the authenticated identity and requires no teardown.
 
 **Local sharing.** The local preset pools each shareable MCP endpoint by canonical work
@@ -497,8 +497,8 @@ The sweep leaves instances with per-open caller bindings loaded. Local callers r
 durable record with `sessions.resume(id)`. A resolver supplies any required live objects
 again. Managed workers open the runtime under a lease and close it before releasing the slot.
 
-**Session ownership.** `session-manager.ts` keeps one registry per harness. The trusted host,
-owner views and leased workers share its reservations and live handles. A plain resume joins
+**Session access.** `session-manager.ts` keeps one registry per harness. The trusted host,
+user views and leased workers share its reservations and live handles. A plain resume joins
 an authorized open in progress. A leased worker always needs its own instance. A close before
 commit cancels the open. Once commit starts, it waits for the published instance and closes it.
 `harness-session.ts` owns the run gate, accepted runs and teardown of a single handle.
@@ -517,7 +517,7 @@ validates the immutable configuration, resolves bindings and stages settings. Th
 capabilities and listeners before committing. Core Session consumes the preloaded settings and
 log. Attaching to a live session skips assembly. Managed workers open through
 `leaseHost(harness)` (`operon-agents/internal`) and
-supply the agent registry's complete setup on each open. Built-in repositories return ownership
+supply the agent registry's complete setup on each open. Built-in repositories return the user ID
 and title with the handle. Legacy adapters fall back to a separate lookup. In-memory, disk, Postgres and
 Redis stores commit changed settings together. Custom stores without `putSessionSettings` use
 compensating writes if a write fails. Open listeners remain responsible for their external effects.
@@ -588,10 +588,16 @@ reconnected runtime) is new sessions on new parts, not a swap under old ones.
 ### 5.6 "The seam in core, the behavior in an extension" — the most useful third pattern
 
 When a feature is 99% behavior and the remaining 1% is out of reach, do not promote it to a
-capability: add **the narrowest possible seam** to core and leave the body in an extension. peers is
-the model case — core gained only `steerTo`, `SteerOrigin` and idle wake-up, while the entire
-inter-agent communication system (store-backed mailboxes, deny-by-default visibility, rate limiting)
-went into the engine at zero lines, "built entirely on public seams". Code Mode (`operon-code-mode`)
+capability. Add **the narrowest possible seam** to core and leave the body in an extension.
+Peers checks membership and charges send limits before a single delivery attempt.
+`replyTo` labels the message. `PeerStore` owns teams, reservations and per-team counters.
+`PeerRuntime` owns session creation, delivery and history. Local peers write a mailbox entry,
+call `steerTo` and remove the entry on `message.appended`. Queued mail can wake a cancelled
+session. Startup replays outstanding mail, so a crash can repeat a local delivery.
+Managed uses the user's session service and its inbox for deduplication and stop handling.
+Its PostgreSQL peer store has only teams and members. Spawn errors free the name.
+After a crash the member ID identifies the same Managed session and first task.
+Internal children receive no team tools. Their usage counts toward the root member's budget. Code Mode (`operon-code-mode`)
 is the second case: core gained one entry, `ToolRunContext.dispatch` — a running tool may call other
 tools as nested calls through the batch's own pipeline — and the whole feature (the `RunCode` tool,
 the QuickJS runtime, the generated declarations, the `only` mode) is an extension over it. The bar
@@ -637,6 +643,26 @@ The worker claims, and each claim runs one `session-execution.ts` under its leas
 | `inbox-reader.ts`, `input-handler.ts`, `input-ledger.ts` | Which inputs are next, what each kind does, and which are already dealt with |
 | `turn-output.ts` | What clients are told, and how the last turn ended |
 | `child-sessions.ts` | How a child's result or question reaches the session waiting for it |
+| `reports.ts` | When a thread has settled, how far its report covers and whether to wake its destination |
+
+Input timing and authority are independent. An idle worker holds the turn boundary while
+queuing up to 64 messages. A running worker reads only steering and control inputs.
+A durable pause allows controls through and leaves ordinary messages in the inbox.
+An interrupt returns unread cross-session messages to the inbox. The stop flag is set
+atomically on admission and survives release and worker replacement. The next new
+instruction or outside event clears it. Child requests can still reach the user.
+`AgentSend` delivers delegated instructions to an active child. The child task record saves
+its active time budget while waiting for the user. `BackgroundList` can recover task
+identities after context compaction.
+
+An independent thread may have one immutable, same-user `reportTo` destination.
+The worker checks child result delivery before checking the inbox. A settled thread
+records a history cursor and a pending report under its fence, even when a command
+keeps the session resident. Delivery uses a deterministic ID and the destination's
+ordinary follow-up path. The repair loop retries unacknowledged reports. A stop or
+private chat leaves a silent report pending until the destination receives new input.
+The Assistant and Project examples each keep their own business records. They rely on
+Managed for these session lifetimes, approvals and recovery. Neither requires Peers.
 
 During takeover, `recovery.ts` reconstructs the unpublished journal suffix through the same
 translator and acknowledgement queue. The driver returns the execution result, and the execution
@@ -680,7 +706,7 @@ otherwise uses `NullEnvironment`. Each capability chooses how it reaches the out
 | `todo`, `plan`, `goal`, `task`, `compaction` | Either — it makes no difference | Pure state over the session store; nothing touches the world |
 
 Locally the harness can reuse MCP connections in the same project. On a server a session
-typically connects to an HTTP gateway, with credentials supplied per owner on each connection.
+typically connects to an HTTP gateway, with credentials supplied per user on each connection.
 
 **Therefore stdio is a local-host transport.** It is fine, and normal, on a laptop or a
 single-tenant self-deployment. On a server host it is four separate problems: the child process

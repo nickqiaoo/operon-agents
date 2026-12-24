@@ -219,7 +219,7 @@ async function wiredBeforeTheFirstRun(): Promise<void> {
     return () => { off(); cleaned.push(session.id); };
   });
 
-  const session = await harness.sessions.create({ ownerKey: "tenant-a" });
+  const session = await harness.sessions.create({ userId: "tenant-a" });
   await new Promise((resolve) => setTimeout(resolve, 0));
   await session.whenIdle();
   check("wiring: an unfinished instance is not public", !visibleBeforeWired);
@@ -233,7 +233,7 @@ async function wiredBeforeTheFirstRun(): Promise<void> {
   const created = opened.find((entry) => entry.id === child.id);
   check("wiring: a session an extension creates is wired like any other", created?.info.origin.kind === "extension" && created.info.origin.extensionId === "probe" && created.info.source?.id === session.id);
   const childSession = harness.sessions.get(child.id)!;
-  check("extension create: it takes its creator's directory and owner", childSession.workDir === session.workDir && childSession.ownerKey === "tenant-a");
+  check("extension create: it takes its creator's directory and user ID", childSession.workDir === session.workDir && childSession.userId === "tenant-a");
   const forked = await actions!.forkSession({ title: "fork" });
   check("wiring: so is one it forks", opened.some((entry) => entry.id === forked.id && entry.info.operation === "fork" && entry.info.origin.kind === "extension"));
 
@@ -335,10 +335,10 @@ async function liveObjectsAreProvidedAgain(): Promise<void> {
       extensions: [probe],
       resolveBindings: ({ operation, origin, session: identity, source }) => {
         resolved.push(`${operation}:${origin.kind}:${source?.id ?? "-"}`);
-        return { environment: new LocalEnvironment(identity.workDir), context: { user: identity.ownerKey ?? "nobody" } };
+        return { environment: new LocalEnvironment(identity.workDir), context: { user: identity.userId ?? "nobody" } };
       },
     });
-    const first = await hosted.sessions.create({ workDir: dir, ownerKey: "alice" });
+    const first = await hosted.sessions.create({ workDir: dir, userId: "alice" });
     check("resolver: supplies the sandbox and the context on create", first.requires.includes("environment") && first.context?.user === "alice");
     const spawned = await actions!.createSession();
     check("resolver: is asked for what an extension creates, with its source", resolved.includes(`create:extension:${first.id}`) && hosted.sessions.get(spawned.id)?.context?.user === "alice");
@@ -625,7 +625,7 @@ async function inheritedBindingsAndStoredKeys(): Promise<void> {
   let actions!: ExtensionActions;
   const h = createHarness({ ...faux.harnessModel(), infrastructure: () => ({ sessionRepository: repository }),
     extensions: [{ id: "credential-owner", session(api) { actions = api.actions; } }] });
-  const parent = await h.sessions.create({ config: { thinking: "low", permission: { mode: "manual" } }, bindings: { mcpCredentials: { credentialsFor: () => undefined } } });
+  const parent = await h.sessions.create({ config: { thinking: "low", permission: { mode: "manual" } }, bindings: { mcpCredentials: { getCredentials: () => undefined } } });
   const error = await actions.createSession().catch((cause: unknown) => cause);
   check("extension create inherits credential requirements too", error instanceof SessionDependencyMissingError && error.missing.includes("mcpCredentials"));
   const handle = await repository.open(parent.id);

@@ -1,4 +1,5 @@
 import type { ManagedInputResource } from "../protocol/types.ts";
+import { outlivesInterrupt } from "./internal-events.ts";
 import type { OutputChannel } from "./worker-lease.ts";
 import type { InputOutcome } from "./work.ts";
 
@@ -43,8 +44,19 @@ export class InputLedger {
   }
 
   /** None of the messages still in flight will reach the conversation. */
-  abandonInFlight(outcome: InputOutcome, before: readonly ManagedInputResource[] = []): void {
-    this.ack([...before, ...this.inFlight.values()], outcome);
+  abandonInFlight(outcome: InputOutcome): void {
+    this.ack([...this.inFlight.values()], outcome);
     this.inFlight.clear();
+  }
+
+  /** The previous turn ended. Keep durable deliveries pending, even if we
+   * had already handed them to the runtime but never saw their append. */
+  interrupted(): void {
+    for (const [id, event] of this.inFlight) {
+      if (outlivesInterrupt(event)) {
+        this.inFlight.delete(id);
+        this.handled.delete(id);
+      } else this.delivered(id, "discarded");
+    }
   }
 }

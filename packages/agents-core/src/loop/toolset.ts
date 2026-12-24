@@ -11,10 +11,10 @@ import { awayTools, heldTools } from "./pinned-tools.ts";
 import type { Agent } from "../agent/agent.ts";
 import type { SubagentInfo } from "../agent/profiles.ts";
 import { buildWorkflowTool } from "../agent/workflow/tool.ts";
-import { buildSubagentTool, buildAgentTool } from "../agent/subagent-tools.ts";
+import { buildSubagentTool, buildAgentTool, buildAgentSendTool } from "../agent/subagent-tools.ts";
 import { buildSearchTool } from "../tool/search/search-tool.ts";
 import { findAgentByName } from "../agent/graph.ts";
-import { deriveChild, emitRunEvent, frameEnvironmentsFor, runCtxFor } from "../agent/run-support.ts";
+import { deriveChild, emitRunEvent, buildFrameEnvironments, createRunContext } from "../agent/run-support.ts";
 import { withTargetParameter } from "../tool/environment-target.ts";
 import type { RunState, SubagentSpawner } from "../agent/runner.ts";
 import { toolSource } from "../capabilities/tool-provider.ts";
@@ -100,6 +100,8 @@ export async function buildRunTools<TContext>(
   if (!tools.some((tool) => tool.schema.name === "Agent")) {
     spawnTools.add("Agent");
     tools.push(buildAgentTool(spawner, state));
+    if (state.run.execution.backgroundAgents && (!state.run.subagentExecutor || state.run.subagentExecutor.send)
+      && !tools.some(tool => tool.schema.name === "AgentSend")) tools.push(buildAgentSendTool(active.name, state));
   }
   // `workflowTool: false` withholds only this one — subagents and the `Agent`
   // tool above stay, for a host that brings its own workflow orchestration.
@@ -167,7 +169,7 @@ const targetConflictWarned = new WeakMap<object, Set<string>>();
  * Returns `tools` itself (same array) when nothing changes — the single-environment case.
  */
 function withEnvironmentTargets<TContext>(state: RunState<TContext>, tools: readonly Tool[]): readonly Tool[] {
-  const frame = frameEnvironmentsFor(state);
+  const frame = buildFrameEnvironments(state);
   if (frame === undefined) return tools;
   let changed = false;
   const out = tools.map((tool) => {
@@ -232,6 +234,6 @@ function makeSpawner<TContext>(
     resolveInGraph: (root, key) => findAgentByName(root, key),
     derive: (opts) => deriveChild(parent, opts, active),
     run: runAgent,
-    ctxFor: (childState) => runCtxFor(childState),
+    createRunContext: (childState) => createRunContext(childState),
   };
 }

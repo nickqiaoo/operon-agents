@@ -4,15 +4,15 @@
  * `Team`), and an ordinary delegation (`Agent`) never enters the peer world at all.
  *
  * The host wrote no factory: `peers({ teammates })` says what a "schema" teammate IS (its session
- * options) and the extension's own `harness` half spawns it, tagged a member through `config.extensions.peers`.
+ * options) and the extension's own `harness` half spawns it, with membership recorded in the store.
  */
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider, offeredToolNames } from "../../agents/test/faux.ts";
-import { createHarness, type ExtensionDefinition } from "operon-agents";
+import { createHarness } from "operon-agents";
+import type { ExtensionDefinition } from "operon-agents";
 import { defineAgent } from "operon-agents-core";
-import { PEERS_SERVICE, peers, sharedLabelVisibility, type PeerMemberOptions, type PeerNetworkHandle } from "../src/index.ts";
+import { PEERS_SERVICE, peers, localRuntime, memoryStore } from "../src/index.ts";
+import type { PeerNetworkHandle } from "../src/index.ts";
 
-/** Born a member: the per-session param `peers()` reads to mount the Hub with this identity. */
-const asMember = (member: PeerMemberOptions) => ({ config: { extensions: { [PEERS_SERVICE]: { member } } } });
 
 /** A harness-wide observer: every session (spawned teammates included) records what entered its
  *  conversation, keyed by session id — the test's window into sessions it did not create. */
@@ -52,7 +52,7 @@ async function main(): Promise<void> {
     resolveBindings: (request) => request.source !== undefined ? { agent: helperRole } : {},
     extensions: [
       peers({
-        visibility: sharedLabelVisibility,
+        runtime: localRuntime(), store: memoryStore(),
         team: { type: "lead" },
         // The parameter boundary: the HOST decides what a "schema" teammate is; the model only
         // ever picks a type and a name.
@@ -123,7 +123,7 @@ async function main(): Promise<void> {
   await settle();
   check("birth: the member holds the Hub, not Team", memberTools.includes("Hub") && !memberTools.includes("Team"));
   check("member: its report reached the lead, addressed as \"lead\" rather than by session id", leadSaw.join("|").includes("PLAN_READY"));
-  check("member: framed with the member as actor", leadSaw.join("|").includes('"dba"'));
+  check("member: framed with the member as actor", leadSaw.join("|").includes('"db-migration/dba"'));
 
   // ── The lead steers its member with Team send — scope, not visibility ───────────────────
   faux.setResponses([
@@ -137,7 +137,9 @@ async function main(): Promise<void> {
   check("team send: it arrived", sawIn(dbaSession?.id).includes("REVISE_THE_PLAN"));
 
   // ── Scope holds: someone else's member is out of reach ──────────────────────────────────
-  const ops = await harness.sessions.create(asMember({ name: "ops", team: "team:host:other", type: "ops" }));
+  const ops = await harness.sessions.create();
+  const other = await net.createTeam({ name: "other" });
+  await net.addMember(other.id, { sessionId: ops.id, name: "ops", type: "ops" });
   faux.setResponses([
     fauxAssistantMessage(fauxToolCall("Team", { op: "send", to: "ops", message: "SHOULD_NOT_ARRIVE" }), { stopReason: "toolUse" }),
     fauxAssistantMessage("out of scope", { stopReason: "stop" }),
@@ -168,6 +170,20 @@ async function main(): Promise<void> {
   await lead.prompt("delegate something small");
   await settle();
   check("delegation: an Agent spawn is not on the roster", (await rosterEntry("quickie")) === undefined);
+
+  faux.setResponses([
+    fauxAssistantMessage(
+      fauxToolCall("Agent", { subagent_type: "helper", description: "coordinate", prompt: "form a review team" }),
+      { stopReason: "toolUse" },
+    ),
+    fauxAssistantMessage(fauxToolCall("Team", { op: "create", name: "child-team" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("formed", { stopReason: "stop" }),
+    fauxAssistantMessage("review organized", { stopReason: "stop" }),
+  ]);
+  await lead.prompt("ask a helper to organize the review");
+  const children = await net.list({ sessionId: lead.id, kind: "subagent" });
+  check("local: a child can explicitly create a team in its own name",
+    children.length === 1 && children[0]!.labels.some(label => label.endsWith(":child-team")));
 
   faux.unregister();
   await harness.close();

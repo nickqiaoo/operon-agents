@@ -47,7 +47,7 @@ const repository = new MemorySessionRepository();
 const work = new MemorySessionWork();
 const metadataStore = new MemoryManagedSessionStore();
 const service = new SessionService({ metadataStore, work });
-const alice = service.for("alice");
+const alice = service.asUser("alice");
 const session = await alice.create({ agent: "default", environment_id: "default" });
 const harness = await createServerHarness({
   infrastructure: () => ({ sessionRepository: repository }),
@@ -85,7 +85,7 @@ try {
   assert.equal(polls, 1);
   const event = { type: "external.message" as const, source: "ci", event_id: "1", text: "Build succeeded" };
   await assert.rejects(service.deliverExternal(session.id, event));
-  await assert.rejects(service.for("bob").deliverExternal(session.id, event));
+  await assert.rejects(service.asUser("bob").deliverExternal(session.id, event));
   await assert.rejects(alice.deliverExternal(session.id, { ...event, source: " " }));
   await assert.rejects(alice.deliverExternal(session.id, { ...event, text: "x".repeat(256 * 1024) }));
   await assert.rejects(alice.sendEvents(session.id, { events: [event as never] }));
@@ -96,7 +96,7 @@ try {
   assert.equal(messages.length, 1);
   assert(messages[0]!.processed_at);
   assert.equal(polls, 2);
-  const handle = await repository.open(session.id, { ownerKey: "alice" });
+  const handle = await repository.open(session.id, { userId: "alice" });
   assert(handle);
   const page = await handle.store.readRecordPage({ limit: 200, address: "main" });
   const delivered = page.data.map(row => agentEventFromRecord(row.record, session.id)).filter(item =>
@@ -114,17 +114,29 @@ try {
   assert.equal(polls, 3);
   assert.equal((await alice.listEvents(session.id)).data.filter(item => item.type === "agent.message").length, 2);
 
+  await alice.sendEvents(session.id, { events: [{ type: "user.interrupt" }] });
+  for (let i = 0; i < 300 && (await work.peek(session.id) || (await work.pending(session.id)).length); i++) await sleep(20);
+  assert.equal((await work.pending(session.id)).length, 0);
+  const beforeCompletion = polls;
   completed = true;
   const wake = { type: "external.wake" as const, source: "ci", event_id: "1" };
   await assert.rejects(alice.sendEvents(session.id, { events: [wake as never] }));
   const notified = await alice.deliverExternal(session.id, wake);
   assert.notEqual(notified, first);
+  for (let i = 0; i < 300 && (await work.peek(session.id) || (await work.pending(session.id)).length); i++) await sleep(20);
+  assert.equal((await work.pending(session.id)).length, 0);
+  assert.equal(polls, beforeCompletion + 1);
+  assert.equal((await alice.listEvents(session.id)).data.filter(e => e.type === "agent.message").length, 2);
+  await alice.sendEvents(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "continue" }] }] });
   await waitForReply("task completed");
-  assert.equal(polls, 4);
+  const journal = (await repository.open(session.id))!.store;
+  const records = (await journal.readRecordPage({ limit: 500 })).data;
+  assert.equal(records.filter(({ record }) => record.type === "context.append_message" &&
+    record.origin?.kind === "background_task").length, 1);
   assert.equal(calls, 1);
   assert.deepEqual(errors, []);
   assert.equal((await work.pending(session.id)).length, 0);
-  console.log("✓ Managed external messages, silent wake, owner checks, dedup and MCP session release");
+  console.log("✓ Managed external messages, silent wake, user ID checks, dedup and MCP session release");
 } finally {
   await worker.stop();
   faux.unregister();

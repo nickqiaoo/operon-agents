@@ -1,0 +1,145 @@
+:root {
+  color-scheme: light dark;
+  font: 16px/1.46 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --canvas: #fbfbfc;
+  --sidebar: #f5f6f8;
+  --ink: #1c1e22;
+  --muted: #626771;
+  --card: #fff;
+  --line: #e3e5ea;
+  --gray: #ebecef;
+  --blue: #d4eaff;
+  --action: #0964cc;
+  --focus: #095fc1;
+  --active: #147a48;
+  --alert: #a15400;
+  --danger: #b53446;
+  --shadow: 0 2px 8px #0f1c3509, 0 4px 25px #0f1c350b;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #171718;
+    --sidebar: #19191b;
+    --ink: #f4f4f5;
+    --muted: #b4b4ba;
+    --card: #2e2e32;
+    --line: #343437;
+    --gray: #28282b;
+    --blue: #12477f;
+    --focus: #91bfff;
+    --active: #52d592;
+    --alert: #ffc774;
+    --danger: #ff9aa9;
+    --shadow: 0 4px 24px #0003;
+  }
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, h1, h2, p, dd { margin: 0 }
+body { height: 100dvh; overflow: hidden; background: var(--canvas); color: var(--ink); -webkit-font-smoothing: antialiased }
+h1, h2 { letter-spacing: -.025em; font-weight: 600; line-height: 1.25 }
+h1 { font-size: 28px }
+h2 { font-size: 18px }
+button, a, input, textarea { font: inherit; color: inherit; border: none; background: none }
+button, a {
+  display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+  font-weight: 500; padding: 10px 15px; text-decoration: none; border-radius: 24px; cursor: pointer;
+}
+button:disabled { cursor: default; opacity: .5 }
+button:hover:not(:disabled), a:hover { background-color: var(--gray) }
+button.primary { background-color: var(--action); color: white }
+button.primary:hover:not(:disabled) { background-color: #085abd }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
+.symbols { position: absolute; width: 0; height: 0; overflow: hidden }
+svg { flex: none; width: 19px; height: 19px; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; fill: none }
+.logo { height: 66px; width: 66px; filter: drop-shadow(0 3px 5px #1369de20) }
+.icon { padding: 0; height: 36px; width: 36px; flex: none }
+
+#login { display: grid; place-items: center; height: 100%; overflow: auto; padding: 24px }
+#auth { width: min(360px, 100%); display: grid; text-align: center; gap: 18px }
+#auth svg { margin: auto }
+#auth p { color: var(--muted); margin-top: -8px }
+#auth label { display: grid; gap: 6px; text-align: left; font-size: 14px; font-weight: 500 }
+#auth input { padding: 11px 14px; font-size: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 14px }
+
+#home { display: flex; height: 100% }
+aside {
+  display: flex; flex-direction: column; flex: none; overflow: auto;
+  width: 302px; background: var(--sidebar); border-right: 1px solid var(--line);
+  padding: 22px 14px 12px; font-size: 14px;
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 0 8px; font-size: 18px; font-weight: 600; letter-spacing: -.03em }
+.brand .logo { width: 34px; height: 34px }
+#open-sidebar, #close-sidebar { display: none }
+aside h2 { font-size: 14px; margin: 26px 8px 10px; color: var(--muted); letter-spacing: 0 }
+#accounts section { display: flex; align-items: center; gap: 8px; padding: 6px 2px 12px 8px; line-height: 1.45 }
+#accounts strong { display: block; font-weight: 550; overflow-wrap: anywhere }
+#accounts span { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted) }
+#accounts span::before { content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 50% }
+#accounts .connected { color: var(--active) }
+#accounts .reconnect { color: var(--alert) }
+#accounts button { font-size: 12px; padding: 9px 6px; margin-left: auto; color: var(--focus) }
+#accounts .connected-action { color: var(--muted) }
+#connect, #new-chat { border: 1px solid var(--line); background-color: var(--card); padding: 9px }
+#connect:hover, #new-chat:hover { background-color: var(--gray) }
+aside p { margin: 9px 8px 0; font-size: 13px; color: var(--muted) }
+nav { margin: 10px 0; flex: 1; min-height: 96px; overflow-y: auto }
+nav button, footer > * { width: 100%; justify-content: start; padding: 11px; border-radius: 14px }
+nav button { text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; font-weight: 400 }
+nav button:focus-visible { outline-offset: -2px }
+nav [aria-current="page"] { background: var(--gray); font-weight: 550 }
+footer { border-top: 1px solid var(--line); padding-top: 8px; color: var(--muted) }
+
+main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center }
+header { text-align: center; padding: 20px 0 12px; width: 100% }
+#status { display: block; font-size: 13px; color: var(--muted); margin-top: 3px }
+#scroll {
+  width: 100%; min-height: 0; flex: 1; overflow-y: auto;
+  padding: 12px max(20px, (100% - 720px) / 2) 18px;
+}
+#welcome { min-height: 100%; padding: 18px 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; text-align: center }
+#welcome p { color: var(--muted); margin-top: -10px }
+#welcome .primary { padding-inline: 22px }
+.suggestion { font-size: 15px; background: var(--card); border: 1px solid var(--line); box-shadow: 0 1px 3px #121d3007 }
+.suggestion svg { color: var(--focus) }
+#reply-mail { display: flex; margin: 18px auto 0 }
+#messages { display: grid; gap: 12px }
+#messages p {
+  white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 22px; padding: 12px 17px;
+  max-width: min(84%, 560px); justify-self: start; background: var(--gray);
+}
+#messages .user { justify-self: end; background: var(--blue) }
+#approval { max-width: 470px; margin-top: 14px; padding: 22px; background: var(--card); border-radius: 24px; box-shadow: var(--shadow); overflow-wrap: anywhere }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; font-size: 14px; margin: 16px 0 }
+dt { color: var(--muted) }
+#body { padding: 16px 0 20px; white-space: pre-wrap; border-top: 1px solid var(--line) }
+#approval div { display: grid; grid-template-columns: 1fr 1fr; gap: 12px }
+#deny { background: var(--gray) }
+#deny:hover { filter: brightness(.96) }
+#compose {
+  display: flex; gap: 12px; align-items: end; padding: 9px 10px 9px 20px;
+  width: min(720px, 100% - 36px); margin: 4px 0 max(24px, env(safe-area-inset-bottom));
+  border-radius: 28px; background: var(--card); border: 1px solid var(--line); box-shadow: var(--shadow);
+}
+textarea { resize: none; min-width: 0; flex: 1; padding: 6px 0; line-height: 24px; max-height: 25dvh; outline: none }
+#compose:focus-within { border-color: var(--focus) }
+::placeholder { color: var(--muted) }
+#error, #notice { color: var(--danger); overflow-wrap: anywhere }
+#error:not(:empty) { margin-top: 14px }
+#notice {
+  position: fixed; z-index: 3; top: 14px; left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: 90%; background: var(--card); border-radius: 16px; padding: 14px; box-shadow: var(--shadow);
+}
+
+@media (max-width: 760px) {
+  #shade { position: fixed; inset: 0; background: #11182750; z-index: 1 }
+  aside { position: fixed; z-index: 2; inset: 0 auto 0 0; width: min(322px, 90vw); border-right: none }
+  #open-sidebar, #close-sidebar { display: inline-flex }
+  #open-sidebar { position: absolute; top: 14px; left: 14px }
+  #close-sidebar { margin-left: auto }
+  header { padding: 14px 0 8px }
+  #scroll { padding: 12px 16px }
+  #messages p { max-width: 92% }
+  #approval { padding: 18px }
+  #compose { width: calc(100% - 24px); margin-bottom: max(14px, env(safe-area-inset-bottom)) }
+}

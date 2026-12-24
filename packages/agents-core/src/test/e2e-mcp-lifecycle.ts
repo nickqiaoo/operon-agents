@@ -66,7 +66,7 @@ const client: McpClient = {
 const server = { name: "peer", clientView: client, fingerprint: "v1" } as MCPServer;
 const tool = { toolCallId: "call", address: "main", signal: new AbortController().signal,
   suspend(request: any, state: any) { throw new ToolSuspendSignal(request, state); } } as ToolRunContext;
-async function open(options: McpRuntimeOptions = {}, owner = "alice", endpoint = server, maxRunningTasks?: number) {
+async function open(options: McpRuntimeOptions = {}, userId = "alice", endpoint = server, maxRunningTasks?: number) {
   const background = new BackgroundManager({ maxRunningTasks });
   const steer = { steer(text: string, origin: any, opts?: any) {
     notices.push({ text, origin, id: opts?.id });
@@ -77,7 +77,7 @@ async function open(options: McpRuntimeOptions = {}, owner = "alice", endpoint =
   const ctx = { background, sessionId: "s", store, steer, events: { emit() {} } } as unknown as SessionContext;
   const run = new McpSessionRuntime(ctx, {
     current: () => endpoint, list: () => [], listTools: async () => [], reconnect: async () => {}, onStatusChange: () => () => {},
-  }, options, owner);
+  }, options, userId);
   await run.open();
   return run;
 }

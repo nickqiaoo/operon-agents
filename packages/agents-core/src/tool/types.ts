@@ -79,6 +79,12 @@ export interface ToolResult<Details = unknown> {
 export interface ToolContextBase<TContext = unknown> {
   readonly turnId: string;
   readonly toolCallId: string;
+  /**
+   * Names this one call within its session and `address`. `toolCallId` is the provider's, and some
+   * providers use the same one again in a later step. A paused call that runs again keeps its
+   * `invocationId`, so it can key work that must happen once.
+   */
+  readonly invocationId: string;
   readonly signal: AbortSignal;
   readonly environment: Environment;
   /**
