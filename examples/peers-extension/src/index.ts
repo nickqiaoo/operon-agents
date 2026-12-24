@@ -1,8 +1,7 @@
-import { createFilePeerRepo, createMemoryPeerRepo, peers, sharedLabelVisibility } from "operon-agents-peers";
+import { fileStore, localRuntime, peers } from "operon-agents-peers";
 
-// Session restoration comes from ExtensionHost, supplied by the embedding application.
-export default peers({
-  repo: ({ dataDir }) => dataDir !== undefined ? createFilePeerRepo(dataDir) : createMemoryPeerRepo(),
-  visibility: sharedLabelVisibility,
-  teammates: { member: { title: "teammate" } },
-});
+export default peers(host => ({
+  runtime: localRuntime(),
+  store: fileStore(host.dataDir!),
+  teammates: { member: { title: "teammate", description: "Works on a request independently" } },
+}));

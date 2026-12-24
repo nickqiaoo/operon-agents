@@ -12,7 +12,7 @@
  *    `origin.steerId`), or once the runtime dropped it (`steer.discarded`). Being pulled, or
  *    being on the Harness's in-memory queue, is not enough — a worker can die holding either.
  *  - `user.interrupt`: once the run it stopped has settled. Messages accepted before it that
- *    never reached the conversation are processed with it: an interrupt cancels what was queued.
+ *    never reached the conversation are discarded except for retained cross-session work and background results.
  *  - `user.tool_confirmation` / `user.custom_tool_result`: once the resumed run settles.
  *    Late replies and replies superseded by a newer valid answer settle immediately.
  */
@@ -25,10 +25,12 @@ export interface InboxQuery {
   readonly limit: number;
   readonly after?: string;
   /** Control replies and child notifications must pass queued messages at a pause. */
-  readonly kind?: "control" | "interrupt";
+  readonly kind?: "control" | "interrupt" | "ready" | "steer";
 }
 
 export interface InboxEntry {
+  /** Pending peer message limit. Concurrent sends can exceed it. */
+  readonly capacity?: number;
   /** Only the first entry of a keyed batch carries this private receipt. */
   readonly delivery?: { readonly digest: string; readonly count: number };
   /** Opaque position, present on bounded reads. */

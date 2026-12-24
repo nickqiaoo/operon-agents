@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, createHarness, createServerHarness, LocalEnvironment } from "operon-agents";
-import { askUserQuestionTool, DiskSessionRepository, PgSessionRepository, type PgExecutor } from "operon-agents/advanced";
+import { askUserQuestionTool, DiskSessionRepository, PgSessionRepository } from "operon-agents/advanced";
+import type { PgExecutor } from "operon-agents/advanced";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "./faux.ts";
 import { managedSessionsDDL, PgManagedSessionStore } from "../src/server/metadata-pg.ts";
 import { SessionService } from "../src/server/session-service.ts";
@@ -466,13 +467,14 @@ async function suite(url: string, mysql: boolean) {
       check("worker: child ids for deletion", (await work.tasks.childIds(session.id))[0] === task?.childId && !!task);
       const page = await service.listTasks(session.id);
       check("worker: indexed subagent history", page.data.length === 1 && page.data[0]?.status === "completed");
+      // Do not race the repair loop for the due refresh we inspect below.
+      await worker.stop();
       const held = await work.acquire(session.id);
       if (!held) throw new Error("expected free parent");
       await work.refreshes.schedule(session.id, Date.now() - 100, held.fence);
       await held.release();
       check("worker: durable refresh deadline", (await work.refreshes.due()).some(r => r.sessionId === session.id));
       check("worker: task outbox drained", !!task?.sent && !(await work.tasks.outbox()).length);
-      await worker.stop();
       const archived = await service.archive(session.id);
       check("archive: removes the durable refresh", archived.status === "terminated" &&
         !(await work.refreshes.due()).some(r => r.sessionId === session.id));

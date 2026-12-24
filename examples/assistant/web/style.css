@@ -1,0 +1,238 @@
+:root {
+  color-scheme: light dark;
+  font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--canvas);
+  --canvas: #fbfbfc;
+  --aside: #f6f6f8;
+  --ink: #191a1d;
+  --muted: #64666d;
+  --card: #fff;
+  --line: #e4e5e8;
+  --gray: #eaeaec;
+  --selected: #e8e9ed;
+  --blue: #cde6ff;
+  --action: #0665cf;
+  --focus: #0665cf;
+  --green: #12834d;
+  --alert: #a15400;
+  --danger: #bc3648;
+  --shadow: 0 2px 10px #1518240c, 0 4px 25px #1518240c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #171718;
+    --aside: #19191a;
+    --ink: #f4f4f5;
+    --muted: #b4b4ba;
+    --card: #303032;
+    --line: #343437;
+    --gray: #262628;
+    --selected: #303033;
+    --blue: #12477f;
+    --action: #0765cf;
+    --focus: #91bfff;
+    --green: #52d592;
+    --alert: #ffc774;
+    --danger: #ff9aa9;
+    --shadow: 0 4px 24px #0003;
+  }
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+.symbols { position: absolute; width: 0; height: 0; overflow: hidden }
+body, h1, h2, h3, p, fieldset, legend { margin: 0 }
+body { height: 100dvh; overflow: hidden; -webkit-font-smoothing: antialiased }
+h1, h2, h3 { line-height: 1.2; font-weight: 600; letter-spacing: -.025em }
+h1 { font-size: 27px }
+h2 { font-size: 21px }
+h3 { font-size: 17px }
+button, input, textarea, select { font: inherit; color: inherit; border: 0; background: none }
+button, select { cursor: pointer }
+button {
+  border-radius: 99px; display: inline-flex; align-items: center; justify-content: center;
+  gap: 9px; padding: 10px 15px; font-weight: 500; line-height: 1.3;
+}
+button:hover, select:hover { background-color: var(--gray) }
+button:active { filter: brightness(.94) }
+button:disabled { cursor: default; opacity: .52 }
+input, textarea { width: 100%; resize: none; padding: 12px 14px; background: var(--canvas); border-radius: 15px }
+::placeholder { color: var(--muted) }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
+svg { flex: none; width: 20px; height: 20px; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; fill: none }
+.portrait { width: 94px; height: 94px; border-radius: 50%; stroke: none; box-shadow: inset 0 0 0 1px #80808010 }
+.icon { width: 36px; height: 36px; padding: 0; color: var(--muted) }
+button.primary, #send { background: var(--action); color: white }
+button.primary:hover, #send:not(:disabled):hover { filter: brightness(.92) }
+.welcome { height: 100%; display: grid; place-items: center; overflow: auto; padding: 24px }
+#auth { width: min(380px, 100%); text-align: center }
+#auth, #new-bot { display: grid; gap: 20px }
+#auth .portrait { margin: auto; box-shadow: var(--shadow) }
+#auth p { margin-top: -10px; color: var(--muted) }
+#auth label, #new-bot label { display: grid; gap: 8px; text-align: left; font-size: 14px; font-weight: 500 }
+#auth input, #new-bot input, #new-bot textarea { font-size: 16px; font-weight: 400; border: 1px solid var(--line); background: var(--card) }
+#new-bot input, #new-bot textarea { background: var(--canvas) }
+#auth button { padding-block: 14px }
+dialog { width: min(440px, 92vw); padding: 26px; border-radius: 26px; border: 0; box-shadow: var(--shadow); background: var(--card); color: inherit }
+dialog::backdrop { background: rgba(22, 24, 36, .34); backdrop-filter: blur(4px) }
+.actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px }
+.actions button { min-height: 46px }
+.actions button:not(.primary) { background-color: var(--aside) }
+.actions button:not(.primary):hover { background: var(--gray) }
+#errors:not(:empty), #notice, #form-error { color: var(--danger); overflow-wrap: anywhere }
+#errors:not(:empty) { padding: 12px }
+#notice { position: fixed; z-index: 5; top: 12px; left: 50%; transform: translateX(-50%); background: var(--card); box-shadow: var(--shadow); border-radius: 16px; padding: 14px; max-width: 90% }
+
+#home { height: 100%; display: flex; isolation: isolate }
+aside { overflow-y: auto; background: var(--aside); flex: none; overscroll-behavior: contain }
+#sidebar { width: clamp(220px, 18vw, 280px); padding: 18px 12px 14px; border-right: 1px solid var(--line); display: flex; flex-direction: column }
+.heading { display: flex; align-items: center; justify-content: space-between; margin: 0 4px 20px 12px }
+#add, #logout, nav button { width: 100%; text-align: left; justify-content: start; font-size: 15px; padding: 11px 12px; border-radius: 15px }
+#add { background: var(--card); border: 1px solid var(--line); border-radius: 30px; justify-content: center; margin-bottom: 18px }
+#add:hover, nav [aria-current=true] { background: var(--selected) }
+#logout { color: var(--muted) }
+nav { overflow-y: auto; flex: 1 }
+nav button { gap: 11px; padding: 9px 10px }
+nav span, #name, .info > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+nav .portrait { width: 38px; height: 38px }
+nav :focus-visible { outline-offset: -2px }
+
+#chat { flex: 1; min-width: 0; display: flex; flex-direction: column }
+header { position: relative; display: grid; justify-items: center; padding: 16px 0 10px }
+#toggle-chats, #name, #jump, #compose, #example {
+  background: var(--card);
+  border: 1px solid #8080800b;
+  box-shadow: var(--shadow);
+}
+#toggle-chats { position: absolute; left: 18px; top: 16px; padding: 10px 16px; font-weight: 550 }
+#toggle-chats svg { color: var(--muted) }
+#toggle-chats:hover, #example:hover, #profile:hover #name { background: var(--gray) }
+#profile { flex-direction: column; background: transparent; padding: 0; gap: 0; max-width: 36vw }
+#profile .portrait { width: 60px; height: 60px; box-shadow: 0 0 0 2px var(--card), var(--shadow) }
+#name { position: relative; padding: 6px 14px; border-radius: 99px; font-size: 14px; font-weight: 600; margin-top: -4px; max-width: 100% }
+.status { display: flex; justify-content: center; align-items: center; gap: 6px; margin-top: 7px; font-size: 13px; color: var(--muted) }
+.status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
+.status[data-status=Connected]::before { background: var(--green) }
+.status[data-status=Working]::before { background: var(--focus) }
+.status[data-status="Waiting for you"]::before { background: var(--alert) }
+
+#conversation { position: relative; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-anchor: none }
+#conversation:focus-visible { outline-offset: -3px }
+#feed { width: min(810px, 100%); margin-inline: auto; padding: 10px 26px 30px; overflow-wrap: anywhere; font-size: 17px }
+#greeting { text-align: center; margin-top: clamp(48px, 18vh, 180px) }
+#greeting h1 { font-size: 32px; font-weight: 600 }
+#greeting p { margin: 8px 0 24px; color: var(--muted) }
+#example { padding: 14px 20px; text-align: left; font-size: 16px; border-radius: 24px }
+#example svg { color: var(--focus); transform: rotate(45deg) }
+#messages { display: flex; flex-direction: column; align-items: flex-start }
+#messages time { align-self: center; color: var(--muted); font-size: 13px; margin: 20px 0 12px }
+#messages time:first-child { margin-top: 0 }
+#messages article { max-width: 85%; border-radius: 24px; padding: 11px 17px; background: var(--gray); white-space: pre-wrap }
+#messages article.mine { align-self: flex-end; background: var(--blue) }
+article + article { margin-top: 16px }
+.reply + .reply, .mine + .mine { margin-top: 4px }
+.reply + .reply { border-top-left-radius: 6px !important }
+.reply:has(+ .reply) { border-bottom-left-radius: 6px !important }
+.mine + .mine { border-top-right-radius: 6px !important }
+.mine:has(+ .mine) { border-bottom-right-radius: 6px !important }
+#messages small { display: block; font-size: 12px; opacity: .8; text-align: right; margin-top: 2px }
+footer { position: relative; padding: 10px 22px max(18px, env(safe-area-inset-bottom)) }
+footer::before { content: ""; position: absolute; height: 25px; inset: -25px 0 auto; background: linear-gradient(transparent, var(--canvas)); pointer-events: none }
+#compose { max-width: 830px; display: flex; align-items: flex-end; margin: auto; border-radius: 32px; padding: 10px 12px 10px 23px; gap: 8px }
+#compose:focus-within { border-color: color-mix(in srgb, var(--focus) 25%, transparent) }
+#compose textarea { min-width: 40px; flex: 1; padding: 10px 0; line-height: 22px; max-height: min(30vh, 192px); background: none; outline: 0; font-size: 17px; border-radius: 0 }
+#compose select { font-size: 13px; color: var(--muted); padding: 6px; margin-block: 5px; height: 32px; border-radius: 14px }
+#send { width: 42px; height: 42px; padding: 0; flex: none }
+#send:disabled { background: var(--gray); color: var(--muted); opacity: 1 }
+#send svg { stroke-width: 2.4 }
+#jump { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); font-size: 14px; background: var(--blue); padding: 9px 15px }
+
+#approvals > * { width: min(510px, 100%); border-radius: 26px; margin-top: 16px; scroll-margin-block: 16px }
+.approval { padding: 20px; background: var(--card); border: 1px solid var(--line); box-shadow: 0 1px 4px #1111 }
+.approval h3 { display: flex; gap: 11px; align-items: flex-start; font-size: 18px; letter-spacing: -.01em }
+.approval h3 svg { width: 24px; height: 24px }
+.details { padding: 16px; margin: 18px 0; background: var(--aside); border-radius: 18px; font-size: 16px }
+.details strong { font-size: 14px; white-space: pre-wrap; font-weight: 550; color: var(--muted) }
+.details p { white-space: pre-wrap; margin-top: 10px }
+.question { padding: 18px; background: var(--gray) }
+fieldset { min-width: 0; padding: 0; border: 0 }
+fieldset + fieldset { margin-top: 16px }
+fieldset small { display: block; margin-top: 3px; font-size: 14px; color: var(--muted) }
+.option, .question input[type=text] {
+  margin-top: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px dashed color-mix(in srgb, var(--muted) 48%, transparent);
+  font-size: 16px;
+  background: transparent;
+}
+.option { cursor: pointer; position: relative }
+.option:hover { background: color-mix(in srgb, var(--card) 35%, transparent) }
+.option input { position: absolute; width: 1px; height: 1px; opacity: 0 }
+.option svg { visibility: hidden }
+.option:has(:checked), .question input[type=text]:not(:placeholder-shown) { border: 2px solid var(--ink); padding: 10px 12px }
+.option:has(:checked) svg { visibility: visible }
+.option:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px }
+.question button { width: 100%; margin-top: 16px; min-height: 44px }
+
+#panel { position: relative; width: clamp(310px, 24vw, 370px); padding: 56px 16px 20px; border-left: 1px solid var(--line); text-align: center }
+#close-panel { position: absolute; top: 12px; right: 12px }
+#panel .portrait { width: 100px; height: 100px; box-shadow: var(--shadow) }
+#full-name { margin-top: 8px; font-size: 23px; overflow-wrap: anywhere }
+#role { margin: 8px auto; white-space: pre-wrap; font-size: 15px; color: var(--muted); max-width: 260px; overflow-wrap: anywhere }
+#panel h3 { margin: 30px 6px 8px; padding-top: 24px; border-top: 1px solid var(--line); text-align: left }
+#jobs { text-align: left }
+#jobs p { color: var(--muted); margin: 14px 6px }
+.job { display: flex; gap: 3px; align-items: center }
+.job > :first-child { display: flex; flex: 1; min-width: 0; gap: 10px; padding: 10px 5px; border-radius: 16px; align-items: flex-start; text-align: left }
+.job > :first-child svg { width: 38px; height: 38px; padding: 9px; border-radius: 13px; background: var(--gray) }
+.job.waiting_user svg { color: var(--alert) }
+.job.error svg { color: var(--danger) }
+.job:is(.running,.queued) > :first-child svg { color: var(--focus) }
+@media (prefers-reduced-motion: no-preference) {
+  .job:is(.running,.queued) use { animation: spin 1s linear infinite; transform-origin: center }
+  @keyframes spin { to { transform: rotate(360deg) } }
+}
+.info { min-width: 0; flex: 1; line-height: 1.35; font-size: 14px; color: var(--muted); font-weight: 400 }
+.info > * { display: block }
+.info strong { font-weight: 550; font-size: 15px; color: var(--ink) }
+.info span { margin: 2px 0 }
+.info time { font-size: 12px }
+.job .stop { margin-right: 3px; flex: none }
+.job .stop:hover { color: var(--danger) }
+
+@media (max-width: 900px) {
+  #sidebar, #panel, #shade { position: fixed; inset: 0; z-index: 2; background: var(--canvas) }
+  #sidebar { width: min(82vw, 330px) }
+  #panel { width: 100%; border: 0; padding: 58px 20px 20px }
+  #shade { z-index: 1; background: #0004 }
+  #jobs, #panel h3 { max-width: 480px; margin-inline: auto }
+}
+@media (max-width: 600px) {
+  header { padding: 12px 0 6px }
+  #toggle-chats { left: 12px; top: 12px; font-size: 14px; padding: 10px 12px; gap: 6px }
+  #toggle-chats svg { width: 17px; height: 17px }
+  #profile .portrait { width: 50px; height: 50px }
+  #name { font-size: 13px; padding: 5px 11px }
+  #feed { padding: 10px 13px 24px; font-size: 16px }
+  #greeting { margin-top: 12vh }
+  #greeting h1 { font-size: 27px }
+  #example { margin-inline: 8px; font-size: 15px }
+  #messages article { max-width: 90%; padding: 10px 14px; border-radius: 21px }
+  .approval, .question { padding: 15px }
+  .approval h3 { font-size: 17px }
+  .details { padding: 14px; margin: 14px 0; font-size: 15px }
+  footer { padding: 6px 10px max(12px, env(safe-area-inset-bottom)) }
+  #compose { padding: 7px 8px 7px 17px; gap: 4px; border-radius: 28px }
+  #compose textarea { font-size: 16px }
+  #compose select { max-width: 125px; padding: 2px }
+  .icon { width: 40px; height: 40px }
+  dialog { padding: 22px }
+  .actions { grid-template-columns: auto auto; grid-auto-columns: 1fr; gap: 8px }
+  .approval .actions { grid-template-columns: 1fr 1fr }
+  .actions button { padding-inline: 10px; font-size: 15px }
+}

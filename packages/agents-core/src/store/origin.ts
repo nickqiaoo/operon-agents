@@ -118,14 +118,27 @@ export interface ExternalPromptOrigin {
   readonly kind: "external";
   readonly source: string;
   readonly actor?: string;
+  readonly replyTo?: string;
   readonly metadata?: Readonly<Record<string, ExternalOriginMetadataValue>>;
   /** The id of its `steer.queued` record — every external message arrives through the SteerBus. */
+  readonly steerId?: string;
+}
+
+/**
+ * Work another agent handed this one: the prompt of a subagent that runs in a session of its own.
+ * The agent acts on it as it would on a prompt, but a model wrote it, so nothing in it is the
+ * user's consent.
+ */
+export interface DelegationPromptOrigin {
+  readonly kind: "delegation";
+  /** See `UserPromptOrigin.steerId`. */
   readonly steerId?: string;
 }
 
 export type PromptOrigin =
   | UserPromptOrigin
   | UserFollowUpPromptOrigin
+  | DelegationPromptOrigin
   | InjectionOrigin
   | BackgroundTaskOrigin
   | ExtensionMessageOrigin
@@ -141,4 +154,11 @@ export const USER_PROMPT_ORIGIN: UserPromptOrigin = { kind: "user" };
 /** Only direct prompts and follow-ups can express the user's own intent. */
 export function isHumanOrigin(origin: PromptOrigin | undefined): origin is UserPromptOrigin | UserFollowUpPromptOrigin {
   return origin?.kind === "user" || origin?.kind === "user_follow_up";
+}
+
+/** What the agent was asked to do, by the user or by the agent that delegated to it. */
+export function isInstructionOrigin(
+  origin: PromptOrigin | undefined,
+): origin is UserPromptOrigin | UserFollowUpPromptOrigin | DelegationPromptOrigin {
+  return isHumanOrigin(origin) || origin?.kind === "delegation";
 }

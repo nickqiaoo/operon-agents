@@ -15,11 +15,14 @@ import type { PgExecutor } from "operon-agents/advanced";
 import type { ManagedEventResource } from "../protocol/types.ts";
 import { tasksDDL } from "./tasks-sql.ts";
 import type { InboxEntry } from "./inbox.ts";
-import { isControl, isDisposable } from "./internal-events.ts";
+import { initialReport } from "./reports.ts";
+import { admissionEffect, isControl, isDisposable } from "./internal-events.ts";
 import type { InputOutcome } from "./work.ts";
 import { ManagedConflictError } from "./errors.ts";
-import { WorkLeaseLostError, type SessionAdmission, type SessionWork, type WorkLease } from "./work.ts";
-import { SqlWork, eventTable, type WorkOptions } from "./work-sql.ts";
+import { WorkLeaseLostError } from "./work.ts";
+import type { SessionAdmission, SessionWork, WorkLease } from "./work.ts";
+import { SqlWork, eventTable } from "./work-sql.ts";
+import type { WorkOptions } from "./work-sql.ts";
 import { identifier, pgParams } from "./sql.ts";
 
 const NOW = "floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint";
@@ -48,8 +51,13 @@ CREATE TABLE IF NOT EXISTS ${table} (
   failures INT NOT NULL DEFAULT 0,
   retry_at BIGINT,
   refresh_at BIGINT,
+  report_state JSONB,
+  report_pending VARCHAR(128),
+  report_due BIGINT,
+  stopped BOOLEAN NOT NULL DEFAULT FALSE,
   refresh_origin BIGINT
 );
+CREATE INDEX IF NOT EXISTS ${table}_reports_idx ON ${table} (report_due) WHERE report_due IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ${table}_refresh_idx ON ${table} (refresh_at) WHERE refresh_at IS NOT NULL;
 -- Partial: only rows a claim could take are indexed, so a claim costs a range read over the
 -- backlog and the sessions currently running — never over every session that ever existed.
@@ -82,6 +90,7 @@ ${tasksDDL(table, false).join(";\n")};
 export class PgSessionWork extends SqlWork implements SessionWork {
   private readonly pool: PgExecutor;
   protected readonly now = NOW;
+  protected readonly messageMode = "payload->>'mode'";
   protected readonly integerType = "BIGINT";
   constructor(options: PgSessionWorkOptions) {
     super(options);
@@ -92,21 +101,29 @@ export class PgSessionWork extends SqlWork implements SessionWork {
     return (await this.pool.query(pgParams(sql), params)).rows;
   }
 
-  async register(id: string): Promise<void> {
-    await this.pool.query(`INSERT INTO ${this.table} (session_id) VALUES ($1) ON CONFLICT (session_id) DO NOTHING`, [id]);
+  async register(id: string, reportTo?: string): Promise<void> {
+    await this.pool.query(`INSERT INTO ${this.table} (session_id, report_state) VALUES ($1, $2::jsonb) ON CONFLICT (session_id) DO NOTHING`,
+      [id, reportTo ? JSON.stringify(initialReport(reportTo)) : null]);
   }
 
   protected async appendInputs(sessionId: string, entries: readonly InboxEntry[], admission?: SessionAdmission): Promise<void> {
+    const { stopped, peers, wake } = admissionEffect(entries);
+    const notify = wake === "always" ? "TRUE" : wake === "never" ? "FALSE" : `NOT ${this.table}.stopped`;
     // One statement: the events and the wake commit together, so no claim can see the wake
     // without the events or the events without the wake.
     const { rows } = await this.pool.query(
       `WITH wake AS (
-         ${admission ? `UPDATE ${this.table}` : `INSERT INTO ${this.table} (session_id, woken, execution_state)
-         VALUES ($1, true, 'queued') ON CONFLICT (session_id) DO UPDATE`} SET woken = true,
-           execution_state = CASE WHEN ${this.table}.execution_state IN ('idle','failed')
-             OR (${this.table}.execution_state = 'waiting_input' AND $3::boolean) THEN 'queued'
+         ${admission ? `UPDATE ${this.table}` : `INSERT INTO ${this.table} (session_id, woken, execution_state, stopped)
+         VALUES ($1, true, 'queued', COALESCE($6::boolean, false)) ON CONFLICT (session_id) DO UPDATE`} SET
+           woken = ${this.table}.woken OR ${notify},
+           stopped = COALESCE($6::boolean, ${this.table}.stopped),
+           execution_state = CASE WHEN (${notify}) AND (${this.table}.execution_state IN ('idle','failed')
+             OR (${this.table}.execution_state = 'waiting_input' AND $3::boolean)) THEN 'queued'
              ELSE ${this.table}.execution_state END
          WHERE ${admission ? "session_id = $1 AND " : ""}${this.table}.execution_state <> 'terminated'
+           AND ($8::int IS NULL OR (SELECT count(*) FROM ${this.events}
+             WHERE session_id = $1 AND is_input AND processed_at IS NULL
+               AND event_type = 'external.message' AND payload->>'source' = 'peer') + $7::int <= $8::int)
          RETURNING session_id),
        accepted AS (
          INSERT INTO ${this.events} (session_id, event_id, event_type, is_input, payload, accepted_at,
@@ -118,8 +135,15 @@ export class PgSessionWork extends SqlWork implements SessionWork {
           ORDER BY n)
        SELECT session_id FROM wake`,
       [sessionId, JSON.stringify(entries.map(entry => ({ ...entry.event, accepted_at: entry.acceptedAt }))), isControl(entries),
-        entries[0]?.delivery?.digest ?? null, entries[0]?.delivery?.count ?? null],
+        entries[0]?.delivery?.digest ?? null, entries[0]?.delivery?.count ?? null, stopped ?? null, peers, entries[0]?.capacity ?? null],
     );
+    if (!rows.length && entries[0]?.capacity !== undefined) {
+      const [row] = await this.read(`SELECT execution_state,
+        EXISTS (SELECT 1 FROM ${this.events} WHERE session_id = ? AND event_id = ?) AS duplicate
+        FROM ${this.table} WHERE session_id = ?`, [sessionId, entries[0].event.id, sessionId]);
+      if (row?.duplicate) return;
+      if (row && row.execution_state !== "terminated") throw new ManagedConflictError("mailbox_full");
+    }
     if (!rows.length && !isDisposable(entries)) throw new ManagedConflictError("Session is archived");
   }
 
@@ -162,10 +186,10 @@ export class PgSessionWork extends SqlWork implements SessionWork {
                ORDER BY sequence DESC LIMIT 1),
             summary AS (
               UPDATE ${this.table} SET
-                execution_state = COALESCE((SELECT CASE
+                execution_state = CASE WHEN execution_state = 'terminated' THEN execution_state ELSE COALESCE((SELECT CASE
                   WHEN event_type <> 'session.status_idle' THEN 'running'
                   WHEN payload->'stop_reason'->>'type' = 'requires_action' THEN 'waiting_input'
-                  ELSE 'idle' END FROM latest), execution_state),
+                  ELSE 'idle' END FROM latest), execution_state) END,
                 projection_cursor = COALESCE($5::text, projection_cursor)
               WHERE session_id IN (SELECT session_id FROM holder)
                 AND ($5::text IS NOT NULL OR EXISTS (SELECT 1 FROM latest)))
@@ -203,7 +227,7 @@ export class PgSessionWork extends SqlWork implements SessionWork {
            ORDER BY lease_until ASC NULLS LAST
            LIMIT 1 FOR UPDATE SKIP LOCKED) candidate
         WHERE w.session_id = candidate.session_id
-        RETURNING w.session_id, w.fence, w.failures, w.execution_state, w.projection_cursor, candidate.abandoned`,
+        RETURNING w.session_id, w.fence, w.failures, w.execution_state, w.projection_cursor, w.stopped, w.report_state, w.report_pending, candidate.abandoned`,
       [this.ownerId, this.ttlMs],
     );
     const row = rows[0];
@@ -224,7 +248,8 @@ export class PgSessionWork extends SqlWork implements SessionWork {
              woken = false,
              failures = ${this.table}.failures + CASE WHEN ${this.table}.lease_owner IS NULL THEN 0 ELSE 1 END
          WHERE ${this.table}.lease_until IS NULL OR ${this.table}.lease_until <= ${NOW}
-       RETURNING fence, failures, execution_state, projection_cursor`,
+       RETURNING fence, failures, execution_state, projection_cursor, stopped, report_state, report_pending,
+         failures > 0 AND execution_state <> 'retry_wait' AS abandoned`,
       [sessionId, this.ownerId, this.ttlMs],
     );
     const fence = rows[0]?.fence;

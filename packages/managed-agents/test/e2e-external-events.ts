@@ -114,13 +114,25 @@ try {
   assert.equal(polls, 3);
   assert.equal((await alice.listEvents(session.id)).data.filter(item => item.type === "agent.message").length, 2);
 
+  await alice.sendEvents(session.id, { events: [{ type: "user.interrupt" }] });
+  for (let i = 0; i < 300 && (await work.peek(session.id) || (await work.pending(session.id)).length); i++) await sleep(20);
+  assert.equal((await work.pending(session.id)).length, 0);
+  const beforeCompletion = polls;
   completed = true;
   const wake = { type: "external.wake" as const, source: "ci", event_id: "1" };
   await assert.rejects(alice.sendEvents(session.id, { events: [wake as never] }));
   const notified = await alice.deliverExternal(session.id, wake);
   assert.notEqual(notified, first);
+  for (let i = 0; i < 300 && (await work.peek(session.id) || (await work.pending(session.id)).length); i++) await sleep(20);
+  assert.equal((await work.pending(session.id)).length, 0);
+  assert.equal(polls, beforeCompletion + 1);
+  assert.equal((await alice.listEvents(session.id)).data.filter(e => e.type === "agent.message").length, 2);
+  await alice.sendEvents(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "continue" }] }] });
   await waitForReply("task completed");
-  assert.equal(polls, 4);
+  const journal = (await repository.open(session.id))!.store;
+  const records = (await journal.readRecordPage({ limit: 500 })).data;
+  assert.equal(records.filter(({ record }) => record.type === "context.append_message" &&
+    record.origin?.kind === "background_task").length, 1);
   assert.equal(calls, 1);
   assert.deepEqual(errors, []);
   assert.equal((await work.pending(session.id)).length, 0);

@@ -8,8 +8,8 @@
  *  - Event rows are the session's history in the managed vocabulary: every event a client sent
  *    (pending until processed, see `inbox.ts`) and every event a worker emitted.
  *
- * Input moves by PULL. `append` persists inputs and wakes the session row in one commit, so an
- * accepted event is never invisible to a claim. Idle workers claim woken sessions; a worker
+ * Input moves by PULL. `append` persists inputs and the decision to wake in one commit.
+ * Silent reports and stopped background results wait for the next conversation. Idle workers claim woken sessions; a worker
  * that already holds a session polls `pending` on its own schedule. Nothing in the API knows
  * which node runs a session, and nothing pushes to one.
  *
@@ -18,6 +18,7 @@
  */
 import type { InputDisposition, ManagedEventResource, ManagedSessionStatus } from "../protocol/types.ts";
 import type { InboxEntry, InboxQuery } from "./inbox.ts";
+import type { ReportState, ReportRecord } from "./reports.ts";
 import type { ManagedTaskStore } from "./tasks.ts";
 
 /** The scheduling state is durable even when no worker holds the session. */
@@ -28,6 +29,9 @@ export type InputOutcome = Exclude<InputDisposition, "pending">;
 export interface WorkLease {
   /** Snapshot taken by the claim, before any new output. */
   readonly state?: ExecutionState;
+  readonly stopped?: boolean;
+  readonly report?: ReportState;
+  readonly pendingReport?: boolean;
   readonly cursor?: string;
   readonly abandoned?: boolean;
   /** Throws synchronously if this holder can no longer issue runtime writes. */
@@ -96,7 +100,13 @@ export interface SessionWork {
    * notify the host on completion and multi-tenant MCP calls stay attached. */
   readonly refreshes?: SessionRefreshes;
   /** Reserve a dormant admission row before exposing a public session. */
-  register?(sessionId: string): Promise<void>;
+  register?(sessionId: string, reportTo?: string): Promise<void>;
+  requestArchive(sessionId: string): Promise<void>;
+  reportState(sessionId: string): Promise<ReportState | undefined>;
+  reportRecords(sessionId: string, through: string): Promise<readonly ReportRecord[]>;
+  saveReport(sessionId: string, fence: number, state: ReportState): Promise<boolean>;
+  pendingReports(): Promise<readonly ReportState[]>;
+  finishReport(sessionId: string, reportId: string, deferUntil?: number): Promise<void>;
   /** Commit the entire batch and wake atomically. For a keyed delivery compare
    * the first entry's digest and count on a duplicate id: identical retries
    * do nothing, changed batches conflict. Reject missing or sealed public

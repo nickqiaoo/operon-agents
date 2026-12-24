@@ -12,6 +12,10 @@
  * way in every deployment: persisted here, pulled there.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { retireChild } from "./child-sessions.ts";
+import { discardInbox } from "./inbox-reader.ts";
+import type { SessionReport } from "./reports.ts";
 import type {
   AgentRef,
   CreateManagedSessionRequest,
@@ -23,6 +27,7 @@ import type {
   ManagedEventResource,
   ManagedExternalEvent,
   ManagedInputResource,
+  MessageMode,
   ManagedPreviewableEventType,
   ManagedSessionResource,
   ManagedSessionStatus,
@@ -33,11 +38,7 @@ import type {
 } from "../protocol/types.ts";
 import type { EventBroadcaster } from "./broadcast.ts";
 import { ManagedConflictError, ManagedInvalidRequestError, ManagedSessionNotFoundError } from "./errors.ts";
-import {
-  type ManagedSessionMetadata,
-  type ManagedSessionStore,
-  type SessionCursor,
-} from "./metadata.ts";
+import type { ManagedSessionMetadata, ManagedSessionStore, SessionCursor } from "./metadata.ts";
 import {
   CreateSessionRequestSchema,
   ExternalEventSchema,
@@ -45,7 +46,8 @@ import {
   UpdateSessionRequestSchema,
   parseRequest,
 } from "./request-schemas.ts";
-import { restoreWake, type SessionWork } from "./work.ts";
+import { restoreWake, workStatus } from "./work.ts";
+import type { SessionWork } from "./work.ts";
 
 export interface SessionServiceOptions {
   /**
@@ -119,9 +121,19 @@ export class SessionService {
    * The agent and environment are recorded, not resolved — resolving them needs what a worker
    * holds, and doing it here would make creation depend on execution being available.
    */
-  async create(request: CreateManagedSessionRequest): Promise<ManagedSessionResource> {
+  async create(request: CreateManagedSessionRequest, options: { reportTo?: string; operationId?: string } = {}): Promise<ManagedSessionResource> {
     const input = parseRequest(CreateSessionRequestSchema, request);
-    const sessionId = `sesn_${randomUUID().replaceAll("-", "")}`;
+    const { reportTo, operationId } = options;
+    if (reportTo !== undefined || operationId !== undefined) {
+      if (!this.ownerKey) throw new ManagedInvalidRequestError("Host creation requires owner scope");
+      if (operationId !== undefined && (!operationId.trim() || input.initial_events?.length)) {
+        throw new ManagedInvalidRequestError("Idempotent creation requires a key and an empty session");
+      }
+      if (reportTo !== undefined && (await this.requireMetadata(reportTo)).archivedAt !== undefined)
+        throw new ManagedConflictError("Report destination is archived");
+    }
+    const sessionId = "sesn_" + (operationId === undefined ? randomUUID().replaceAll("-", "") :
+      createHash("sha256").update(JSON.stringify([this.ownerKey, operationId])).digest("hex").slice(0, 32));
     await this.validateCreate?.({
       sessionId,
       agent: input.agent,
@@ -131,7 +143,11 @@ export class SessionService {
     });
     // Registration precedes visibility. Public writes can now update an existing
     // row atomically, even if deletion finished after their ownership check.
-    await this.work.register?.(sessionId);
+    if (reportTo !== undefined && !this.work.register) throw new ManagedInvalidRequestError("Work store lacks report registration");
+    await this.work.register?.(sessionId, reportTo);
+    if (operationId !== undefined && (await this.work.reportState(sessionId))?.to !== reportTo) {
+      throw new ManagedConflictError("Creation key already bound to a different destination");
+    }
     const now = Date.now();
     const metadata: ManagedSessionMetadata = {
       sessionId,
@@ -144,6 +160,12 @@ export class SessionService {
       ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
     };
     const claimed = await this.metadata.create(metadata);
+    if (!claimed && operationId !== undefined) {
+      const prior = await this.retrieve(sessionId);
+      if (prior.agent.id !== input.agent.id || prior.agent.version !== input.agent.version ||
+          prior.environment_id !== input.environment_id) throw new ManagedConflictError("Creation key already in use");
+      return prior;
+    }
     if (!claimed) throw new ManagedConflictError(`session "${sessionId}" already exists`);
     if (input.initial_events !== undefined && input.initial_events.length > 0) {
       await this.accept(sessionId, input.initial_events);
@@ -180,12 +202,50 @@ export class SessionService {
     return this.retrieve(id);
   }
 
-  /** Stop accepting events. A running session must be interrupted and idle first. */
-  async archive(id: string): Promise<ManagedSessionResource> {
+  /** Normal archive requires an idle session. Host teardown seals admission first and drains under the lease. */
+  async archive(id: string, options?: { discardPending: true }): Promise<ManagedSessionResource> {
     const metadata = await this.requireMetadata(id);
+    if (options?.discardPending) {
+      await this.work.requestArchive(id);
+      // Seal admission before waiting for the active worker. A dead lease
+      // expires normally and a retry completes the same cleanup.
+      for (;;) {
+        const lease = await this.work.acquire(id);
+        if (!lease) { await delay(25); continue; }
+        try {
+          await this.work.tasks?.cancelRoot(id, lease.fence);
+          await discardInbox(this.work, lease);
+          await this.work.refreshes?.schedule(id, null, lease.fence);
+          await this.metadata.archive(id, { ownerKey: this.ownerKey });
+          break;
+        } finally { await lease.release(); }
+      }
+      await this.retireChildren(id);
+      return this.retrieve(id);
+    }
     if (metadata.archivedAt !== undefined) return this.toResource(metadata, "terminated");
     await this.seal(id, "archive");
     return this.retrieve(id);
+  }
+
+  /** Cancellation is asynchronous. Join live child leases and retire a queued or
+   * paused child directly, including when no worker is available. */
+  private async retireChildren(id: string): Promise<void> {
+    const tasks = this.work.tasks;
+    if (!tasks) return;
+    for (const child of await tasks.childIds(id)) {
+      for (;;) {
+        const lease = await this.work.acquire(child);
+        if (!lease) { await delay(25); continue; }
+        try {
+          const task = await tasks.active(child);
+          if (task) await retireChild(this.work, task, lease);
+          await discardInbox(this.work, lease);
+          break;
+        } finally { await lease.release(); }
+      }
+      await this.retireChildren(child);
+    }
   }
 
   private async seal(id: string, action: "archive" | "delete"): Promise<void> {
@@ -252,8 +312,49 @@ export class SessionService {
     return this.accept(id, input.events, idempotencyKey);
   }
 
+  /** Change host-side session bindings between opens. A concurrent send may enter
+   * the inbox, but its worker cannot assemble the old toolset during the change. */
+  async withIdleSession<T>(id: string, action: () => Promise<T>): Promise<T> {
+    if (!this.ownerKey) throw new ManagedInvalidRequestError("Changing bindings requires owner scope");
+    const { status } = await this.retrieve(id);
+    if (status === "terminated") throw new ManagedConflictError("Session is archived");
+    const lease = status === "idle" ? await this.work.acquire(id) : undefined;
+    if (!lease) throw new ManagedConflictError("Session is busy. Try again later.");
+    try {
+      if (lease.state === "terminated") throw new ManagedConflictError("Session is archived");
+      // A send between the status check and acquisition may have queued work.
+      if (lease.abandoned || lease.retry || workStatus(lease.state ?? "idle", false) !== "idle") {
+        await restoreWake(this.work, lease);
+        throw new ManagedConflictError("Session is busy. Try again later.");
+      }
+      const result = await action();
+      lease.assertCurrent();
+      return result;
+    } finally { await lease.release(); }
+  }
+
+  async latestReport(id: string): Promise<SessionReport | undefined> {
+    await this.requireMetadata(id);
+    return (await this.work.reportState(id))?.latest;
+  }
+
+  async delegate(id: string, input: { operationId: string; text: string; mode?: MessageMode }): Promise<{ messageId: string }> {
+    if (!this.ownerKey || !input.operationId.trim()) throw new ManagedInvalidRequestError("Delegation requires owner scope and a key");
+    if ((await this.requireMetadata(id)).archivedAt !== undefined) throw new ManagedConflictError("Session is archived");
+    const from = (await this.work.reportState(id))?.to ?? "main";
+    const messageId = "delegate_" + createHash("sha256").update(JSON.stringify([id, input.operationId])).digest("hex");
+    const { events } = parseRequest(SendEventsRequestSchema, { events: [{
+      type: "user.message", content: [{ type: "text", text: input.text }], mode: input.mode,
+    }] });
+    const delivery = { digest: createHash("sha256").update(JSON.stringify(events)).digest("hex"), count: 1 };
+    await this.work.append(id, [{ acceptedAt: Date.now(), delivery, event: {
+      ...events[0]!, delegation: { from }, id: messageId, processed_at: null,
+    } }], this.admission(id));
+    return { messageId };
+  }
+
   /** Authenticated host integrations only. Scope the service before accepting producer input. */
-  async deliverExternal(id: string, input: ManagedExternalEvent): Promise<string> {
+  async deliverExternal(id: string, input: ManagedExternalEvent, options?: { capacity: number }): Promise<string> {
     if (!this.ownerKey) throw new ManagedInvalidRequestError("External events require owner scope");
     const metadata = await this.requireMetadata(id);
     if (metadata.archivedAt !== undefined) throw new ManagedConflictError("Session is archived");
@@ -264,11 +365,32 @@ export class SessionService {
     const key = [this.ownerKey, id, delivery.type, delivery.source, delivery.event_id];
     const eventId = "sevt_ext_" + createHash("sha256").update(JSON.stringify(key)).digest("hex");
     const event = { ...delivery, id: eventId, processed_at: null };
-    await this.work.append(id, [{ event, acceptedAt: Date.now() }], this.admission(id));
+    if (options && (delivery.source !== "peer" || !Number.isSafeInteger(options.capacity) || options.capacity < 1)) {
+      throw new ManagedInvalidRequestError("Invalid peer capacity");
+    }
+    await this.work.append(id, [{ event, acceptedAt: Date.now(), capacity: options?.capacity }], this.admission(id));
     return eventId;
   }
 
-  /** Owner-scoped subagent history. No child session ids, prompts or result bodies. */
+  /** Stop one background invocation. An agent resumed later has a different task ID. */
+  async stopTask(id: string, taskId: string): Promise<boolean> {
+    await this.requireMetadata(id);
+    const store = this.work.tasks;
+    const task = await store?.get(taskId);
+    if (!store || task?.parentId !== id || !task.background || task.result) return false;
+    await store.cancel(id, taskId);
+    await this.work.wake(task.childId);
+    return true;
+  }
+
+  /** Resolve the owning session while its child is running. */
+  async taskRoot(id: string): Promise<string | undefined> {
+    if (!this.ownerKey) throw new ManagedInvalidRequestError("Task lookup requires owner scope");
+    const task = await this.work.tasks?.active(id);
+    return task?.ownerKey === this.ownerKey ? task.rootId : undefined;
+  }
+
+  /** Owner-scoped subagent history. No internal session IDs, prompts or full result bodies. */
   async listTasks(id: string, options: { limit?: number; page?: string } = {}) {
     await this.requireMetadata(id);
     const limit = options.limit ?? 20;
@@ -359,7 +481,7 @@ export class SessionService {
   }
 
   private admission(id: string) {
-    if (this.work.register) return "existing" as const;
+    if (this.work.distributed) return "existing" as const;
     return async () => {
       const row = await this.metadata.get(id, { ownerKey: this.ownerKey });
       return !!row && row.archivedAt === undefined;

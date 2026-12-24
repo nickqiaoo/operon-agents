@@ -1,12 +1,11 @@
-import {
-  findAnchoredAssistant, flattenPendingInterrupts, INTERRUPTION_STATE_KEY, parseInterruptionState,
-  type InterruptionState, type PendingRunInterrupt,
-} from "../conversation/interruption.ts";
+import { findAnchoredAssistant, flattenPendingInterrupts, INTERRUPTION_STATE_KEY, parseInterruptionState } from "../conversation/interruption.ts";
+import type { InterruptionState, PendingRunInterrupt } from "../conversation/interruption.ts";
 import { SandboxKeepalive } from './sandbox-keepalive.ts';
 import { EnvironmentNoticeInjector } from "./environment-notice-injector.ts";
 import type { InjectionManager } from "../capabilities/injection.ts";
 import { recoverOrphanedTurns } from "./lifecycle-recovery.ts";
-import { readSessionTails, type SessionProjection } from "../events/projection.ts";
+import { readSessionTails } from "../events/projection.ts";
+import type { SessionProjection } from "../events/projection.ts";
 import type { Environment } from "../tool/environment.ts";
 import type { ChatModel } from "../llm/define-model.ts";
 import type { ThinkingLevel } from "../llm/model.ts";
@@ -24,19 +23,16 @@ import {
   snapshotDrift,
   snapshotOf,
   unavailableEnvironment,
-  type EnvironmentDeclaration,
-  type EnvironmentMetadata,
-  type EnvironmentTableEntryInput,
-  type SubagentEnvironmentAccess,
 } from "../tool/environment-table.ts";
+import type { EnvironmentDeclaration, EnvironmentMetadata, EnvironmentTableEntryInput, SubagentEnvironmentAccess } from "../tool/environment-table.ts";
 import { WorkflowManager } from "./workflow/manager.ts";
 import type { WorkflowJournal } from "./workflow/journal.ts";
 import type { ContextBreakdown } from "./context-report.ts";
-import { joinAddress, type EventSink, ListenerSink, SessionEventPublisher } from "../events/index.ts";
-import { type Logger, envLogger, noopLogger } from "../logging/index.ts";
+import { joinAddress, ListenerSink, SessionEventPublisher } from "../events/index.ts";
+import type { EventSink } from "../events/index.ts";
+import { envLogger, noopLogger } from "../logging/index.ts";
+import type { Logger } from "../logging/index.ts";
 import {
-  type AgentRecord,
-  type AgentRecordBody,
   appendAudit,
   CheckpointingSessionStore,
   DEFAULT_ADDRESS,
@@ -48,19 +44,22 @@ import {
   SESSION_THINKING_KEY,
   SESSION_ENVIRONMENTS_KEY,
   SESSION_USAGE_KEY,
-  type SessionStore,
 } from "../store/index.ts";
+import type { AgentRecord, AgentRecordBody, SessionStore } from "../store/index.ts";
 import type { Usage } from "../protocol/index.ts";
 import { addUsage } from "../llm/usage.ts";
-import { eventSinkTracingBridge, type TracingProcessor } from "../tracing/index.ts";
+import { eventSinkTracingBridge } from "../tracing/index.ts";
+import type { TracingProcessor } from "../tracing/index.ts";
 import { subscribeTelemetryProjection } from "../telemetry/projection.ts";
 import { ConversationContext, readShardTail } from "../conversation/context.ts";
 import { readLog } from "../capabilities/capability-state.ts";
 import { CapabilityData } from "../capabilities/capability-data.ts";
 import { DurableStateWriter } from "./durable-state.ts";
-import { SteerBus, type SteerContent, type SteerOptions, type SteerOrigin, type SteerReceipt } from "../conversation/steer.ts";
+import { SteerBus } from "../conversation/steer.ts";
+import type { SteerContent, SteerOptions, SteerOrigin, SteerReceipt } from "../conversation/steer.ts";
 import type { Capability, CapabilityDiagnostic, SessionControls } from "../capabilities/capability.ts";
-import { type ProjectInstructions, type SessionPromptContext, SystemPromptContextCache } from "./instruction-context.ts";
+import { SystemPromptContextCache } from "./instruction-context.ts";
+import type { ProjectInstructions, SessionPromptContext } from "./instruction-context.ts";
 import type { InstructionUpdates } from "../config/schema.ts";
 import { PromptSnapshots } from "./prompt-snapshot.ts";
 import type { GoalStore } from "../capabilities/goal/goal-store.ts";
@@ -337,6 +336,7 @@ export interface RunSession {
   registerFrameBus(address: string, bus: SteerBus): () => void;
   /** Whether a subagent is at work on the conversation at `address`, or queued to be. */
   isAgentRunning(address: string): boolean;
+  steerTo(address: string, content: SteerContent, origin: SteerOrigin, options?: SteerOptions): SteerReceipt | undefined;
   /**
    * Rebuild a frame's conversation from its shard to resume it — read from the shard's newest
    * checkpoint, never its head — and restore the frame's own capability state (its todo list)

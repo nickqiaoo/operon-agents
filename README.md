@@ -349,6 +349,8 @@ Each example is runnable and imports from `operon-agents` exactly as a real cons
 | [`durable-interruption`](./examples/durable-interruption) | Persist an approval, close the harness, reopen the session, resume by `approvalId`. |
 | [`goals-and-transcript`](./examples/goals-and-transcript) | A goal-driven session with a turn budget, then reading the conversation log back. |
 | [`managed-agents`](./examples/managed-agents) | A managed control plane: HTTP + SSE, steer/interrupt, a swappable E2B sandbox, plus a client. |
+| [`assistant`](./examples/assistant) | Delegate to background agents, update running tasks and approve requests while chatting on port 5271. |
+| [`project`](./examples/project) | Coordinate independent threads, approve simulated publishing and receive automatic reports on port 5262. |
 | [`app-server`](./examples/app-server) | Drive the harness from another process over NDJSON JSON-RPC on stdio — both ends written out. |
 | [`extension-template`](./examples/extension-template) | The canonical file extension, esbuild-bundled to one file a harness loads at runtime. |
 | [`peers-extension`](./examples/peers-extension) | An extension with a `create` half — process-shared state across sessions. |

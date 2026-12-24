@@ -55,6 +55,7 @@ export type {
   PromptOrigin,
   UserPromptOrigin,
   UserFollowUpPromptOrigin,
+  DelegationPromptOrigin,
   InjectionOrigin,
   BackgroundTaskOrigin,
   CronJobOrigin,

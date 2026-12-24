@@ -7,6 +7,84 @@ version and are released together, so this file covers all of them.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Managed user and external messages accept `mode: "steer" | "follow_up"`. A busy worker reads
+  steer messages between steps and leaves follow-ups in the inbox for the next turn. An idle
+  worker queues one page of up to 64 messages together.
+- The owner-scoped host can `create(request, { reportTo, operationId })`, `delegate`,
+  read `latestReport` and drain a session with
+  `archive(id, { discardPending: true })`. Thread reports use the same durable inbox as other
+  messages. These operations and the delegation origin are reserved for trusted host code.
+- `AgentSend` adds instructions to a running child. `BackgroundList` lists active and recent work
+  even after compaction. Managed task summaries include titles, results and `waiting_user`.
+  Human waits pause the active timeout. A host can call `stopTask` on one background child.
+- Peers supports local files and `operon-agents-peers/managed` with PostgreSQL teams and direct
+  Managed delivery. Hosts can attach existing sessions to a team without a leader. Actors, message
+  IDs and reply targets are visible to the agent.
+- The web demo in `examples/assistant` delegates to background agents, forwards mid-task
+  instructions and lets users approve requests or stop individual tasks while chatting.
+  In `examples/project`, a coordinator opens independent threads and summarizes their automatic
+  reports. Users can chat with a thread directly and approve simulated publishing. Both demos
+  use a local scripted model and support PostgreSQL or embedded PGlite.
+
+- `ToolContextBase.invocationId` names one tool call within a conversation. It stays the same when the
+  call continues after a wait. Use it, not the provider's call id, as the key for work a call starts:
+  some providers use the same call id again in a later step.
+- A message can have the origin `delegation`: a task the parent agent gave this one. The agent carries
+  it out and input guardrails check it, but it does not count as the user's consent.
+- `HarnessSession.cancel({ discard })` also drops queued messages the user did not write, named by
+  the `steerId` of their receipts. Without it they stay queued, as before.
+
+### Changed
+
+- **Breaking** Upgrade Managed tables using the SQL in the [Managed README](packages/managed-agents/README.md)
+  and roll out workers before enabling API clients that send `mode`. Custom work stores must
+  implement filtered reads, stop state, processed-input lookup, archival and report delivery. Custom task
+  stores need clock updates, task summaries and pending-result checks.
+- **Breaking** Replace the Peers `repo` option with `runtime: localRuntime()` and
+  `store: fileStore(existingDirectory)`. Keep the directory for existing team rosters.
+  Drain pending mail before upgrading. Startup discards legacy mailbox entries.
+  Replace session `member` settings with host `createTeam` and `addMember` calls.
+  Add only idle sessions. Change tool arguments from `interrupt` to `mode`.
+  The recipient sees `replyTo` as a label. Read `stats(teamId)` per team, including
+  model usage from each member's subagents. Failed deliveries count toward send limits.
+  Locally, queued messages can start another turn after cancellation. Restarting after
+  a crash can deliver a local message twice.
+- **Breaking** A Managed interrupt leaves the session stopped across worker changes. Unread
+  delegations, peer messages, thread reports and background results wait for new input.
+  Child questions and answers still pass through immediately.
+
+- **Breaking** `ToolContextBase` and `SubagentRequest` have a required `invocationId`. Only code that
+  builds a tool context or a request by hand has to add it, usually a test.
+- **Breaking** `SteerBus.discardUserMessages` is renamed `discardInstructions` and drops queued
+  delegated tasks as well.
+
+### Fixed
+
+- In managed sessions, a message that arrived just before the session paused for a foreground
+  subagent left it stuck until someone pressed stop: the worker kept the session because of the queued
+  message, and the subagent was only started once the session was let go. A session that paused for an
+  answer from the user kept its worker slot in the same way. The message now stays in the inbox and is
+  read when the turn continues.
+- On a single-tenant worker, a foreground subagent did not start while a local background command,
+  such as a dev server, was still running.
+- When the provider used a tool call id twice in one run, the second managed subagent never ran. Its
+  call got the first one's task, and a foreground call waited forever.
+- The task a managed agent gave its subagent was recorded as the user's own message, so automatic
+  approval could take the parent's words for the user's consent. It is now recorded as `delegation`.
+  Compaction still keeps its full text.
+- `user.interrupt` threw away the result of a background subagent that the main agent had not read
+  yet, and nothing sent it again. A background subagent's question, and the user's answer to one, were
+  lost in the same way. A stop now drops only messages from the user and from outside. What background
+  work sent is kept for the next conversation.
+- A message from outside that `user.interrupt` had marked as `discarded` could still start a turn and
+  enter the conversation. The stop then failed with `SessionBusyError` and was tried again.
+- A background result was lost when a run was cancelled while an input guardrail was checking another
+  message that had arrived with it.
+
 ## [0.1.0-alpha.50] — 2026-12-24
 
 ### Changed

@@ -73,6 +73,7 @@ export interface SubagentMeta {
   readonly background: boolean;
   readonly parentAddress?: string;
   readonly parentToolCallId?: string;
+  readonly parentAgent?: string;
   /**
    * The environment the subagent was sent to (the Agent tool's `target`), by name. Absent = it
    * runs where its parent does. A resume goes back to the same one.
@@ -106,6 +107,7 @@ function subagentMetaOf(record: AgentRecord): SubagentMeta | undefined {
     description: data.description,
     background: data.background === true,
     parentAddress: data.parentAddress,
+    parentAgent: data.parentAgent,
     parentToolCallId: data.parentToolCallId,
     ...(typeof data.environment === "string" ? { environment: data.environment } : {}),
   };

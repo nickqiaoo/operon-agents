@@ -30,7 +30,10 @@ export const AgentRefSchema = z.union([
 
 const TextBlockSchema = z.object({ type: z.literal("text"), text: z.string() }).strict();
 
+const mode = z.enum(["steer", "follow_up"]).optional();
+
 const UserMessageSchema = z.object({
+  mode,
   type: z.literal("user.message"),
   content: z.array(TextBlockSchema).min(1).readonly()
     .refine((blocks) => blocks.some((block) => block.text.trim().length > 0), "content must contain some text"),
@@ -55,7 +58,8 @@ export const ManagedInputEventSchema = z.discriminatedUnion("type", [
 
 const externalIdentity = { source: nonBlank("source"), event_id: nonBlank("event_id") };
 export const ExternalEventSchema = z.discriminatedUnion("type", [
-  z.object({ ...externalIdentity, type: z.literal("external.message"), text: nonBlank("text") }).strict(),
+  z.object({ ...externalIdentity, type: z.literal("external.message"), text: nonBlank("text"), mode,
+    actor: nonBlank("actor").optional(), replyTo: nonBlank("replyTo").optional() }).strict(),
   z.object({ ...externalIdentity, type: z.literal("external.wake") }).strict(),
 ]);
 

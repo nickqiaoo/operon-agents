@@ -15,8 +15,8 @@ import {
   StoreTaskListPersistence,
   TaskStore,
   taskCapability,
-  type ToolResult,
 } from "../index.ts";
+import type { ToolResult } from "../index.ts";
 import { taskCreateTool, taskGetTool, taskListTool, taskUpdateTool } from "../capabilities/task/tools.ts";
 
 const checks: Array<[string, boolean]> = [];
@@ -112,9 +112,8 @@ async function testSessionIntegration(root: string): Promise<void> {
   const store2State = new TaskStore();
   const session2 = await openTestSession({ store: new DiskSessionStore(sessionDir), capabilities: [taskCapability(store2State), backgroundCapability()] });
   check("Session: task list survives reopen via capability", store2State.list().length === 1 && store2State.get("1")!.subject === "session-task");
-  // BackgroundList is a host/admin helper, not a model capability tool. TaskList remains.
   const names = session2.capabilities.flatMap((c) => (c.tools ?? []).map((t) => t.schema.name));
-  check("background list is not exposed to the model", !names.includes("BackgroundList") && names.includes("TaskList"));
+  check("background list and todo list are separate model tools", names.includes("BackgroundList") && names.includes("TaskList"));
   await session2.close();
 }
 

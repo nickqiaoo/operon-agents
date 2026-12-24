@@ -173,13 +173,13 @@ async function repairIsolation() {
   const aliceTasks = executorFor(work, a, "alice", undefined, {});
   const bobTasks = executorFor(work, b, "bob", undefined, {});
   assert(aliceTasks && bobTasks);
-  const req = { runId: "r", parent: "main", type: "review", prompt: "check", background: true };
+  const req = { runId: "r", parent: "main", type: "review", toolCallId: "call_1", prompt: "check", background: true };
   const append = work.append.bind(work);
   work.append = async () => { throw new Error("initial disconnect"); };
   for (let i = 0; i < 32; i++) {
-    await assert.rejects(aliceTasks.submit({ ...req, toolCallId: String(i) }), /initial disconnect/);
+    await assert.rejects(aliceTasks.submit({ ...req, invocationId: String(i) }), /initial disconnect/);
   }
-  await assert.rejects(bobTasks.submit({ ...req, toolCallId: "b" }), /initial disconnect/);
+  await assert.rejects(bobTasks.submit({ ...req, invocationId: "b" }), /initial disconnect/);
   await work.refreshes.schedule(f.id, Date.now() - 200, a.fence);
   await work.refreshes.schedule(other.id, Date.now() - 100, b.fence);
   await a.release();

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { SessionReporter, deliverReport } from "../src/server/reports.ts";
 import assert from "node:assert/strict";
 import { ManagedConflictError } from "../src/server/errors.ts";
 import type { ManagedSessionStore } from "../src/server/metadata.ts";
@@ -20,7 +22,12 @@ export async function checkInputContract(work: SessionWork, metadataStore: Manag
     };
     await assert.rejects(a.sendEvents(id, batch, "key"), /lost commit receipt/);
   } finally { work.append = append; }
+  // A pre-mode receipt uses the exact JSON of the old schema.
+  const oldDigest = createHash("sha256").update(JSON.stringify(batch.events)).digest("hex");
   const retried = await a.sendEvents(id, batch, "key");
+  await peer.append(id, retried.data.map((event, i) => ({ acceptedAt: Date.now(), event,
+    ...(i === 0 && { delivery: { digest: oldDigest, count: 2 } }),
+  })));
   assert(retried.data.every(e => e.disposition === "pending" && e.processed_at === null));
   assert.deepEqual(await b.sendEvents(id, { events: batch.events.map(({ type, content }) => ({
     content: content.map(({ text, type }) => ({ text, type })), type,
@@ -89,5 +96,87 @@ export async function checkInputContract(work: SessionWork, metadataStore: Manag
     assert.equal(result.data[0]?.type === "user.message" && result.data[0].disposition, "discarded");
     assert.equal(result.next_page, null);
   } finally { await held.release("idle"); }
+  const scoped = { agent: "test", environment_id: "test" };
+  const main = await create();
+  const [t, retry] = await Promise.all([a, b].map(api => api.create(scoped, { reportTo: main.id, operationId: main.id })));
+  assert(t && retry);
+  assert.equal(t.id, retry.id);
+  assert.equal((await peer.reportState(t.id))?.to, main.id);
+  const foreign = new SessionService({ work, metadataStore }).for("foreign");
+  await assert.rejects(foreign.create(scoped, { reportTo: main.id }));
+  await assert.rejects(foreign.delegate(t.id, { text: "forged", operationId: "1" }));
+  await assert.rejects(foreign.latestReport(t.id));
+  await assert.rejects(foreign.withIdleSession(t.id, async () => "forbidden"));
+  await b.withIdleSession(t.id, async () => {
+    await assert.rejects(a.withIdleSession(t.id, async () => assert.fail("busy")), /Session is busy/);
+    assert.equal(await work.acquire(t.id), undefined, "binding change excludes a concurrent open");
+  });
+  await assert.rejects(a.create(scoped, { operationId: main.id }), /different destination/);
+  await assert.rejects(a.create({ ...scoped, reportTo: main.id } as typeof scoped));
+  await assert.rejects(a.sendEvents(t.id, { events: [{ ...message("forged"), delegation: { from: main.id } } as ReturnType<typeof message>] }));
+  const task = { operationId: "one", text: "a task", mode: "follow_up" as const };
+  const sent = await a.delegate(t.id, task);
+  await assert.rejects(b.withIdleSession(t.id, async () => assert.fail("queued")), /Session is busy/);
+  assert.deepEqual(await b.delegate(t.id, task), sent);
+  const urgent = await b.sendEvents(t.id, { events: [{ ...message("urgent"), mode: "steer" }] });
+  const steering = await work.pending(t.id, { kind: "steer", limit: 1 });
+  assert.equal(steering[0]?.event.id, urgent.data[0]!.id);
+  const stop = await a.sendEvents(t.id, { events: [{ type: "user.interrupt" }] });
+  const holder = (await peer.acquire(t.id))!;
+  assert(holder.stopped);
+  await peer.settleInputs(t.id, [urgent.data[0]!.id], "discarded", holder.fence);
+  await peer.settleInputs(t.id, [stop.data[0]!.id], "consumed", holder.fence);
+  assert.equal((await work.pending(t.id, { kind: "ready", limit: 1 })).length, 0);
+  await new SessionReporter(peer, holder).settle([], true);
+  await holder.release("idle");
+  assert.equal((await a.retrieve(main.id)).status, "idle");
+  assert.equal((await b.latestReport(t.id))?.status, "stopped");
+  assert.deepEqual((await a.latestReport(t.id))?.pending, [sent.messageId]);
+  await b.delegate(t.id, task);
+  assert.equal((await a.retrieve(t.id)).status, "idle");
+  assert.equal((await peer.pending(t.id, { kind: "ready", limit: 1 })).length, 0);
+  const bypassing = await b.sendEvents(main.id, { events: [{ ...message("steer"), mode: "steer" }] });
+  const busy = (await peer.acquire(main.id))!;
+  await peer.settleInputs(main.id, [bypassing.data[0]!.id], "consumed", busy.fence);
+  await busy.release("idle");
+  assert.equal((await work.pending(main.id, { kind: "ready", limit: 10 })).length, 1,
+    "consuming a later steer must not hide the eligible follow-up");
+  const resume = await b.sendEvents(t.id, { events: [message("continue")] });
+  const live = (await work.acquire(t.id))!;
+  const ready = await peer.pending(t.id, { kind: "ready", limit: 10 });
+  assert.deepEqual(ready.map(x => x.event.id), [sent.messageId, resume.data[0]!.id]);
+  await work.settleInputs(t.id, ready.map(x => x.event.id), "consumed", live.fence);
+  await work.recordOutput(t.id, [
+    { type: "agent.message", id: "a", processed_at: null, content: [{ type: "text", text: "done" }] },
+    { type: "session.status_idle", id: "end", processed_at: null, stop_reason: { type: "end_turn", outcome: "completed" } },
+  ], live.fence);
+  const original = work.finishReport;
+  try {
+    work.finishReport = async () => { throw new Error("lost report receipt"); };
+    await assert.rejects(new SessionReporter(work, live).settle(), /lost report receipt/);
+  } finally { work.finishReport = original; await live.release("idle"); }
+  const unsent = (await peer.pendingReports()).find(state => state.latest?.from === t.id)!;
+  assert.deepEqual(unsent.latest?.handled, [sent.messageId]);
+  assert.deepEqual(unsent.latest?.userMessages, ["continue"]);
+  await Promise.all([deliverReport(work, unsent), deliverReport(peer, unsent)]);
+  assert.equal((await work.pendingReports()).some(x => x.to === main.id), false);
+  assert.equal((await work.pending(main.id, { kind: "ready", limit: 10 })).length, 2);
+  const target = (await create()).id;
+  const sendPeer = (i: number) => (i % 2 ? a : b).deliverExternal(target, { type: "external.message",
+    actor: "team/alice", source: "peer", event_id: String(i), mode: "follow_up", text: "hello" }, { capacity: 2 });
+  const [firstPeer, secondPeer] = await Promise.all([sendPeer(0), sendPeer(1)]);
+  assert.notEqual(firstPeer, secondPeer);
+  await assert.rejects(sendPeer(2), /mailbox_full/);
+  assert.equal(await sendPeer(0), firstPeer);
+  assert.equal((await work.pending(target)).length, 2);
+  const taking = (await work.acquire(target))!;
+  await work.settleInputs(target, [firstPeer], "consumed", taking.fence);
+  await taking.release("idle");
+  const nextPeer = await sendPeer(5);
+  assert.equal(await sendPeer(0), firstPeer);
+  assert.deepEqual((await peer.pending(target)).map(e => e.event.id), [secondPeer, nextPeer]);
+  await a.archive(main.id, { discardPending: true });
+  assert.equal((await peer.pending(main.id)).length, 0);
+  console.log("PASS cross-worker delivery modes, stop, reports, tenant isolation and peer capacity");
   console.log("PASS input acknowledgement, durable batch idempotency, disposition and result delivery");
 }

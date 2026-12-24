@@ -1,144 +1,93 @@
-/**
- * Durability: the write-ahead ledger, the restart pass over it, and the card store that keeps
- * parked teammates discoverable across a restart.
- *
- * The window the ledger closes: `steerTo` only puts a message on an in-memory queue, so a crash
- * before the recipient consumes it loses the message. The ledger records it first and clears it
- * only when the recipient's `message.appended` proves it entered their conversation — so whatever
- * is left after a restart is exactly what was lost.
- *
- * The window the cards close: the roster is built from LIVE events, so without them a restart
- * would leave every parked teammate off the roster — undiscoverable, unaddressable, and its
- * stranded messages dropped by reconcile as "unknown recipient".
- *
- * Every "process" here is a harness with `peers({ repo })` registered; the host reaches the
- * network through its handle, the repo is the test's own object.
- */
-import { mkdtemp, readFile } from "node:fs/promises";
+/** Keep old team cards, drop legacy mail and replay outstanding local deliveries on startup. */
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "../../agents/test/faux.ts";
 import { createHarness } from "operon-agents";
-import { createFilePeerRepo, PEERS_SERVICE, peers, sharedLabelVisibility, type PeerMemberOptions, type PeerNetworkHandle, type PeerRepo } from "../src/index.ts";
+import { DiskSessionRepository } from "operon-agents/advanced";
+import { fauxAssistantMessage, registerFauxProvider } from "../../agents/test/faux.ts";
+import { fileStore, localRuntime, peers, PEERS_SERVICE } from "../src/index.ts";
+import type { PeerNetworkHandle } from "../src/index.ts";
 
-/** Born a member: the per-session param `peers()` reads to mount the Hub with this identity. */
-const asMember = (member: PeerMemberOptions) => ({ config: { extensions: { [PEERS_SERVICE]: { member } } } });
-
-const checks: Array<[string, boolean]> = [];
-function check(label: string, ok: boolean): void {
-  checks.push([label, ok]);
-  console.log(ok ? `✅ ${label}` : `❌ ${label}`);
-}
-
-async function settle(): Promise<void> {
-  for (let i = 0; i < 25; i++) await new Promise((resolve) => setTimeout(resolve, 10));
-}
-
-async function main(): Promise<void> {
-  const faux = registerFauxProvider();
-  /** A "process": one harness over the given repo. */
-  const boot = (repo: PeerRepo) => {
-    const harness = createHarness({
-    ...faux.harnessModel(),
-    extensions: [peers({ visibility: sharedLabelVisibility, repo })],
-    config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
+const dir = await mkdtemp(join(tmpdir(), "peers-file-"));
+const faux = registerFauxProvider();
+let active: ReturnType<typeof createHarness> | undefined;
+const boot = () => {
+  const harness = createHarness({
+    ...faux.harnessModel(), infrastructure: () => ({ sessionRepository: new DiskSessionRepository(join(dir, "sessions")) }),
+    extensions: [peers({ runtime: localRuntime(), store: fileStore(dir) })],
   });
-    return { harness, net: harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE) };
-  };
+  active = harness;
+  return { harness, net: harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE) };
+};
+const mailbox = join(dir, "mailbox.json");
+const cards = join(dir, "cards.json");
+try {
+  const before = boot();
+  const { id: alice } = await before.harness.sessions.create();
+  const { id: bob } = await before.harness.sessions.create();
+  const { id: otherBob } = await before.harness.sessions.create();
+  await before.harness.close();
+  const label = `team:${alice}:login`;
+  const other = `team:${alice}:signup`;
+  await writeFile(cards, JSON.stringify({
+    [alice]: { type: "lead", labels: [label, other] },
+    [other + "/bob"]: { type: "dba", labels: [other], name: "bob", sessionId: otherBob },
+    [label + "/bob"]: { type: "dba", description: "Postgres tuning", labels: [label], name: "bob", sessionId: bob },
+  }));
+  await writeFile(mailbox, JSON.stringify({
+    gone: [{ messageId: "orphan", from: other + "/bob", to: "gone", content: "ORPHAN", queuedAt: Date.now() }],
+    [alice]: [{ messageId: "pm_report", from: other + "/bob", to: alice, content: "REPORT", queuedAt: Date.now() }],
+    [label + "/bob"]: [{ messageId: "pm_old", from: alice, to: label + "/bob", content: "OLD", queuedAt: Date.now() }],
+  }));
+  const { harness, net } = boot();
+  const row = await net.getAgent(label + "/bob");
+  assert.equal(row?.sessionId, bob);
+  assert.equal(row?.status, "parked");
+  assert.equal(row?.description, "Postgres tuning");
+  assert.equal((await net.getAgent(other + "/bob"))?.sessionId, otherBob);
+  await net.reconcile();
+  assert.equal(await readFile(mailbox, "utf8"), "{}");
+  assert.equal(harness.sessions.get(alice), undefined);
+  assert.equal(harness.sessions.get(bob), undefined);
 
-  // ── The ledger clears only once the message is really in the recipient's conversation ──
-  {
-    const dir = await mkdtemp(join(tmpdir(), "peers-repo-"));
-    const repo = createFilePeerRepo(dir);
-    const { harness } = boot(repo);
-    const alice = await harness.sessions.create(asMember({ name: "alice", team: "t", type: "lead" }));
-    const bob = await harness.sessions.create(asMember({ name: "bob", team: "t", type: "dba", description: "Postgres tuning" }));
+  const session = await harness.sessions.resume(bob);
+  const gate = session.holdAtBoundary();
+  const receipt = await net.send({ sessionId: alice, address: "main", invocationId: "task", turnId: "turn" },
+    { to: "login/bob", message: "SURVIVED_THE_CRASH", mode: "steer", replyTo: "pm_report" });
+  assert.equal(receipt.status, "delivered");
+  assert.equal(session.status.hasQueuedMessages, true);
+  await harness.close();
+  gate.release();
+  const [pending] = JSON.parse(await readFile(mailbox, "utf8"))[bob];
+  assert.equal(pending.messageId, receipt.messageId);
+  assert.equal(pending.mode, "steer");
+  assert.equal(pending.address, "main");
+  await writeFile(mailbox, JSON.stringify({ [bob]: [
+    { ...pending, messageId: "stale", address: "main/coder-1", content: "FINISHED_CHILD" },
+    pending,
+  ] }));
 
-    faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("Hub", { op: "send", to: "bob", message: "HELLO_BOB" }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("sent", { stopReason: "stop" }),
-      fauxAssistantMessage("bob replies", { stopReason: "stop" }),
-    ]);
-    await alice.prompt("ping bob");
-    await settle();
-
-    check("ledger: settles once the recipient consumed it", (await repo.mailbox.pending("t/bob")).length === 0);
-    const cards = await readFile(join(dir, "cards.json"), "utf8");
-    check("cards: both teammates' identity cards reached disk", cards.includes('"alice"') && cards.includes(bob.id) && cards.includes("Postgres tuning"));
-    await harness.close();
-
-    // ── "Restart": a fresh process over the same directory seeds the roster from the cards alone ──
-    const restarted = boot(createFilePeerRepo(dir));
-    // The network is a HARNESS half: it exists as soon as the harness is built, before any
-    // session. An ordinary session (no member param, no team formed) composes the extension
-    // without touching the roster.
-    await restarted.harness.sessions.create();
-    // Through `list()`, the public entry point — it is what awaits seeding.
-    const bobRef = (await restarted.net.list()).find((ref) => ref.name === "bob");
-    check("seed: a parked teammate is back on the roster with no live event", bobRef?.status === "parked" && bobRef.kind === "session");
-    check("seed: its team label and session id survived the restart", bobRef?.labels?.includes("t") === true && bobRef.sessionId === bob.id);
-    check("seed: its card survived too", bobRef?.type === "dba" && bobRef.description === "Postgres tuning");
-    await restarted.harness.close();
-  }
-
-  // ── A recipient that is no longer on the roster is dropped, not retried forever ──
-  {
-    const dir = await mkdtemp(join(tmpdir(), "peers-repo-"));
-    const repo = createFilePeerRepo(dir);
-    const { harness, net } = boot(repo);
-    await harness.sessions.create(asMember({ name: "alice", team: "t" }));
-
-    // Planted directly: a live crash cannot be reproduced deterministically here, and the ledger's
-    // contract is what matters — an entry survives, and reconcile decides what to do with it.
-    await repo.mailbox.enqueue({ messageId: "pm_orphan", from: "alice", to: "agent-that-is-gone", content: "NOWHERE_TO_GO", queuedAt: Date.now() });
-    check("ledger: the planted entry survives in the store", (await repo.mailbox.pending("agent-that-is-gone")).length === 1);
-
-    const report = await net.reconcile();
-    check("reconcile: an unknown recipient is dropped, not retried forever", report.dropped === 1 && report.redelivered === 0);
-    check("reconcile: and the ledger is cleared", (await repo.mailbox.pending("agent-that-is-gone")).length === 0);
-    await harness.close();
-  }
-
-  // ── Reconcile redelivers to a recipient that IS reachable ──
-  {
-    const dir = await mkdtemp(join(tmpdir(), "peers-repo-"));
-    const repo = createFilePeerRepo(dir);
-    const { harness, net } = boot(repo);
-    await harness.sessions.create(asMember({ name: "alice", team: "t" }));
-    const bob = await harness.sessions.create(asMember({ name: "bob", team: "t" }));
-
-    // Plant a ledger entry as if a previous process had died mid-delivery.
-    await repo.mailbox.enqueue({ messageId: "pm_lost", from: "t/alice", to: "t/bob", content: "SURVIVED_THE_CRASH", queuedAt: Date.now() });
-    const bobSaw: string[] = [];
-    bob.onEvent((event) => { if (event.type === "message.appended") bobSaw.push(JSON.stringify(event)); });
-
-    faux.setResponses([fauxAssistantMessage("bob handles the recovered message", { stopReason: "stop" })]);
-    const report = await net.reconcile();
-    await settle();
-
-    check("reconcile: redelivered the stranded message", report.redelivered === 1 && report.dropped === 0);
-    check("reconcile: it reached the recipient's conversation", bobSaw.join("|").includes("SURVIVED_THE_CRASH"));
-    check("reconcile: and the ledger cleared itself again", (await repo.mailbox.pending("t/bob")).length === 0);
-    await harness.close();
-  }
-
-  // ── mailboxCapacity is a hard limit, enforced atomically inside enqueue ──
-  {
-    const dir = await mkdtemp(join(tmpdir(), "peers-repo-"));
-    const repo = createFilePeerRepo(dir);
-    const results = await Promise.all(
-      Array.from({ length: 5 }, (_, i) =>
-        repo.mailbox.enqueue({ messageId: `pm_${i}`, from: "a", to: "b", content: "x", queuedAt: Date.now() }, { capacity: 2 }),
-      ),
-    );
-    const accepted = results.filter((r) => r.accepted).length;
-    check("capacity: concurrent sends cannot overfill the mailbox", accepted === 2 && (await repo.mailbox.pending("b")).length === 2);
-  }
-
+  const after = boot();
+  faux.setResponses([fauxAssistantMessage("received", { stopReason: "stop" })]);
+  await after.net.reconcile();
+  const resumed = after.harness.sessions.get(bob)!;
+  await resumed.whenIdle();
+  await resumed.close();
+  assert.equal(await readFile(mailbox, "utf8"), "{}");
+  const history = await after.net.getMemberHistory(row!.agentId);
+  const received = history.items.filter(item => item.kind === "message" && item.origin?.kind === "external");
+  assert.equal(received.length, 1);
+  const item = received[0]!;
+  assert(item.kind === "message" && item.origin?.kind === "external");
+  assert.equal(item.origin.actor, "login/lead");
+  assert.equal(item.origin.replyTo, "pm_report");
+  assert.equal(item.origin.steerId, receipt.messageId);
+  assert.match(JSON.stringify(item), /SURVIVED_THE_CRASH/);
+  assert.match(await readFile(cards, "utf8"), /Postgres tuning/);
+  console.log("PASS old cards, legacy mail discarded and current mail replayed on restart");
+} finally {
+  await active?.close();
   faux.unregister();
-  const failed = checks.filter(([, ok]) => !ok);
-  console.log(`\n${checks.length - failed.length}/${checks.length} passed`);
-  if (failed.length > 0) process.exit(1);
+  await rm(dir, { recursive: true, force: true });
 }
-
-await main();

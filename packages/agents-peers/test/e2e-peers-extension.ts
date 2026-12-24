@@ -12,8 +12,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider, offeredToolNames } from "../../agents/test/faux.ts";
-import { createHarness, type Harness } from "operon-agents";
-import { PEERS_SERVICE, peers, sharedLabelVisibility, type PeerNetworkHandle } from "../src/index.ts";
+import { createHarness } from "operon-agents";
+import type { Harness } from "operon-agents";
+import { PEERS_SERVICE, peers, localRuntime, memoryStore } from "../src/index.ts";
+import type { PeerNetworkHandle } from "../src/index.ts";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -32,12 +34,12 @@ const peersUrl = pathToFileURL(resolve(import.meta.dirname, "../src/index.ts")).
 // value. A file repo in the data dir the framework hands the extension (`host.dataDir`, outside
 // the bundle) makes the roster survive a reload — and an update that replaces the bundle.
 const bundleSource = `
-import { createFilePeerRepo, peers, sharedLabelVisibility } from ${JSON.stringify(peersUrl)};
-export default peers({
-  repo: ({ dataDir }) => createFilePeerRepo(dataDir),
-  visibility: sharedLabelVisibility,
+import { fileStore, peers, localRuntime } from ${JSON.stringify(peersUrl)};
+export default peers(host => ({
+  store: fileStore(host.dataDir),
+  runtime: localRuntime(),
   teammates: { member: { title: "teammate" } },
-});
+}));
 `;
 
 type Faux = ReturnType<typeof registerFauxProvider>;
@@ -96,7 +98,7 @@ async function main(): Promise<void> {
   {
     const harness = createHarness({
     ...faux.harnessModel(),
-    extensions: [peers({ visibility: sharedLabelVisibility, teammates: { member: { title: "teammate" } } })],
+    extensions: [peers({ runtime: localRuntime(), store: memoryStore(), teammates: { member: { title: "teammate" } } })],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
     check("value: the harness half's service is declared before the first session (a consumer may `uses` it)", harness.services.has(PEERS_SERVICE));

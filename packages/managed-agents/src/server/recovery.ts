@@ -1,6 +1,8 @@
-import { agentEventFromRecord, type SessionStore } from "operon-agents/advanced";
+import { agentEventFromRecord } from "operon-agents/advanced";
+import type { SessionStore } from "operon-agents/advanced";
 import type { AgentEvent } from "operon-agents";
 import type { ManagedInputResource } from "../protocol/types.ts";
+import { outlivesInterrupt } from "./internal-events.ts";
 import type { InboxEntry } from "./inbox.ts";
 import type { ManagedEventTranslator } from "./wire-events.ts";
 import type { OutputChannel } from "./worker-lease.ts";
@@ -14,6 +16,7 @@ interface Recovered {
   readonly outcomes: ReadonlyMap<string, InputOutcome>;
   /** The turn that took them never reached its end. */
   readonly unfinished: boolean;
+  readonly orphan?: string;
 }
 
 /** Replay feeds the live translator and acknowledgement queue in journal order. */
@@ -36,21 +39,24 @@ export async function recoverSession(ctx: Recovery, pending: readonly InboxEntry
   // A clean release with a projection position already acknowledged delivery.
   // Custom tables and previously unprojected transcripts still need the old check.
   if (!repairing && lease.cursor !== undefined) return false;
-  const { outcomes, unfinished } = await recoverDelivered(lease.sessionId, store, pending);
+  // A steer may have bypassed any number of follow-ups, and a stop
+  // may now be hiding a delivery made by the previous holder.
+  if (repairing) pending = await ctx.work.pending(lease.sessionId);
+  const { outcomes, unfinished, orphan } = await recoverDelivered(lease.sessionId, store, pending);
   if (!repairing && !outcomes.size) return false;
   // observe() queues the ACK at message.appended, before projecting the
   // answer. A late ACK would put the result cursor past its own idle.
   for (const { event } of pending) {
     if (outcomes.has(event.id)) inFlight.set(event.id, event);
   }
-  await replayOutput(ctx);
+  await replayOutput(ctx, unfinished && !lease.stopped ? orphan : undefined);
   if (inFlight.size) {
     // A custom store may already have projected the consumption record.
     for (const event of inFlight.values()) ctx.ack(event, outcomes.get(event.id)!);
     inFlight.clear();
     await ctx.output.flush();
   }
-  return unfinished && [...outcomes.values()].includes("consumed");
+  return !lease.stopped && unfinished && [...outcomes.values()].includes("consumed");
 }
 
 /**
@@ -62,34 +68,50 @@ async function recoverDelivered(
   sessionId: string, store: SessionStore, entries: readonly InboxEntry[],
 ): Promise<Recovered> {
   const wanted = new Set(entries.filter((entry) => entry.event.type === "user.message" || entry.event.type === "external.message").map((entry) => entry.event.id));
+  const retained = new Set(entries.filter(e => outlivesInterrupt(e.event)).map(e => e.event.id));
   const outcomes = new Map<string, InputOutcome>();
   // The newest turn lifecycle event decides: an open `turn.started` means the run died.
   let unfinished: boolean | undefined;
+  let orphan: string | undefined;
+  // Harness assembly closes an open turn before replay. Its synthetic
+  // failure has no error. Only an unacknowledged input at the very tail
+  // can continue, never a turn that already produced model/tool output.
+  let tail = true;
   if (wanted.size === 0) return { outcomes, unfinished: false };
-  const oldest = Math.min(...entries.map((entry) => entry.acceptedAt)) - CLOCK_SKEW_MS;
+  const oldest = entries.reduce((min, e) => Math.min(min, e.acceptedAt), Infinity) - CLOCK_SKEW_MS;
   let after: string | undefined;
   for (;;) {
     const page = await store.readRecordPage({ limit: 128, order: "desc", address: "main", ...(after !== undefined ? { after } : {}) });
     for (const stored of page.data) {
-      if (stored.record.time !== undefined && stored.record.time < oldest) return { outcomes, unfinished: unfinished ?? false };
+      if (stored.record.time !== undefined && stored.record.time < oldest) return { outcomes, unfinished: unfinished ?? false, orphan };
       const event = agentEventFromRecord(stored.record, sessionId);
+      if (tail && event?.type === "turn.ended" && event.reason === "failed" && event.error === undefined && unfinished === undefined) {
+        orphan = event.eventId;
+      }
+      if (event?.type === "turn.started" || event?.type === "turn.paused") tail = false;
+      if (tail && event?.type === "message.appended") {
+        tail = false;
+        const last = steerOutcome(event);
+        if (orphan && last && wanted.has(last.id)) unfinished = true;
+      }
       if (unfinished === undefined && (event?.type === "turn.started" || event?.type === "turn.ended" || event?.type === "turn.paused")) {
         unfinished = event.type === "turn.started";
       }
       const settled = steerOutcome(event);
+      if (settled?.outcome === "discarded" && retained.has(settled.id)) continue;
       if (settled && wanted.delete(settled.id)) {
         outcomes.set(settled.id, settled.outcome);
       }
-      if (wanted.size === 0 && unfinished !== undefined) return { outcomes, unfinished };
+      if (wanted.size === 0 && unfinished !== undefined) return { outcomes, unfinished, orphan };
     }
-    if (page.next === undefined) return { outcomes, unfinished: unfinished ?? false };
+    if (page.next === undefined) return { outcomes, unfinished: unfinished ?? false, orphan };
     after = page.next;
   }
 }
 
 /** The output log is a projection. Rebuild only the suffix that the last
  * holder failed to commit. No prompts, approvals or tools run during replay. */
-async function replayOutput(ctx: Recovery): Promise<void> {
+async function replayOutput(ctx: Recovery, orphan?: string): Promise<void> {
   let after = ctx.lease.cursor;
   const replayed = new Set<string>();
   let seeded = after === undefined;
@@ -97,7 +119,7 @@ async function replayOutput(ctx: Recovery): Promise<void> {
     const page = await ctx.store.readRecordPage({ address: "main", order: "asc", after, limit: 128 });
     for (const { record, sequence } of page.data) {
       const event = agentEventFromRecord(record, ctx.lease.sessionId);
-      if (!event) continue;
+      if (!event || event.eventId === orphan) continue;
       if (!seeded) {
         await seedOutput(ctx, replayed, sequence);
         seeded = true;

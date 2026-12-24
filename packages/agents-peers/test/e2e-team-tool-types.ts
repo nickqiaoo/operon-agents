@@ -2,14 +2,16 @@
  * The `Team` tool advertises the spawnable teammate types up front — their keys and what each is
  * for — so a lead picks a real type instead of guessing one and learning the list from the error.
  *
- * (a) `buildTeamTool` renders the types into its description and the spawn `type` parameter; with
+ * (a) `buildPeerTool` renders the types into its description and the spawn `type` parameter; with
  *     no types it keeps the discover-by-error note and invents no list.
  * (b) Wiring: a lead session on a `peers()` harness actually receives that tool — the types flow
  *     from the extension's `teammates` through `mountTeam` into the schema the model is offered.
  */
 import { createHarness } from "operon-agents";
 import { fauxAssistantMessage, offeredTools, registerFauxProvider } from "../../agents/test/faux.ts";
-import { buildTeamTool, peers, sharedLabelVisibility, type PeerNetworkHandle, type TeammateTypeInfo } from "../src/index.ts";
+import { buildPeerTool } from "../src/tools.ts";
+import { peers, localRuntime, memoryStore } from "../src/index.ts";
+import type { PeerNetworkHandle } from "../src/index.ts";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -22,20 +24,20 @@ async function settle(): Promise<void> {
 }
 
 const stub = {} as PeerNetworkHandle;
-const types: readonly TeammateTypeInfo[] = [
+const types: { type: string; description?: string }[] = [
   { type: "coder", description: "writes and edits code" },
   { type: "reviewer", description: "reviews changes" },
   { type: "researcher" },
 ];
 
 function rendering(): void {
-  const schema = buildTeamTool(stub, () => "lead", {}, types).schema;
+  const schema = buildPeerTool(stub, "lead", undefined, types, true).schema;
   const params = JSON.stringify(schema.parameters);
   check("render: the description lists the spawnable keys", schema.description.includes("coder, reviewer, researcher"));
   check("render: the type parameter lists every type", params.includes("coder") && params.includes("reviewer") && params.includes("researcher"));
   check("render: the type parameter carries each description", params.includes("writes and edits code") && params.includes("reviews changes"));
 
-  const empty = buildTeamTool(stub, () => "lead", {}, []).schema;
+  const empty = buildPeerTool(stub, "lead", undefined, [], true).schema;
   check("render: no types invents no list", !empty.description.includes("Spawnable teammate types"));
   check("render: no types keeps the discover-by-error note", JSON.stringify(empty.parameters).includes("An unknown type fails and lists what is available"));
 }
@@ -45,7 +47,7 @@ async function leadReceivesTheTypes(): Promise<void> {
   const harness = createHarness({
     ...faux.harnessModel(),
     extensions: [peers({
-      visibility: sharedLabelVisibility,
+      runtime: localRuntime(), store: memoryStore(),
       teammates: {
         coder: { description: "writes and edits code" },
         reviewer: { description: "reviews changes" },

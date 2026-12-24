@@ -21,17 +21,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "../../agents/test/faux.ts";
-import { createHarness, type Harness } from "operon-agents";
+import { createHarness } from "operon-agents";
+import type { Harness } from "operon-agents";
 import type { AgentEvent } from "operon-agents-core";
-import {
-  DEFAULT_MEMBER_INSTRUCTIONS,
-  PEERS_SERVICE,
-  peers,
-  sharedLabelVisibility,
-  teammateOf,
-  type PeerNetworkHandle,
-  type PeerOptions,
-} from "../src/index.ts";
+import { DEFAULT_MEMBER_INSTRUCTIONS, PEERS_SERVICE, peers, localRuntime, memoryStore, teammateOf } from "../src/index.ts";
+import type { PeerNetworkHandle, PeerOptions } from "../src/index.ts";
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -47,11 +41,11 @@ type Faux = ReturnType<typeof registerFauxProvider>;
 
 const peersUrl = pathToFileURL(resolve(import.meta.dirname, "../src/index.ts")).href;
 const bundleSource = `
-import { peers, sharedLabelVisibility } from ${JSON.stringify(peersUrl)};
+import { peers, localRuntime, memoryStore } from ${JSON.stringify(peersUrl)};
 export default peers(async (host) => {
   const settings = await host.services["test-host"].settings();
   return {
-    visibility: sharedLabelVisibility,
+    runtime: localRuntime(), store: memoryStore(),
     team: { type: settings.leadType },
     teammates: Object.fromEntries(settings.types.map((type) => [type, { typeTitle: type }])),
   };
@@ -121,13 +115,13 @@ async function fileBundleWithHostOptions(faux: Faux): Promise<void> {
 function harnessWith(faux: Faux, options: Partial<PeerOptions>): Harness {
   return createHarness({
     ...faux.harnessModel(),
-    extensions: [peers({ visibility: sharedLabelVisibility, ...options })],
+    extensions: [peers({ runtime: localRuntime(), store: memoryStore(), ...options })],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } },
   });
 }
 
 /** The session of the roster member called `name`. */
-async function memberSession(harness: Harness, name: string) {
+async function memberSession<T>(harness: Harness<T>, name: string) {
   const ref = (await harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE).list()).find((row) => row.name === name);
   return ref === undefined ? undefined : harness.sessions.get(ref.sessionId);
 }
@@ -239,7 +233,7 @@ async function hostResolvesEveryOpen(faux: Faux): Promise<void> {
   const workspace = { limits: { maxTurns: 7 } };
   const harness = createHarness({
     ...faux.harnessModel(),
-    extensions: [peers({ visibility: sharedLabelVisibility, teammates: { coder: { instructions: "CODER_ORDERS", config: { permission: { mode: "auto" } } } } })],
+    extensions: [peers({ runtime: localRuntime(), store: memoryStore(), teammates: { coder: { instructions: "CODER_ORDERS", config: { permission: { mode: "auto" } } } } })],
     resolveBindings: ({ operation, config }) => ({
       context: [operation, config.limits?.maxTurns, config.permission?.mode].join("/"),
     }),

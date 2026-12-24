@@ -3,15 +3,13 @@
  * nothing from the engine: this is built on `api.onEvent`, `api.registerTool`,
  * host `resumeSession` and `handle.steerTo`, all public.
  *
- * One `peers()` registered on the harness; members are made at birth by a session param
- * (`config.extensions.peers: { member }`): identity and the Hub arrive with birth, no spawn involved.
+ * One `peers()` registered on the harness; the host assigns each existing session a seat with addMember.
  */
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider, offeredToolNames } from "../../agents/test/faux.ts";
 import { createHarness } from "operon-agents";
-import { PEERS_SERVICE, peers, sharedLabelVisibility, type PeerMemberOptions, type PeerNetworkHandle } from "../src/index.ts";
+import { PEERS_SERVICE, peers, localRuntime, memoryStore } from "../src/index.ts";
+import type { PeerNetworkHandle } from "../src/index.ts";
 
-/** Born a member: the per-session param `peers()` reads to mount the Hub with this identity. */
-const asMember = (member: PeerMemberOptions) => ({ config: { extensions: { [PEERS_SERVICE]: { member } } } });
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean, detail = ""): void {
@@ -28,18 +26,23 @@ async function main(): Promise<void> {
   const faux = registerFauxProvider();
   const harness = createHarness({
     ...faux.harnessModel(),
-    extensions: [peers({ visibility: sharedLabelVisibility, limits: { maxOutboundPerTurn: 2 } })],
+    extensions: [peers({ runtime: localRuntime(), store: memoryStore(), limits: { maxOutboundPerTurn: 2 } })],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
   // The host reaches the network the same way sessions do: through its handle.
   const net = harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE);
 
-  const alice = await harness.sessions.create(asMember({ name: "alice", team: "team:host:alpha", type: "lead", description: "Coordinates the work" }));
-  const bob = await harness.sessions.create(asMember({ name: "bob", team: "team:host:alpha", type: "dba", description: "Postgres schema and query tuning" }));
-  const outsider = await harness.sessions.create(asMember({ name: "outsider", team: "team:host:beta" }));
+  const alice = await harness.sessions.create();
+  const alpha = await net.createTeam({ name: "alpha" });
+  const beta = await net.createTeam({ name: "beta" });
+  await net.addMember(alpha.id, { sessionId: alice.id, name: "alice", type: "lead", description: "Coordinates the work" });
+  const bob = await harness.sessions.create();
+  await net.addMember(alpha.id, { sessionId: bob.id, name: "bob", type: "dba", description: "Postgres schema and query tuning" });
+  const outsider = await harness.sessions.create();
+  await net.addMember(beta.id, { sessionId: outsider.id, name: "outsider" });
 
   const roster = await net.list();
-  check("roster: every member registered itself at birth", roster.length === 3);
+  check("roster: all three host-added members are visible", roster.length === 3);
   check("roster: the name is the identity, not the session id", roster.find((r) => r.name === "alice")?.sessionId === alice.id);
   // Without a stated identity every teammate lists as an anonymous `member` and a model cannot
   // tell who to ask.
@@ -64,7 +67,7 @@ async function main(): Promise<void> {
   await settle();
   const firstTranscript = JSON.stringify(first.messages);
 
-  check("hub: a member is born holding the tool", aliceTools.includes("Hub"));
+  check("hub: a joined session holds the tool", aliceTools.includes("Hub"));
   check("hub: a member is NOT a team-former (no Team)", !aliceTools.includes("Team"));
   check("hub: the roster shows the same-team teammate", firstTranscript.includes('"bob"'));
   check("hub: the model can see WHAT that teammate is", firstTranscript.includes("dba") && firstTranscript.includes("Postgres"));

@@ -38,7 +38,7 @@ class FakeExecutor {
 
     // append (events + wake in one statement) and wake: wake the row, creating it if absent.
     // The event rows are not modelled here; e2e-pg-real.ts runs those statements for real.
-    if (sql.startsWith("WITH wake AS ( INSERT INTO managed_session_work (session_id, woken, execution_state)")
+    if (sql.startsWith("WITH wake AS ( INSERT INTO managed_session_work (session_id, woken, execution_state, stopped)")
       || sql.startsWith("INSERT INTO managed_session_work (session_id, woken) VALUES ($1, true)")) {
       const [id] = params as [string];
       const row = this.work.get(id);

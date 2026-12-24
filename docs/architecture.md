@@ -116,8 +116,8 @@ value and bind a `NullEnvironment` for a fileless session. It skips project inst
 discovery and default filesystem tools. Strict isolation disables automatic project instruction
 and skill discovery even with a sandbox. The host can still supply tools and explicit skill roots.
 
-Full compaction retains complete, text-only user prompts from the removed prefix after the
-summary. The opening request and recent instructions have priority. The allowance is capped
+Full compaction retains complete, text-only user prompts, and tasks delegated by a parent agent,
+from the removed prefix after the summary. The opening request and recent instructions have priority. The allowance is capped
 at 20,000 estimated tokens, 10% of the effective window, half the savings and the remaining
 room below the compaction threshold. The checkpoint stores these messages and their origins
 once in `kept`. Live clients use `history.compacted.retained` indices into the old prefix.
@@ -588,10 +588,16 @@ reconnected runtime) is new sessions on new parts, not a swap under old ones.
 ### 5.6 "The seam in core, the behavior in an extension" — the most useful third pattern
 
 When a feature is 99% behavior and the remaining 1% is out of reach, do not promote it to a
-capability: add **the narrowest possible seam** to core and leave the body in an extension. peers is
-the model case — core gained only `steerTo`, `SteerOrigin` and idle wake-up, while the entire
-inter-agent communication system (store-backed mailboxes, deny-by-default visibility, rate limiting)
-went into the engine at zero lines, "built entirely on public seams". Code Mode (`operon-code-mode`)
+capability. Add **the narrowest possible seam** to core and leave the body in an extension.
+Peers checks membership and charges send limits before a single delivery attempt.
+`replyTo` labels the message. `PeerStore` owns teams, reservations and per-team counters.
+`PeerRuntime` owns session creation, delivery and history. Local peers write a mailbox entry,
+call `steerTo` and remove the entry on `message.appended`. Queued mail can wake a cancelled
+session. Startup replays outstanding mail, so a crash can repeat a local delivery.
+Managed uses the owner's session service and its inbox for deduplication and stop handling.
+Its PostgreSQL peer store has only teams and members. Spawn errors free the name.
+After a crash the member ID identifies the same Managed session and first task.
+Internal children receive no team tools. Their usage counts toward the root member's budget. Code Mode (`operon-code-mode`)
 is the second case: core gained one entry, `ToolRunContext.dispatch` — a running tool may call other
 tools as nested calls through the batch's own pipeline — and the whole feature (the `RunCode` tool,
 the QuickJS runtime, the generated declarations, the `only` mode) is an extension over it. The bar
@@ -637,6 +643,26 @@ The worker claims, and each claim runs one `session-execution.ts` under its leas
 | `inbox-reader.ts`, `input-handler.ts`, `input-ledger.ts` | Which inputs are next, what each kind does, and which are already dealt with |
 | `turn-output.ts` | What clients are told, and how the last turn ended |
 | `child-sessions.ts` | How a child's result or question reaches the session waiting for it |
+| `reports.ts` | When a thread has settled, how far its report covers and whether to wake its destination |
+
+Input timing and authority are independent. An idle worker holds the turn boundary while
+queuing up to 64 messages. A running worker reads only steering and control inputs.
+A durable pause allows controls through and leaves ordinary messages in the inbox.
+An interrupt returns unread cross-session messages to the inbox. The stop flag is set
+atomically on admission and survives release and worker replacement. The next new
+instruction or outside event clears it. Child requests can still reach the user.
+`AgentSend` delivers delegated instructions to an active child. The child task record saves
+its active time budget while waiting for the user. `BackgroundList` can recover task
+identities after context compaction.
+
+An independent thread may have one immutable, same-owner `reportTo` destination.
+The worker checks child result delivery before checking the inbox. A settled thread
+records a history cursor and a pending report under its fence, even when a command
+keeps the session resident. Delivery uses a deterministic ID and the destination's
+ordinary follow-up path. The repair loop retries unacknowledged reports. A stop or
+private chat leaves a silent report pending until the destination receives new input.
+The Assistant and Project examples each keep their own business records. They rely on
+Managed for these session lifetimes, approvals and recovery. Neither requires Peers.
 
 During takeover, `recovery.ts` reconstructs the unpublished journal suffix through the same
 translator and acknowledgement queue. The driver returns the execution result, and the execution

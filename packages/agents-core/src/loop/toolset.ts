@@ -11,7 +11,7 @@ import { awayTools, heldTools } from "./pinned-tools.ts";
 import type { Agent } from "../agent/agent.ts";
 import type { SubagentInfo } from "../agent/profiles.ts";
 import { buildWorkflowTool } from "../agent/workflow/tool.ts";
-import { buildSubagentTool, buildAgentTool } from "../agent/subagent-tools.ts";
+import { buildSubagentTool, buildAgentTool, buildAgentSendTool } from "../agent/subagent-tools.ts";
 import { buildSearchTool } from "../tool/search/search-tool.ts";
 import { findAgentByName } from "../agent/graph.ts";
 import { deriveChild, emitRunEvent, frameEnvironmentsFor, runCtxFor } from "../agent/run-support.ts";
@@ -100,6 +100,8 @@ export async function buildRunTools<TContext>(
   if (!tools.some((tool) => tool.schema.name === "Agent")) {
     spawnTools.add("Agent");
     tools.push(buildAgentTool(spawner, state));
+    if (state.run.execution.backgroundAgents && (!state.run.subagentExecutor || state.run.subagentExecutor.send)
+      && !tools.some(tool => tool.schema.name === "AgentSend")) tools.push(buildAgentSendTool(active.name, state));
   }
   // `workflowTool: false` withholds only this one — subagents and the `Agent`
   // tool above stay, for a host that brings its own workflow orchestration.

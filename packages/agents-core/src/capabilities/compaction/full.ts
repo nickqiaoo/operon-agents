@@ -1,4 +1,4 @@
-import { isHumanOrigin } from "../../store/origin.ts";
+import { isInstructionOrigin } from "../../store/origin.ts";
 import type { AssistantMessage, Message, TextContent } from "../../protocol/index.ts";
 import type { ChatModel } from "../../llm/define-model.ts";
 import { isContextOverflowResponse } from "../../llm/errors.ts";
@@ -39,7 +39,7 @@ export interface FullCompactionDeps {
   readonly gates?: readonly CompactionGate[];
 }
 
-// Retain whole, text-only user prompts from the removed prefix. Preserve the opening
+// Retain whole, text-only prompts from the removed prefix. Preserve the opening
 // request even if it exceeds the 2k head allowance, then the newest requests in order.
 // Never fill the next compaction window or spend more than half the savings.
 function retainedPrompts(deps: FullCompactionDeps, count: number, savings: number, baseTokens: number): number[] {
@@ -51,7 +51,7 @@ function retainedPrompts(deps: FullCompactionDeps, count: number, savings: numbe
   const candidates: { index: number; tokens: number }[] = [];
   for (let index = 0; index < count; index++) {
     const message = messages[index]!;
-    if (message.role !== "user" || !isHumanOrigin(context.originOf(message))) continue;
+    if (message.role !== "user" || !isInstructionOrigin(context.originOf(message))) continue;
     if (typeof message.content !== "string" && !message.content.every((part) => part.type === "text")) continue;
     candidates.push({ index, tokens: estimateTokensForMessage(message) });
   }

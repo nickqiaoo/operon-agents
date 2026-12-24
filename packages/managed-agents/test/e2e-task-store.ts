@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { emptyUsage } from "operon-agents/advanced";
-import { MemorySessionWork, WorkLeaseLostError } from "../src/server/index.ts";
+import { MemoryManagedSessionStore, MemorySessionWork, SessionService, WorkLeaseLostError } from "../src/server/index.ts";
 import { dispatch, executorFor, taskTicket } from "../src/server/tasks.ts";
 import { checkRepairContract } from "./repair-contract.ts";
 
@@ -11,12 +11,16 @@ const other = (await work.acquire("b"))!;
 const primary = executorFor(work, root, "alice", undefined, { perOwner: 1 });
 const sibling = executorFor(work, other, "alice", undefined, { perOwner: 1 });
 assert(primary && sibling);
-const request = { runId: "r", parent: "main", type: "review", toolCallId: "one", prompt: "check", background: false };
+const request = { runId: "r", parent: "main", type: "review", toolCallId: "one", invocationId: "t1/1/one", prompt: "check", background: false };
 const ticket = await primary.submit(request);
 assert.deepEqual(await primary.submit(request), ticket);
 await assert.rejects(sibling.submit(request), /quota/);
 const [prepared] = await work.tasks.prepared(root.sessionId);
 assert(prepared);
+const api = new SessionService({ work, metadataStore: new MemoryManagedSessionStore() });
+await assert.rejects(api.taskRoot(prepared.childId), /owner scope/);
+assert.equal(await api.for("alice").taskRoot(prepared.childId), root.sessionId);
+assert.equal(await api.for("bob").taskRoot(prepared.childId), undefined);
 assert.equal(await work.claim(), undefined);
 assert.deepEqual(await work.tasks.outbox(), []);
 await dispatch(work, prepared);
@@ -33,6 +37,7 @@ const result = { ...taskTicket(prepared), status: "completed" as const, usage: e
 await assert.rejects(work.tasks.finish(prepared, result, initial.fence), WorkLeaseLostError);
 await work.tasks.finish(prepared, result, active.fence);
 await active.release();
+assert.equal(await api.for("alice").taskRoot(prepared.childId), undefined);
 
 // Crash after the terminal transition, then retry the outbox twice.
 const [done] = await work.tasks.outbox();

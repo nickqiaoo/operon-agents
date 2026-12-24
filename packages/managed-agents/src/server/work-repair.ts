@@ -1,3 +1,4 @@
+import { deliverReport } from "./reports.ts";
 import { refreshId } from "./internal-events.ts";
 import { dispatch } from "./tasks.ts";
 import type { SessionWork } from "./work.ts";
@@ -35,6 +36,9 @@ export class WorkRepair {
       this.page("(task expiry)", () => tasks.expired(now), child => child,
         child => work.wake(child), (child, until) => tasks.deferExpiry(child, now, until));
     }
+    this.page("(session reports)", () => work.pendingReports(), state => state.to,
+      state => deliverReport(work, state),
+      (state, until) => work.finishReport(state.latest!.from, state.latest!.id, until));
     if (refreshes) {
       this.page("(remote refresh)", () => refreshes.due(), row => row.sessionId,
         ({ sessionId, at }) => work.append(sessionId, [{ acceptedAt: at, event: {

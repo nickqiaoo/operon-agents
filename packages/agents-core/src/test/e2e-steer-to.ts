@@ -89,7 +89,8 @@ async function main(): Promise<void> {
         acceptedWhileRunning = session.steerTo(deliveredTo!, "MESSAGE_FOR_THE_CHILD", {
           kind: "external",
           source: "peer",
-          actor: "some-other-agent",
+          actor: "login/backend",
+          replyTo: "M1",
           channel: "follow_up",
         }, { id: "d1" }) !== undefined;
         return fauxAssistantMessage("working", { stopReason: "stop" });
@@ -110,6 +111,8 @@ async function main(): Promise<void> {
     check("steerTo: the message landed in the SUBAGENT's conversation", childHistory.includes("MESSAGE_FOR_THE_CHILD"));
     check("steerTo: and not in the parent's", !parentHistory.includes("MESSAGE_FOR_THE_CHILD"));
     check("steerTo: provenance survives as an external message", childHistory.includes("source=") && childHistory.includes("peer"));
+
+    check("steerTo: sender and reply id are visible after replay", childHistory.includes("actor=\\\"login/backend\\\" replyTo=\\\"M1\\\""));
 
     // After the run, the frame is gone — an unreachable target must say so rather than pretend.
     const afterEnded = session.steerTo(deliveredTo!, "TOO_LATE", { kind: "external", source: "peer", channel: "follow_up" }, { id: "d2" }) !== undefined;

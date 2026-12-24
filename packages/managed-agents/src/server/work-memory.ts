@@ -7,11 +7,15 @@
  */
 import { duePage, MemoryTasks } from "./tasks.ts";
 import type { ManagedEventResource, ManagedInputResource } from "../protocol/types.ts";
-import { checkDelivery, type InboxEntry, type InboxQuery } from "./inbox.ts";
-import { isControl, isDisposable, isControlEvent, isExternalDelivery } from "./internal-events.ts";
+import { checkDelivery } from "./inbox.ts";
+import type { InboxEntry, InboxQuery } from "./inbox.ts";
+import { initialReport } from "./reports.ts";
+import type { ReportState } from "./reports.ts";
+import { admissionEffect, isControl, isDisposable, isControlEvent, isExternalDelivery } from "./internal-events.ts";
 import type { InputOutcome, SessionRefreshes } from "./work.ts";
 import { ManagedConflictError } from "./errors.ts";
-import { workStatus, isStatusEvent, outputState, type ExecutionState, WorkLeaseLostError, type EventPage, type EventPageOptions, type SessionAdmission, type SessionWork, type WorkLease } from "./work.ts";
+import { workStatus, isStatusEvent, outputState, WorkLeaseLostError } from "./work.ts";
+import type { ExecutionState, EventPage, EventPageOptions, SessionAdmission, SessionWork, WorkLease } from "./work.ts";
 
 const DEFAULT_TTL_MS = 30_000;
 
@@ -34,6 +38,9 @@ interface Row {
   retryAt?: number;
   failures?: number;
   woken: boolean;
+  stopped?: boolean;
+  report?: ReportState;
+  reportDue?: number;
   fence: number;
   holder?: { readonly controller: AbortController; readonly fence: number; until: number };
   readonly events: EventRow[];
@@ -46,13 +53,50 @@ export interface MemorySessionWorkOptions {
 }
 
 export class MemorySessionWork implements SessionWork {
-  readonly tasks = new MemoryTasks((id, fence) => this.held(id, fence));
+  readonly tasks: MemoryTasks = new MemoryTasks((id, fence) => this.held(id, fence), this);
   private readonly ttlMs: number;
   private readonly rows = new Map<string, Row>();
   private sequence = 0;
 
   constructor(options: MemorySessionWorkOptions = {}) {
     this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+  }
+
+  async register(id: string, reportTo?: string) {
+    if (!this.rows.has(id)) this.row(id).report = reportTo ? initialReport(reportTo) : undefined;
+  }
+
+  async requestArchive(id: string) {
+    const row = this.row(id);
+    row.state = "terminated";
+    row.woken = true;
+    row.reportDue = undefined;
+  }
+
+  async reportState(id: string) { return structuredClone(this.rows.get(id)?.report); }
+
+  async reportRecords(id: string, through: string) {
+    return (this.rows.get(id)?.events ?? []).filter(row => row.sequence > Number(through) ||
+      (row.processedAfter ?? -1) >= Number(through) || row.acceptedAt !== undefined && row.event.processed_at === null)
+      .map(row => ({ sequence: String(row.sequence), event: structuredClone(row.event),
+        processedAfter: row.processedAfter === undefined ? undefined : String(row.processedAfter) }));
+  }
+
+  async saveReport(id: string, fence: number, state: ReportState) {
+    const row = this.held(id, fence);
+    if (row.state === "terminated" || row.reportDue !== undefined) return false;
+    row.report = structuredClone(state);
+    row.reportDue = 0;
+    return true;
+  }
+
+  async pendingReports() {
+    return duePage(this.rows, Date.now(), ([, row]) => row.reportDue).map(([, row]) => structuredClone(row.report!));
+  }
+
+  async finishReport(id: string, reportId: string, deferUntil?: number) {
+    const row = this.rows.get(id);
+    if (row?.report?.latest?.id === reportId && row.reportDue !== undefined) row.reportDue = deferUntil;
   }
 
   private readonly restoring = new Map<string, Promise<Row | undefined>>();
@@ -89,12 +133,19 @@ export class MemorySessionWork implements SessionWork {
       }
       ids.add(event.id);
     }
+    const effect = admissionEffect(entries);
+    if (first?.capacity !== undefined) {
+      const unread = [...row.pending.values()].filter(({ event }) => event.type === "external.message" && event.source === "peer");
+      if (unread.length + effect.peers > first.capacity) throw new ManagedConflictError("mailbox_full");
+    }
+    row.stopped = effect.stopped ?? row.stopped;
     for (const entry of structuredClone(entries)) {
       const event = { ...entry, event: { ...entry.event, disposition: "pending" as const }, sequence: ++this.sequence };
       row.ids.set(entry.event.id, event);
       row.events.push(event);
       row.pending.set(entry.event.id, event);
     }
+    if (effect.wake === "never" || effect.wake === "unlessStopped" && row.stopped) return;
     row.woken = true;
     if (row.state === "idle" || row.state === "failed" || row.state === "waiting_input" && isControl(entries)) row.state = "queued";
   }
@@ -104,7 +155,8 @@ export class MemorySessionWork implements SessionWork {
   }
 
   async pending(sessionId: string, query?: InboxQuery): Promise<readonly InboxEntry[]> {
-    const pending = this.rows.get(sessionId)?.pending;
+    const session = this.rows.get(sessionId);
+    const pending = session?.pending;
     if (!pending?.size) return [];
     const rows: EventRow<ManagedInputResource>[] = [];
     const latest = query?.kind === "interrupt";
@@ -113,6 +165,14 @@ export class MemorySessionWork implements SessionWork {
       if (row.acceptedAt === undefined || row.sequence <= after) continue;
       if (latest && row.event.type !== "user.interrupt") continue;
       if (query?.kind === "control" && !isControlEvent(row.event)) continue;
+      if (query?.kind === "ready" || query?.kind === "steer") {
+        const { event } = row;
+        if (session?.stopped && !isControlEvent(event) && event.type !== "external.wake") continue;
+        if (query.kind === "steer" && "mode" in event && event.mode === "follow_up") continue;
+        if (event.id.startsWith("silent_") && !session!.events.some(next => next.sequence > row.sequence &&
+            (next.event.type === "user.message" || next.event.type === "external.message" &&
+              !isControlEvent(next.event) && !next.event.id.startsWith("silent_")))) continue;
+      }
       rows.push(row);
       if (!latest && rows.length === query?.limit) break;
       if (latest && rows.length > query.limit) rows.shift();
@@ -144,7 +204,7 @@ export class MemorySessionWork implements SessionWork {
     const row = this.held(sessionId, fence);
     for (const event of structuredClone(events)) {
       if (row.ids.has(event.id)) continue;
-      row.state = outputState(event) ?? row.state;
+      if (row.state !== "terminated") row.state = outputState(event) ?? row.state;
       const saved = { sequence: ++this.sequence, event: { ...event, processed_at: new Date().toISOString() } };
       row.ids.set(event.id, saved);
       row.events.push(saved);
@@ -272,7 +332,7 @@ export class MemorySessionWork implements SessionWork {
     return {
       sessionId,
       fence: holder.fence,
-      state: row.state, cursor: row.cursor, abandoned, failures: row.failures ?? 0,
+      state: row.state, stopped: row.stopped, report: structuredClone(row.report), pendingReport: row.reportDue !== undefined, cursor: row.cursor, abandoned, failures: row.failures ?? 0,
       retry: row.state === "retry_wait",
       assertCurrent: () => {
         if (!mine() || holder.until <= Date.now()) {
@@ -287,6 +347,7 @@ export class MemorySessionWork implements SessionWork {
           throw new ManagedConflictError("Session still executing");
         }
         row.state = "terminated";
+        row.reportDue = undefined;
         row.refreshAt = null;
         row.refreshOrigin = undefined;
       },

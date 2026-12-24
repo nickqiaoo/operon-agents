@@ -53,6 +53,29 @@ export function isChildCompletion<E extends Event>(event: E): event is E & { typ
   return event.type === "external.wake" && event.id.startsWith(DONE);
 }
 
+/**
+ * A stop ends the main agent's turn, not the work it left running. What that work sent, or still
+ * waits for, stays: each is delivered only once, so a child's result would be lost for good and its
+ * question never answered.
+ */
+export function outlivesInterrupt(event: ManagedInputResource): boolean {
+  switch (event.type) {
+    case "external.wake": return true;
+    case "user.message": return !!event.delegation;
+    case "external.message": return event.id.startsWith(DONE) || isChildQuestion(event) ||
+      event.source === "peer" || isReport(event.id);
+    case "user.tool_confirmation": return parseChildRequest(event.tool_use_id) !== undefined;
+    case "user.custom_tool_result":
+      return parseChildRequest(event.custom_tool_use_id) !== undefined || isRemoteRequest(event.custom_tool_use_id);
+    default: return false;
+  }
+}
+
+/** The task a parent agent gave this child. A client's message reaches only a root session. */
+export function isDelegatedPrompt<E extends Event>(event: E): event is E & { type: "user.message" } {
+  return event.type === "user.message" && event.id.startsWith(SPAWN);
+}
+
 /** Input that can advance a session waiting on someone, so it must pass queued messages. */
 export function isControlEvent(event: Event): boolean {
   return event.type === "user.interrupt" || event.type === "user.tool_confirmation" ||
@@ -73,7 +96,7 @@ export function isControl(entries: readonly InboxEntry[]): boolean {
 export function isDisposable(entries: readonly InboxEntry[]): boolean {
   const event = entries.length === 1 ? entries[0]!.event : undefined;
   return (event?.type === "external.message" || event?.type === "external.wake") &&
-    [ASK, DONE, REFRESH].some(prefix => event.id.startsWith(prefix));
+    (isReport(event.id) || [ASK, DONE, REFRESH].some(prefix => event.id.startsWith(prefix)));
 }
 
 /** Deliveries whose producer chose the id: a repeat is a retry, not a conflict. */
@@ -84,7 +107,30 @@ export function isExternalDelivery(entries: readonly InboxEntry[]): boolean {
     case "external.wake": return true;
     case "user.custom_tool_result":
     case "user.tool_confirmation": return event.id.startsWith(ANSWER);
-    case "user.message": return event.id.startsWith(SPAWN);
+    case "user.message": return isDelegatedPrompt(event) || !!event.delegation;
     default: return false;
   }
+}
+
+export function isReport(id: string): boolean {
+  return id.startsWith("report_") || id.startsWith("silent_");
+}
+
+/** Only a genuinely new instruction or outside message can undo a stop. */
+export function admissionEffect(entries: readonly InboxEntry[]) {
+  let stopped: boolean | undefined;
+  let wake: "always" | "unlessStopped" | "never" = "never";
+  let peers = 0;
+  for (const { event } of entries) {
+    if (event.id.startsWith("silent_")) continue;
+    if (event.type === "external.message" && event.id.startsWith(DONE)) {
+      if (wake === "never") wake = "unlessStopped";
+      continue;
+    }
+    wake = "always";
+    if (event.type === "user.interrupt") stopped = true;
+    if (event.type === "user.message" || event.type === "external.message" && !isChildQuestion(event)) stopped = false;
+    if (event.type === "external.message" && event.source === "peer") peers++;
+  }
+  return { stopped, wake, peers };
 }

@@ -190,7 +190,7 @@ export function testToolCall(options: TestToolCallOptions) {
     update: event => { events.push(event); },
   });
   const ctx: ToolRunContext = {
-    turnId: "t", toolCallId: id, signal: execution.signal, environment,
+    turnId: "t", toolCallId: id, invocationId: `t/1/${id}`, signal: execution.signal, environment,
     output: execution.output, runTask: execution.runTask,
     suspend: (): never => { throw new Error("Unexpected suspension"); },
     ...(background && { background }), ...(nested && { nested }),

@@ -18,6 +18,16 @@ import { bashTool, readTool } from "operon-agents/tools";
 import { OTelTracingProcessor } from "operon-agents/tracing";
 ```
 
+## Working with background agents
+
+When a configured agent can launch a background subagent, give the child a name with
+`Agent({ name: "flights", description: "Find flights", prompt, run_in_background: true })`.
+During its run, `AgentSend({ to: "flights", message: "Morning only" })` adds instructions at the
+next step boundary. Set `mode: "follow_up"` to wait for the next turn. Both messages are
+delegations and cannot grant user consent. Resume a finished child with `Agent({ resume: "flights",
+description, prompt })`. `BackgroundList` enumerates this conversation's active tasks.
+Set `active_only: false` to include their recent results.
+
 ## Deployment and session lifecycle
 
 ```ts

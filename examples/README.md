@@ -11,7 +11,8 @@ pnpm install          # links the workspace
 pnpm build            # builds operon-agents (+ the sandbox adapter)
 ```
 
-All examples call a real model, so they need an API key:
+Assistant and Project start with a local demo model and embedded PostgreSQL.
+For examples that call a real model, export an API key.
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...
@@ -28,6 +29,8 @@ Override the model with `MODEL="provider/model"` (default `anthropic/claude-opus
 | [`managed-agents`](./managed-agents) | The **Anthropic Managed Agents product** shape on this framework: control plane, SSE events, steer/interrupt, swappable **E2B sandbox** — plus a client that drives it. | HTTP server + client |
 | [`chat-sdk`](./chat-sdk) | A **chat bot** on the managed server: Vercel's Chat SDK (web adapter; Slack/Teams/Telegram are one adapter away) bridged to `operon-managed-agents` -- streamed replies, tool-call traces, transcript replay from the session log. A port of Anthropic's Chat SDK quickstart. | HTTP server + web page |
 | [`linear-github`](./linear-github) | An **engineer on Linear and GitHub**: delegate a Linear issue, it clones the repo, asks in the thread (durable questions → Linear elicitations), opens a PR, and keeps working from `@mention`s in PR review comments -- one managed session per issue. Chat SDK's Linear + GitHub adapters bridged to `operon-managed-agents`. | HTTP server + webhook bot |
+| [`assistant`](./assistant) | Delegate to background agents, update running tasks and approve requests while chatting on port 5271. | HTTP service + web page |
+| [`project`](./project) | Coordinate independent threads, approve simulated publishing and receive automatic reports on port 5262. | HTTP service + web page |
 | [`app-server`](./app-server) | Drive the harness from **another process** over the NDJSON JSON-RPC **stdio protocol** — spawn a server, handshake, stream events, answer approvals. Both ends written out. | stdio server + client |
 | [`extension-template`](./extension-template) | The canonical **file extension** (session-only): one `ExtensionDefinition`, esbuild-bundled to a single file a harness loads from `extensionDir`. Start here for a plugin. | loadable plugin |
 | [`peers-extension`](./peers-extension) | The same, for an extension **with a `create` half** (process-shared state): `export default peers({…})` bundled and loaded — the shared-state counterpart to `extension-template`. | loadable plugin |
@@ -37,7 +40,7 @@ Override the model with `MODEL="provider/model"` (default `anthropic/claude-opus
 1. **Deployment (local ⇄ server)** — there is no "mode" inside the engine. `createLocalHarness`
    (`packages/agents/src/local.ts`) bundles the local conventions; a server calls `createHarness`
    directly and injects its own backends (Pg/Redis store, sandbox environment, stdout log, no cron).
-   There is deliberately no server preset — see `managed-agents` for the assembly.
+   See `managed-agents` for the worker assembly and `assistant` and `project` for complete services.
 2. **Environment** — where tools actually run. Local by default; flip to an E2B / Cloudflare
    sandbox by opening an `operon-sandbox` workspace and passing its environment as
    `environment` (see `managed-agents`). Sandbox lifecycle stays with the host;

@@ -9,6 +9,9 @@
  *  C. a subagent's tools see the root run's context
  *  D. resume — the context is the RESUMING call's, never journaled from the paused one
  *  E. no context — `ctx.context` is absent, not some placeholder
+ *
+ * And which call a tool is running for:
+ *  F. `ctx.invocationId` — its own for each call, even where the provider repeats a call id
  */
 import { strict as assert } from "node:assert";
 import { z } from "zod";
@@ -169,6 +172,44 @@ const runner = new Runner<Caller>({ session: () => ({ permissionOptions: { mode:
   assert.equal(result.status, "completed", `E status: ${result.status}`);
   assert.equal(hasKey, false, "E: ctx.context should be absent when the run has no context");
   console.log("E OK — no context, no ctx.context");
+}
+
+// ── F. invocationId ──────────────────────────────────────────────────────────────
+{
+  const seen: string[] = [];
+  const confirm = defineTool({
+    name: "confirm",
+    description: "ask, then act",
+    parameters: z.object({}),
+    resolve: (_args, { invocationId }) => ({
+      approvalRule: "confirm",
+      run: async (ctx) => {
+        assert.equal(ctx.invocationId, invocationId, "F: resolve and run disagree");
+        seen.push(`${ctx.toolCallId} ${invocationId}`);
+        if (!ctx.resumed) ctx.suspend({ kind: "choice", display: { title: "sure?" } });
+        return { content: [{ type: "text" as const, text: "confirmed" }] };
+      },
+    }),
+  });
+  const agent = defineAgent<Caller>({ name: "f", instructions: "x", model, tools: [confirm] });
+  const store = new MemoryStore();
+  const durable = new Runner<Caller>({ session: () => ({ store, permissionOptions: { mode: "yolo" } }) });
+  const ask = () => fauxAssistantMessage(fauxToolCall("confirm", {}, { id: "call_1" }), { stopReason: "toolUse" });
+  faux.setResponses([ask, ask, () => fauxAssistantMessage("done", { stopReason: "stop" }), ask]);
+  let result = await durable.run(agent, "go", { sessionId: "f" });
+  while (result.status === "interrupted" && seen.length < 4) {
+    const answers = { [result.interruptions![0]!.approvalId]: { kind: "input" as const, data: {} } };
+    result = await durable.resume(agent, { interruption: getInterruptionState(result)!, answers }, { sessionId: "f" });
+  }
+  assert.equal(result.status, "completed", `F status: ${result.status}`);
+  result = await durable.run(agent, "again", { sessionId: "f" });
+  assert.equal(result.status, "interrupted", `F/again status: ${result.status}`);
+  assert(seen.every((call) => call.startsWith("call_1 ")), "F: the provider's id was meant to repeat");
+  const [first, resumed, second, resumedSecond, nextRun] = seen;
+  assert.equal(first, resumed, "F: a paused call changed its id when it ran again");
+  assert.equal(second, resumedSecond, "F: a paused call changed its id when it ran again");
+  assert.equal(new Set([first, second, nextRun]).size, 3, `F: ids repeat: ${JSON.stringify(seen)}`);
+  console.log("F OK — every call has its own invocationId, kept across a pause");
 }
 
 faux.unregister();

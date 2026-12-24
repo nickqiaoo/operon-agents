@@ -1,7 +1,7 @@
 {
   "name": "operon-agents-peers",
   "version": "0.1.0-alpha.50",
-  "description": "Peer discovery and messaging between operon-agents agents, built on the engine's steerTo seam.",
+  "description": "Teams and peer messaging for local and Managed Operon sessions.",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -23,7 +23,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./managed": {
+      "types": "./dist/managed/index.d.ts",
+      "import": "./dist/managed/index.js"
+    }
   },
   "files": [
     "dist",
@@ -32,8 +36,8 @@
   ],
   "scripts": {
     "clean": "rm -rf dist *.tsbuildinfo",
-    "build": "pnpm --filter operon-agents build && tsc -p tsconfig.build.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "pnpm --filter operon-managed-agents build && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.test.json",
     "test": "node ../../scripts/run-tests.mjs test",
     "prepack": "pnpm build"
   },
@@ -41,5 +45,18 @@
     "operon-agents": "workspace:*",
     "operon-agents-core": "workspace:*",
     "zod": "^4.0.0"
+  },
+  "peerDependencies": {
+    "operon-managed-agents": "workspace:*"
+  },
+  "peerDependenciesMeta": {
+    "operon-managed-agents": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
+    "operon-managed-agents": "workspace:*",
+    "pg": "^8.21.0"
   }
 }

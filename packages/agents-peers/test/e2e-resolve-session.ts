@@ -8,9 +8,9 @@ import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "../../agents/test/faux.ts";
 import { z } from "zod";
 import { createHarness, defineTool, LocalEnvironment } from "operon-agents";
-import { PEERS_SERVICE, peers, createPeerNetwork, sharedLabelVisibility, type PeerMemberOptions, type PeerNetworkHandle } from "../src/index.ts";
+import { PEERS_SERVICE, peers, localRuntime, memoryStore } from "../src/index.ts";
+import type { PeerNetworkHandle } from "../src/index.ts";
 
-const asMember = (member: PeerMemberOptions) => ({ config: { extensions: { [PEERS_SERVICE]: { member } } } });
 
 const checks: Array<[string, boolean]> = [];
 function check(label: string, ok: boolean): void {
@@ -41,14 +41,18 @@ async function main(): Promise<void> {
     },
     extensions: [
       peers({
-        visibility: sharedLabelVisibility,
+        runtime: localRuntime(), store: memoryStore(),
       }),
     ],
     config: { defaults: { ...faux.harnessModel().config.defaults, permission: { mode: "yolo" } } }
   });
 
-  const alice = await harness.sessions.create(asMember({ name: "alice", team: "team:host:alpha" }));
-  const bob = await harness.sessions.create(asMember({ name: "bob", team: "team:host:alpha" }));
+  const net = harness.services.handle<PeerNetworkHandle>(PEERS_SERVICE);
+  const alice = await harness.sessions.create();
+  const bob = await harness.sessions.create();
+  const team = await net.createTeam({ name: "alpha" });
+  await net.addMember(team.id, { sessionId: alice.id, name: "alice" });
+  await net.addMember(team.id, { sessionId: bob.id, name: "bob" });
 
   // Which request is whose depends on timing, so every one is recorded.
   let requests: string[] = [];
@@ -97,10 +101,7 @@ async function main(): Promise<void> {
   check("failure: the delivery is reported unreachable, with the cause", refused.includes("unreachable") && refused.includes("NO_ASSEMBLY_FOR_SESSION"));
   check("failure: the session is not opened on defaults", harness.sessions.get(bob.id) === undefined);
 
-  // The standalone network still requires an explicit host operation.
-  // @ts-expect-error The lower-level factory has the same requirement.
-  assert.throws(() => createPeerNetwork({ visibility: sharedLabelVisibility }), /requires a host resumeSession/);
-  check("configuration: missing host restoration is rejected immediately", true);
+  await assert.rejects(net.addMember(team.id, { sessionId: "missing", name: "ghost" }), /Unknown root/);
 
   // ── A fork of a teammate is an ordinary session: it does not take the teammate's seat ──
   failResolve = false;
@@ -127,7 +128,7 @@ async function spawnedOnBehalfOfTheLead(): Promise<void> {
     fauxAssistantMessage("spawned", { stopReason: "stop" }),
     fauxAssistantMessage("helper here", { stopReason: "stop" }),
   ];
-  const definition = () => peers({ visibility: sharedLabelVisibility, teammates: { helper: { title: "helper" } } });
+  const definition = () => peers({ runtime: localRuntime(), store: memoryStore(), teammates: { helper: { title: "helper" } } });
   const dir = process.cwd();
 
   // No host resolver: the lead runs in a sandbox, so a teammate without one is refused.

@@ -4,7 +4,7 @@ import { BackgroundManager } from "./manager.ts";
 import type { BackgroundTaskPersistence } from "./persist.ts";
 import { StoreBackgroundTaskPersistence } from "./persist.ts";
 import { DiskBackgroundTaskPersistence } from "./persist-disk.ts";
-import { backgroundStopTool, backgroundOutputTool } from "./tools.ts";
+import { backgroundListTool, backgroundStopTool, backgroundOutputTool } from "./tools.ts";
 import { monitorTool } from "./monitor-tool.ts";
 
 export { BackgroundManager } from "./manager.ts";
@@ -61,10 +61,7 @@ export type {
 export function backgroundCapability(manager: BackgroundManager = new BackgroundManager()): Capability {
   return {
     name: "background",
-    // Enumeration stays a host API (`session.listBackgroundTasks()`). The model already owns
-    // every task id it successfully spawned, while cold recovery injects ids whose ack was lost;
-    // exposing an unbounded list invites unrelated historical tasks into the reasoning path.
-    tools: [backgroundOutputTool(manager), backgroundStopTool(manager), ...(manager.remoteOnly ? [] : [monitorTool()])],
+    tools: [backgroundListTool(manager), backgroundOutputTool(manager), backgroundStopTool(manager), ...(manager.remoteOnly ? [] : [monitorTool()])],
     service: manager,
     openSession: async (ctx) => {
       {
