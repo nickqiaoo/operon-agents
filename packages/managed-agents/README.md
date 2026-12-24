@@ -438,8 +438,8 @@ and which are told whose session they resolve for: `resolve(ref, { sessionId, ow
 The agent registry returns `{ config, bindings }` — the session's configuration as data, and the
 live objects it runs on — and the worker passes both on every open, the first included, so the
 configuration is the host's to keep: change what the registry returns and the next open runs on it.
-`ownerKey` is stamped by the service and trustworthy; `metadata` came from the client. Per-user MCP credentials — a vault —
-are a provider the agent registry hands out, asked on every connect:
+The service verifies `ownerKey`. Treat client-supplied `metadata` as untrusted. The agent registry
+can resolve per-user MCP credentials through a vault.
 
 ```ts
 const agents: ManagedAgentRegistry = {
@@ -452,16 +452,18 @@ const agents: ManagedAgentRegistry = {
           const token = await vault.tokenFor(ownerKey!, url); // the host's store, refresh, lock
           return token === undefined ? undefined : { headers: { Authorization: `Bearer ${token}` } };
         },
-        invalidate: ({ url }) => vault.refresh(ownerKey!, url), // on a 401; the connect retries once
+        invalidate: ({ url }) => vault.refresh(ownerKey!, url), // Optional for providers that sign on demand.
       },
     },
   }),
 };
 ```
 
-The engine never stores, refreshes or logs a credential, and since the MCP client runs in the
-worker, a credential never enters the sandbox. The rules and their reasons are in
-`docs/server-profile.md`.
+The built-in HTTP transport asks on connect and reconnect. On HTTP 401 it calls `invalidate`
+if provided, asks `credentialsFor` again and retries the request once on the same MCP session.
+Concurrent requests share the refresh. Use a stable `principal` when identifying an account.
+The request fails if the replacement is missing or changes that identity. The worker keeps
+credentials in memory, outside the session log and sandbox. See `docs/server-profile.md`.
 
 ### External events and background work
 

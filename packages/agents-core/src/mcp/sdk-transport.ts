@@ -1,5 +1,5 @@
 import { followTask } from "./follow-task.ts";
-import type { Client, Transport } from "@modelcontextprotocol/client";
+import type { Client, FetchLike, Transport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { OAuthClientProvider } from "@modelcontextprotocol/client";
@@ -329,6 +329,10 @@ export interface MCPHttpConfig {
 }
 
 export function mcpStreamableHttpTransport(config: MCPHttpConfig): MCPTransport {
+  return httpTransport(config);
+}
+
+export function httpTransport(config: MCPHttpConfig, request?: FetchLike): MCPTransport {
   const envLookup = config.envLookup ?? ((name) => process.env[name]);
   const headers = buildMcpHttpHeaders(config, envLookup);
   return new SdkMcpTransport({
@@ -339,6 +343,7 @@ export function mcpStreamableHttpTransport(config: MCPHttpConfig): MCPTransport 
     ...(config.toolTimeoutMs !== undefined ? { toolTimeoutMs: config.toolTimeoutMs } : {}),
     makeSdkTransport: () =>
       new StreamableHTTPClientTransport(new URL(config.url), {
+        ...(request && { fetch: request }),
         ...(headers !== undefined ? { requestInit: { headers } } : {}),
         ...(config.oauthProvider !== undefined ? { authProvider: config.oauthProvider } : {}),
       }),

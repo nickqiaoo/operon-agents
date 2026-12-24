@@ -1,0 +1,26 @@
+{
+  "name": "operon-example-mcp-gateway",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.9" },
+  "scripts": {
+    "start": "node --import tsx server/main.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --import tsx test/oauth.ts && node --import tsx test/gateway.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "1.11.0",
+    "@electric-sql/pglite": "^0.6.4",
+    "@hono/node-server": "^1",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "esbuild": "^0.25",
+    "hono": "^4",
+    "jose": "6.2.3",
+    "operon-agents": "workspace:*",
+    "operon-managed-agents": "workspace:*",
+    "pg": "^8.21.0",
+    "tsx": "^4",
+    "zod": "^4"
+  },
+  "devDependencies": { "@types/pg": "^8" }
+}

@@ -11,7 +11,7 @@ pnpm install          # links the workspace
 pnpm build            # builds operon-agents (+ the sandbox adapter)
 ```
 
-Assistant and Project start with a local demo model and embedded PostgreSQL.
+Assistant, Project and MCP Gateway start with a local demo model and embedded PostgreSQL.
 For examples that call a real model, export an API key.
 
 ```bash
@@ -31,6 +31,7 @@ Override the model with `MODEL="provider/model"` (default `anthropic/claude-opus
 | [`linear-github`](./linear-github) | An **engineer on Linear and GitHub**: delegate a Linear issue, it clones the repo, asks in the thread (durable questions → Linear elicitations), opens a PR, and keeps working from `@mention`s in PR review comments -- one managed session per issue. Chat SDK's Linear + GitHub adapters bridged to `operon-managed-agents`. | HTTP server + webhook bot |
 | [`assistant`](./assistant) | Delegate to background agents, update running tasks and approve requests while chatting on port 5271. | HTTP service + web page |
 | [`project`](./project) | Coordinate independent threads, approve simulated publishing and receive automatic reports on port 5262. | HTTP service + web page |
+| [`mcp-gateway`](./mcp-gateway) | Connect two simulated mailboxes through an MCP gateway, keep OAuth tokens in an encrypted vault and approve outgoing mail on port 5281. | HTTP service + web page |
 | [`app-server`](./app-server) | Drive the harness from **another process** over the NDJSON JSON-RPC **stdio protocol** — spawn a server, handshake, stream events, answer approvals. Both ends written out. | stdio server + client |
 | [`extension-template`](./extension-template) | The canonical **file extension** (session-only): one `ExtensionDefinition`, esbuild-bundled to a single file a harness loads from `extensionDir`. Start here for a plugin. | loadable plugin |
 | [`peers-extension`](./peers-extension) | The same, for an extension **with a `create` half** (process-shared state): `export default peers({…})` bundled and loaded — the shared-state counterpart to `extension-template`. | loadable plugin |

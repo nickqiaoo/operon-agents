@@ -29,6 +29,9 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   In `examples/project`, a coordinator opens independent threads and summarizes their automatic
   reports. Users can chat with a thread directly and approve simulated publishing. Both demos
   use a local scripted model and support PostgreSQL or embedded PGlite.
+- `examples/mcp-gateway` connects a Managed chat to two simulated mailboxes through
+  per-session MCP credentials. A server-side vault encrypts and refreshes OAuth
+  tokens. Sending mail requires approval.
 
 - `ToolContextBase.invocationId` names one tool call within a conversation. It stays the same when the
   call continues after a wait. Use it, not the provider's call id, as the key for work a call starts:
@@ -40,6 +43,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The built-in MCP HTTP transport refreshes provider credentials on HTTP 401, including
+  during a tool call or task poll. It calls `invalidate` if available and retries the request
+  once in the same MCP session. Concurrent requests share one refresh. A replacement must
+  keep the same `principal`. Custom transports handle their own authorization retries.
 - **Breaking** Upgrade Managed tables using the SQL in the [Managed README](packages/managed-agents/README.md)
   and roll out workers before enabling API clients that send `mode`. Custom work stores must
   implement filtered reads, stop state, processed-input lookup, archival and report delivery. Custom task
